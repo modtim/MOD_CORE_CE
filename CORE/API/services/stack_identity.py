@@ -190,7 +190,8 @@ def _iso8601_z(dt: datetime) -> str:
 
 def mint_identity_secret(db: Session, stack, *, name: str = IDENTITY_SECRET_NAME) -> dict:
     """Mint the stack's identity token and shape it as a payload-ready file
-    secret (base64 content, 0400). The service user is ensured FIRST so the
+    secret (base64 content, 0444 — see the mode note below). The service user
+    is ensured FIRST so the
     token always resolves at auth time. The token value is returned only in
     ``content_b64`` — callers must not log it.
 
@@ -227,7 +228,13 @@ def mint_identity_secret(db: Session, stack, *, name: str = IDENTITY_SECRET_NAME
     return {
         "name": name,
         "content_b64": base64.b64encode(token.encode("utf-8")).decode("ascii"),
-        "mode": 0o400,
+        # 0444, not 0400: the worker stamps the identity dir 0755 and this file
+        # inside it, so a stack service running as any user other than the
+        # worker's euid (root on CE, 10001 on dev/paid) can READ its own token.
+        # The worker clamps a payload mode to at most 0444 (no write/exec/setuid
+        # bits), so this is the widest mode the identity token can carry. Other
+        # stack secrets keep their own modes (0400 default) — only this token.
+        "mode": 0o444,
     }
 
 
@@ -403,9 +410,15 @@ _STACK_ALLOWLIST: tuple = (
     ("GET", "/v1/road/workflow-runs/{run_id}/node-status", "run"),
     ("GET", "/v1/runs/{run_id}", "run"),
     ("GET", "/v1/runs/{run_id}/result", "run"),
+    # BUILD-REPORTBACK-PERSON-1129 (design OQ-3 = A) — the second hop of a
+    # delegated job, for the stack's OWN service (an App-bound stack goes
+    # through the App's allowlist instead). Path-level pin: the path stack
+    # must be the token's own.
+    ("POST", "/v1/stacks/{stack_id}/on-behalf-of/report-back/runs",
+     "app-stack-path"),
 ) + STACK_CALL_RULES
 
-_APP_SCOPED_KINDS = frozenset({"version", "run", "app-stack"})
+_APP_SCOPED_KINDS = frozenset({"version", "run", "app-stack", "app-stack-path"})
 
 _STACK_RULES: tuple = tuple(
     _compile_rule(m, t, k) for (m, t, k) in _STACK_ALLOWLIST

@@ -26,6 +26,12 @@ import { _loadRunbookLinks } from './runbook-links.js';
 import { applyThemeLabels } from './product-labels.js';
 import { initializeLogsPage } from './logs.js';
 import { clearActiveTab, getActiveTab } from './tab-state.js';
+// V112-ROLE-VIEWS (owner 11-30, [V:1.1.2]) — the three UI views (USER default /
+// DEVOPS / SYSADMIN), a per-user display preference. applyViewFilter runs at the
+// END of updateUIVisibility so it only ever HIDES links the role gates and the
+// CE helpers above already revealed (AND rule), and paints the sidebar footer
+// chip that says which view is active.
+import { applyViewFilter, getViewPreference, _renderViewChip, onViewRepaint } from './ui-view.js';
 import { modA11y } from './modal.js';
 import { initializePermissionsPage } from './permissions.js';
 import { initializeUsersPageListeners, loadCustomPlans, loadTenantsForCustomPlans } from './users.js';
@@ -1845,12 +1851,17 @@ export async function updateUIVisibility() {
         // (its role gate above stays untouched; this only ever hides).
         _hideCePaidComplianceNav();
 
-        // Capture Devices moved INTO the System page as a sub-tab (visible to
-        // every user there — enrol still gates on require_active_and_onboarded_user).
-        // Hide the standalone sidebar entry.
+        // Capture Devices ("Field - Capture") sidebar row. It ships display:none
+        // and is revealed ONLY on a positive paid edition (saas/pro): CE denies the
+        // capture_field_client routers (manifest) and the CE hide sets above keep
+        // the page itself behind "Not available", so a CE install never shows it.
+        // On a paid edition the row shows for every signed-in user (enrol gates on
+        // require_active_and_onboarded_user); the VIEW filter below then hides it
+        // in the USER view (not in VIEW_MAP.user.nav) and keeps it in DevOps and
+        // SysAdmin. Fail-closed: isPaidEdition() is false on any error.
         const captureNavLink = document.getElementById('capture-devices-nav-link');
         if (captureNavLink) {
-            captureNavLink.style.display = 'none';
+            captureNavLink.style.display = (await isPaidEdition()) ? 'flex' : 'none';
         }
 
         // Show/hide Settings tab (super admin only)
@@ -2021,9 +2032,9 @@ export async function updateUIVisibility() {
         // same reason as above — it must never delay first paint.
         renderHeaderCredits(isPlatformAdmin);
 
-        // Note: Workers tab was moved to be a tab within System page (analytics.html)
-        // Keeping the Workers nav link hidden since it's now accessible via System > Workers tab
-        // The Workers tab visibility is now controlled by analytics.js
+        // Workers has NO sidebar row (owner 12-01): it is a tab inside the System page
+        // (System > Workers, visibility controlled by analytics.js). The #workers hash
+        // still deep-links there (see the redirect above).
 
         // Note: Pricing-related pages (Pricing Config, Promo Codes, Free Trials, Geographic, Seasonal)
         // are now tabs within the Billing page, not separate sidebar items
@@ -2065,10 +2076,24 @@ export async function updateUIVisibility() {
         // ever hides, fail-closed, so paid behaviour is byte-identical.
         _hideCeStoreNav();
 
-        // 0b.2 s1 (R37.4) — after every synchronous role gate above has run, hide
-        // any nav group whose links are ALL hidden (CE/non-admin users never see
-        // an empty heading). The two CE helpers re-run this when they hide.
         _syncNavGroupHeadings();
+
+        // V112-ROLE-VIEWS (owner 11-30, [V:1.1.2]) — the VIEW filter runs LAST:
+        // after every role gate and both CE helpers above, so an item shows only
+        // if BOTH the permission gate AND the current view allow it. The filter
+        // only ever sets display:none (it never reveals), so paid behaviour and
+        // every server-side check are untouched. The preference is read from
+        // GET /me/ui-view (user_settings row, key ui_view_v1); with no saved
+        // row the answer is USER for everybody, so an existing admin does NOT
+        // keep seeing everything by default — SysAdmin must be picked on
+        // purpose in Settings -> View. Non-blocking: a failed preference read
+        // falls back to the localStorage cache, then the USER default.
+        onViewRepaint(() => _syncNavGroupHeadings());
+        void getViewPreference().then((view) => {
+            applyViewFilter(view);
+            _renderViewChip(view);
+            _syncNavGroupHeadings();
+        }).catch(() => { /* keep the cached/default paint */ });
     } catch(e) {
         console.error("Could not update UI visibility", e);
     }

@@ -3552,6 +3552,111 @@ def _heal_tenant_copies_of_system_nodes(db) -> int:
     return healed
 
 
+def _ensure_tenant_copies_of_keeplist_system_nodes(db, tenant_id) -> int:
+    """V112-NODELIB-LIVE-DEBUG-XEON-1130 (owner Tim 11-30, [V:1.1.2]): create the
+    requesting tenant's MISSING palette copies of the keep-listed system nodes.
+
+    Root cause PROVEN read-only on the xeon dev platform DB (my_postgres_db,
+    modTech): the 15 system-scope Input/Export rows (ids 186/190/198/213/237/330/
+    371/401/431/506/532/588/594/618/632) all carry ``is_in_marketplace = false``,
+    and tenants 1/4/6/7/8 hold ZERO tenant-scoped Input/Export rows, while tenants
+    2/3/5 hold 15 each (their copies were made by
+    ``crud/tenant_cud._provision_tenant_defaults`` at tenant-create, which copies
+    EVERY system node regardless of the marketplace flag).
+    ``crud.get_node_definitions``'s ``system_clause`` needs BOTH
+    ``is_in_marketplace=True`` AND a live ``TenantNodeEntitlement``, so for tenant
+    1 (the Platform/default tenant Tim's user belongs to — its 102 live rows have
+    exactly the 12 types Tim sees, plus the client-side Functions/Operators
+    groups) the palette returns NO Input/Export row at all. The group-order fix
+    (2360bf13be) therefore changed nothing for him: his payload never contains
+    those groups.
+
+    Why ``POST /v1/nodes/refresh`` could not heal it: the refresh worker re-seeds
+    SYSTEM rows only, and ``_heal_tenant_copies_of_system_nodes`` NULL-fills
+    EXISTING clones — neither ever CREATES the missing copy.
+    ``services/starter_package.backfill_tenant_node_copies`` does create copies,
+    but it walks ``eligible_system_nodes`` (``is_in_marketplace=True``), so an
+    un-curated system node is skipped forever.
+
+    This pass walks the CE node-seed keep-list NAMES (the generic I/O plumbing
+    every palette needs) at SYSTEM scope, regardless of the marketplace flag, and
+    creates a tenant-shared copy (user_id NULL) for the tenant that triggered the
+    refresh ONLY when it has no live copy of that identity. Same identity +
+    field-subset rules as the signup path, so it is idempotent and never
+    duplicates, never writes an existing row, never touches user-authored rows,
+    and never copies another tenant's row. Shared code: ships to paid too (the
+    bug is live on the paid dev platform); no paid wording and no manifest row
+    changes. Returns the number of copies created.
+    """
+    if tenant_id is None:
+        return 0
+    from sqlalchemy import or_
+
+    from services import node_scanner
+    from services.starter_package import (
+        _copy_fields_from,
+        _copy_identity,
+        _live_tenant_copy_keys,
+    )
+    from utils.node_cost import tier_columns_available
+
+    names = node_scanner._load_ce_keeplist_names()
+    if not names:
+        # FAILS CLOSED (CE-REMOVE-S08S09-6): an unreadable keep-list seeds
+        # NOTHING, so this pass creates NOTHING rather than the whole catalogue.
+        return 0
+
+    sources = (
+        db.query(models.NodeDefinition)
+        .filter(
+            models.NodeDefinition.tenant_id.is_(None),
+            models.NodeDefinition.name.in_(sorted(names)),
+            models.NodeDefinition.deleted_at.is_(None),
+            models.NodeDefinition.node_role != "system",
+            # Never copy a PRICED node into a tenant palette: the palette-copy
+            # mechanism (starter_package.backfill_tenant_node_copies) is scoped to
+            # free nodes, and this pass must not hand a tenant a paid node it
+            # has no entitlement for.
+            or_(
+                models.NodeDefinition.price_cents.is_(None),
+                models.NodeDefinition.price_cents <= 0,
+            ),
+        )
+        .all()
+    )
+    copy_tiers = tier_columns_available(db)
+    copy_ce_stamp = node_scanner._ce_keep_list_has_column(db)
+    live_keys = _live_tenant_copy_keys(db, tenant_id)
+    created = 0
+    for src in sources:
+        # Same skip posture as starter_package.curate_ce_keeplist_nodes:
+        # system-role converters and System-typed rows are orchestrators, not
+        # palette entries.
+        if getattr(src, "system_only", False) or (src.type or "") == "System":
+            continue
+        key = _copy_identity(
+            getattr(src, "node_kind", None), getattr(src, "name", None)
+        )
+        if key in live_keys:
+            continue
+        kw = _copy_fields_from(src)
+        if copy_tiers:
+            kw["cost_credits_by_tier"] = dict(src.cost_credits_by_tier or {})
+            kw["cost_basis"] = src.cost_basis
+        if copy_ce_stamp and src.ce_included is True:
+            kw["ce_included"] = True
+        db.add(models.NodeDefinition(name=src.name, tenant_id=tenant_id, **kw))
+        live_keys.add(key)
+        created += 1
+    if created:
+        db.commit()
+        logging.info(
+            "refresh palette heal: created %d tenant node copy(ies) for tenant %s",
+            created, tenant_id,
+        )
+    return created
+
+
 def reseed_seeded_nodes(db, keeplist_names=None) -> dict:
     """Re-run the four startup seeders in boot order (idempotent check-then-insert).
 
@@ -3611,15 +3716,39 @@ def reseed_seeded_nodes(db, keeplist_names=None) -> dict:
         except Exception:
             pass
         logging.warning("refresh tenant-clone heal failed: %s", e.__class__.__name__)
+
     return results
 
 
-def _refresh_worker(session_factory) -> None:
-    """Thread target for POST /nodes/refresh: re-seed seeder-made nodes, then scan."""
+def _refresh_worker(session_factory, tenant_id=None) -> None:
+    """Thread target for POST /nodes/refresh: re-seed seeder-made nodes, then scan.
+
+    V112-NODELIB-LIVE-DEBUG-XEON-1130: the requesting tenant's id is carried in
+    so the reseed can heal THAT tenant's missing palette copies (the heal is
+    per-tenant; the scan below is global). None keeps the old behaviour exactly.
+    """
     try:
         db = session_factory()
         try:
             reseed_seeded_nodes(db)
+            # V112-NODELIB-LIVE-DEBUG-XEON-1130 — the reseed above writes SYSTEM
+            # rows and _heal_tenant_copies_of_system_nodes only NULL-fills clones
+            # that already exist. When the requesting tenant has NO copy at all of
+            # a keep-listed system node (the xeon dev platform: tenants 1/4/6/7/8
+            # hold zero Input/Export rows and the system rows are un-curated),
+            # create the missing tenant copies here so the palette gains them on
+            # the next library load. Fail-closed: a raising heal never aborts the
+            # refresh and never reaches the scan. `tenant_id is None` (the old
+            # call shape) does nothing.
+            if tenant_id is not None:
+                try:
+                    _ensure_tenant_copies_of_keeplist_system_nodes(db, tenant_id)
+                except Exception as e:
+                    try:
+                        db.rollback()
+                    except Exception:
+                        pass
+                    logging.warning("refresh palette-copy heal failed: %s", e.__class__.__name__)
         finally:
             db.close()
     except Exception as e:
@@ -3655,7 +3784,7 @@ def refresh_node_definitions(
         import threading
         threading.Thread(
             target=_refresh_worker,
-            args=(SessionLocal,),
+            args=(SessionLocal, current_user.tenant.id),
             daemon=True,
         ).start()
         return {

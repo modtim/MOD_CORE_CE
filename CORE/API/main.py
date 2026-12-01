@@ -458,6 +458,22 @@ async def lifespan(app):
         # interactively. Owner owner 11-25: yes, public, no cap, no licence
         # gate. Idempotent + fail-safe, on-prem/CE only (never SaaS).
         ("seed_ce_cli_client", _startup_seed_ce_cli_client),
+        # CE-CHANGELOG-112-SEED — CE: a fresh CE install has no ChangelogEntry
+        # rows, so the What's New page and GET /v1/changelog show nothing until
+        # an admin authors notes. Land the owner-approved 1.1.2 release note
+        # (the text of the CE overlay CHANGELOG.md 1.1.2 section, embedded in
+        # seed_ce_changelog_112.py) as a published user_facing row on boot.
+        # Idempotent (slug + version check) and CE-only (is_ce_edition gate:
+        # paid keeps its admin-authored feed and its original wording, never
+        # seeded from here).
+        ("seed_ce_changelog_112", _startup_seed_ce_changelog_112),
+        # V112-CE-RAG-NODES-1130 — CE: RAG Export has no CORE/Metadata definition
+        # file, so the node scan can never create it; its paid seeder
+        # (seed_export_pipeline_nodes.py) is CE-denied because it also seeds LoRA
+        # Export, which stays out. Seed the ONE node from the CE-only seeder. Runs
+        # BEFORE the node scan below so the scan's keep-list self-heal sweep sees
+        # the row. CE-only (is_ce_edition gate): paid keeps its own seeder.
+        ("seed_ce_rag_export_node", _startup_seed_ce_rag_export_node),
         # Docs RAG: idempotent ingest into Qdrant so both bots
         # (support_chat + mod-assistant-agent) have the help content
         # Self-host: seed the platform's standard embedding models into MinIO
@@ -810,7 +826,7 @@ app = FastAPI(
     # pin test (test_helm_chart_version_matches_product.py) and the release
     # stamp read. No runtime file needed in the API image: the env default
     # keeps the container honest even when Dashboard/package.json is absent.
-    version=os.getenv("PRODUCT_VERSION", "1.1.0"),
+    version=os.getenv("PRODUCT_VERSION", "1.1.2"),
     # GSEC R-014: docs are gated by the `api.public_docs_enabled` platform
     # setting (default OFF). FastAPI's built-in docs_url/redoc_url/openapi_url
     # are disabled and re-created as explicit, setting- and admin-gated routes
@@ -1461,7 +1477,7 @@ def product_version_route():
     PRODUCT_VERSION env the app version and the Dashboard stamp follow;
     default pinned to CORE/Dashboard/package.json "version" by test.
     """
-    return {"product_version": os.getenv("PRODUCT_VERSION", "1.1.0")}
+    return {"product_version": os.getenv("PRODUCT_VERSION", "1.1.2")}
 
 
 def _is_saas():
@@ -2491,6 +2507,18 @@ router_mapping = [
     (_r_workflow_mcp_exposure_router.router, ""),  # 10-11 WSIP/EXPR/Fortress mount (static /workflows/* before workflows.router)
     (_r_wsip_flags.router, ""),  # 10-11 WSIP/EXPR/Fortress mount (static /workflows/* before workflows.router)
     *([(_r_mpc_sessions.router, "")] if _r_mpc_sessions is not None else []),  # 10-11 Fortress 6.6-6.8 mount
+    # BUILD-APPKEY-RUN-ENDPOINTS-1130 [V:1.1.2] — the app-key twins (GET
+    # /v1/road/workflow-versions/{version_id}, GET /v1/files/content-by-hash/{hash},
+    # GET /v1/assets/{id}/download). Mounted BEFORE workflows.router (whose bearer
+    # version route must stay second) and before files.router + the /assets mount
+    # below, so an X-API-Key request hits the twin first; every bearer caller keeps
+    # the bearer routers' status codes + bodies byte-for-byte
+    # (services.app_key_scope.AppKeyCredentialRoute matches only "no Authorization
+    # header + X-API-Key present"). include_in_schema=False inside the module, so
+    # the OpenAPI path pin count is unchanged.
+    *([(app_key_run_outputs.router, "")]
+       if (app_key_run_outputs := _paid_import.optional_paid(
+           "routers.app_key_run_outputs")) is not None else []),
     (workflows.router, "/road"),
     (workflows.service_router, "/road"),  # Service router for token exchange
     (workflows.workflow_runner_router, ""),  # MCP fleet: workflow-run tools (/v1/workflow-runner/*)
@@ -3415,6 +3443,25 @@ try:
                        dependencies=[_Depends(_tenant_lifecycle_gate)])
 except ImportError:
     logger.warning("stack_call router not available — route disabled")
+
+# STACK-CALL-CALLER-IDENTITY slice 4 — the OBO run-start route
+# /v1/stacks/{id}/on-behalf-of/runs (mounted next to stack_call, same guard).
+try:
+    from routers import stack_obo as _stack_obo
+    app.include_router(_stack_obo.router, prefix="/v1",
+                       dependencies=[_Depends(_tenant_lifecycle_gate)])
+except ImportError:
+    logger.warning("stack_obo router not available — route disabled")
+
+# GIT-BROKER-TOKEN-1128 — brokered git credentials (option B2): the token
+# mint route /v1/stacks/{id}/git/token (the proxy routes land in briefs 3-4
+# on the SAME router). Mounted next to stack_obo, same guard.
+try:
+    from routers import stack_git as _stack_git
+    app.include_router(_stack_git.router, prefix="/v1",
+                       dependencies=[_Depends(_tenant_lifecycle_gate)])
+except ImportError:
+    logger.warning("stack_git router not available — route disabled")
 
 # GX.S6 (launch-completion-megaplan Group X) — per-stack/app storage
 # scopes: presigned PUT/GET links + object listing/soft-delete under
@@ -4493,6 +4540,73 @@ def _startup_seed_ce_cli_client():
         # Fail-safe: log the exception TYPE only — `str(exc)` from the KC admin
         # API can carry a client secret, so it must never reach the log.
         logger.warning("seed_ce_cli_client: provisioning skipped (non-fatal): %s",
+                       type(exc).__name__)
+
+
+def _startup_seed_ce_changelog_112():
+    """CE-CHANGELOG-112-SEED — CE: land the 1.1.2 What's New row on boot.
+
+    A fresh CE install has no ChangelogEntry rows, so the What's New page
+    and GET /v1/changelog show nothing until an admin authors notes. The
+    owner-approved 1.1.2 release text lives in the CE overlay CHANGELOG.md
+    (shipped verbatim at the extract root); seed_ce_changelog_112.py embeds
+    that section and `ensure(db)` inserts it once as a published
+    user_facing row. Idempotent: skips when a row with the entry's slug or
+    version already exists (an admin-authored 1.1.2 note or a second boot
+    never duplicates it). CE-only: the is_ce_edition() gate keeps paid
+    trees byte-identical — paid keeps its admin-authored feed and its
+    original wording. Fail-safe: any error is logged, never raised, so
+    boot always continues.
+    """
+    from utils.paid_import import is_ce_edition
+    if not is_ce_edition():
+        logger.info("seed_ce_changelog_112: paid edition — skipped")
+        return
+    try:
+        import seed_ce_changelog_112
+        db = SessionLocal()
+        try:
+            created = seed_ce_changelog_112.ensure(db)
+            logger.info("seed_ce_changelog_112: %s",
+                        "created 1.1.2 row" if created else "1.1.2 row already present")
+        finally:
+            db.close()
+    except Exception as exc:
+        logger.warning("seed_ce_changelog_112: seeding skipped (non-fatal): %s",
+                       type(exc).__name__)
+
+
+def _startup_seed_ce_rag_export_node():
+    """V112-CE-RAG-NODES-1130 — CE: seed the RAG Export node.
+
+    Owner owner 11-30: the two RAG nodes come into CE (RAG Input + RAG Export); the
+    LoRA pair stays out. RAG Input ships as a CORE/Metadata/system definition file
+    that the node scan seeds (keeplist-gated), but RAG Export has no metadata file
+    at all — its row is created by seed_export_pipeline_nodes.py, which the CE
+    manifest DENIES (it also seeds LoRA Export / the LoRA pipeline, which stays
+    paid). So CE had no way to create the row. seed_ce_rag_export_node.py is the
+    CE-only replacement: it seeds ONLY RAG Export (same node data the paid seeder
+    describes), scoped to node_scanner.default_tenant_id() — the single CE tenant
+    the scan already uses for every keep-listed node. Idempotent by (name,
+    tenant_id). CE-only: the is_ce_edition() gate keeps paid trees byte-identical
+    (paid keeps its own seeder and its brand-tenant scoping). Fail-safe: any error
+    is logged, never raised, so boot always continues.
+    """
+    from utils.paid_import import is_ce_edition
+    if not is_ce_edition():
+        logger.info("seed_ce_rag_export_node: paid edition — skipped")
+        return
+    try:
+        import seed_ce_rag_export_node
+        db = SessionLocal()
+        try:
+            created = seed_ce_rag_export_node.seed_ce_rag_export_node(db)
+            logger.info("seed_ce_rag_export_node: %s",
+                        "created RAG Export row" if created else "row already present")
+        finally:
+            db.close()
+    except Exception as exc:
+        logger.warning("seed_ce_rag_export_node: seeding skipped (non-fatal): %s",
                        type(exc).__name__)
 
 

@@ -503,7 +503,7 @@
     },
     {
       "clientId": "dashboard-client",
-      "name": "The Gate: The City Dashboard",
+      "name": "The Gate: Dashboard",
       "description": "DEV-ONLY confidential client for the Dashboard UI (PKCE + client_secret, Option C).",
       "secret": "${KEYCLOAK_DASHBOARD_CLIENT_SECRET}",
       "publicClient": false,

@@ -56,9 +56,22 @@ assert.ok(/new Set\(pageRuns\.map\(r => r\.workflow_id\)/.test(logsJs),
     'one lookup per unique workflow_id on the page');
 assert.ok(/await apiCall\(`\/road\/\$\{id\}\/priority-class`\)/.test(logsJs),
     'the batch reads GET /road/{id}/priority-class');
-assert.ok(/catch \(\w+\) \{ \/\* unknown: no chip \*\/ \}/.test(logsJs)
+assert.ok(/\/\* unknown: no chip \*\/\s*\}/.test(logsJs)
     && /catch \(\w+\) \{ \/\* whole batch failed: no chips \*\/ \}/.test(logsJs),
     'a failed lookup leaves the class unknown (no chip), never a wrong chip');
+
+// --- 4b) UI-LOGS-PRIORITY-404-1128 — deleted workflow rows: one 404 per dead id per session
+// Run rows of a soft-deleted workflow still list (the runs payload carries no
+// deleted/archived flag), so the per-id GET used to 404 once per page render
+// (one red console line each, CPU4-RC2 F-3). The fix: a module-level Set of
+// ids whose lookup 404s; the batch skips them on every later render. Only the
+// 404 status is cached — transient failures stay unknown and retry.
+assert.ok(/const priorityClass404Ids = new Set\(\);/.test(logsJs),
+    'module-level Set remembers ids whose priority-class GET 404s');
+assert.ok(/!priorityClass404Ids\.has\(id\)/.test(logsJs),
+    'the batch skips 404-marked workflow ids (no repeat request per render)');
+assert.ok(/if \(e && e\.status === 404\) priorityClass404Ids\.add\(id\);/.test(logsJs),
+    'only a 404 marks an id dead (other failures stay unknown, retry next render)');
 
 // --- 5) the chip renders next to the workflow name, class-coloured, unknown = none
 assert.ok(/const pClass = priorityByWorkflow\[run\.workflow_id\] \|\| run\.priority_class;/.test(logsJs),

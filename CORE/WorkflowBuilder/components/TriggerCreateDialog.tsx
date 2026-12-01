@@ -826,7 +826,7 @@ export function TriggerCreateDialog({
                                                 ? "MQTT: 1-256 chars; '+' must fill a whole level, '#' only as the last level; $-prefixed topics refused."
                                                 : busProvider === "kafka"
                                                     ? "Kafka: 1-249 chars of letters, digits, dot, underscore, hyphen."
-                                                    : "Redis channel: any non-empty name."}
+                                                    : "Channel name: any non-empty name."}
                                         </p>
                                     </div>
                                     <div>

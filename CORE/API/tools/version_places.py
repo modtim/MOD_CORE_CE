@@ -117,7 +117,7 @@ PLACES = [
 #       places above (set it the turn the 1.1.0 notes land; until then a
 #       drift here is not a launch blocker).
 # ---------------------------------------------------------------------------
-RELEASE_NOTES_WRITTEN = False
+RELEASE_NOTES_WRITTEN = True
 
 RELEASE_NOTES_PLACES = [
     # the TOP section only (the historical sections below are not the release

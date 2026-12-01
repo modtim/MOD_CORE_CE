@@ -2,6 +2,7 @@ package executor
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"time"
 
@@ -402,13 +403,136 @@ func EffectiveEgressProxyMode(fleet string, p transport.TaskPayload) string {
 //     off even for an allowlisted network.
 func ApplyEgressProxyMode(sel NetworkSelection, proxyMode string) NetworkSelection {
 	if !sel.FromAllowlist {
-		return sel
+	 return sel
 	}
 	if proxyMode == "enforce" {
 		sel.Proxied = true
 		sel.EnvAdditions = append(sel.EnvAdditions, "MOD_EGRESS_ENFORCED=true")
-		return sel
+	 return sel
 	}
 	sel.EnvAdditions = append(sel.EnvAdditions, "MOD_EGRESS_ENFORCED=false")
-	return sel
+ return sel
+}
+
+// ============================================================================
+// V112-EXPORT-NODE-API-REACH-1130 — the platform API on the default-deny net.
+//
+// A node container that calls the MOD API ITSELF (not through the worker) —
+// today the Return Assets Export node, which dials MOD_API_URL=http://api:80
+// from inside its own container to create its output folder — lands on the
+// default-deny user network (SelectNetworkMode's last branch: mod-user-internal,
+// Internal: true). That network carried ZERO containers, so `api` resolved
+// nowhere and the export container exited 1 with
+// `ConnectionError: HTTPConnectionPool(host='api', port=80)` (results-1110
+// V111-RUN-XEON-ROOM-COPY-REPROOF-RETURNEXPORT-1129 F-8 on xeon; V112-DISPATCH-
+// LOCK-REDRIVE-1130 export_api_reach=no on cpu4 candidate 8). Nodes the worker
+// mediates (input, resize...) are unaffected because the worker — which IS on
+// the platform nets — makes their API calls.
+//
+// stackapiattach.go already repairs this for STACK networks (attach the API
+// container to the stack's networks with alias `api`, posture-aware). This is
+// the same repair for the worker's own user networks, which the stack path
+// never touches: attach the manager API container to the internal-only user
+// network with alias `api`, idempotent, and re-checked (healed) like the stack
+// attach so it survives a worker restart AND an API recreate.
+//
+// POSTURE RULE (identical to stackAPINetworks' contract): a network may gain
+// the API container ONLY when its posture allows platform-API reach.
+//   - the internal-only user network (mod-user-internal, Internal: true) is
+//     exactly that: default-deny means "no OUTBOUND", not "no platform API" —
+//     the node still has to report its results, and the network refuses every
+//     connection outside the bridge, so adding the API container opens nothing
+//     beyond the API's own HTTP port.
+//   - the egress user network (mod-user-egress, Internal: false) and the main
+//     platform network are NEVER touched here: mod-user-egress is the AllowedEgress
+//     home (its nodes reach the API through the worker, and widening it is a
+//     posture change nobody asked for), and main already carries the API.
+//   - a hosts/none stack posture stays unchanged (stackAPINetworks excludes it).
+//
+// Best-effort like the stack attach: every failure is a log line, never an
+// error — a REMOTE worker has no API container on its host.
+func (e *Executor) attachAPIContainerToUserNetwork(ctx context.Context) (lines []string, confirmed bool) {
+	logf := func(format string, a ...interface{}) {
+		lines = append(lines, fmt.Sprintf(format, a...))
+	}
+
+	ctr := apiContainerName()
+	name, attached := apiContainerAttach(ctx, ctr)
+	if name == "" {
+		logf("api-reach: no API container %s on this host — skipped", ctr)
+		return lines, true // remote worker: nothing to attach, nothing to retry
+	}
+	if name != ctr {
+		logf("api-reach: %s is an alias of container %s, not the API container — skipped", ctr, name)
+		return lines, true
+	}
+
+	// Only the internal-only user network is a candidate. The main network
+	// already carries the API (compose alias); the egress network must NOT
+	// gain it (that would widen the AllowedEgress home).
+	net := e.userNetwork
+	if net == "" || net == e.network || net == e.egressNetwork {
+		logf("api-reach: no internal-only user network to attach on this host — skipped")
+		return lines, true
+	}
+
+	// Same comparison as the stack leg: a network that was deleted+recreated,
+	// or an API container RECREATED since the attach, keeps the name while the
+	// endpoint/alias is dead — both need disconnect+reconnect.
+	expected := []expectedAttach{{Network: net, Aliases: []string{apiNetworkAlias}}}
+	liveIDs := dockerNetworkIDs(ctx, []string{net})
+	stale := staleOrMissing(expected, attached, liveIDs)
+	if len(stale) == 0 {
+		logf("api-reach: API container %s already on %s with alias %s — no change", ctr, net, apiNetworkAlias)
+		return lines, true
+	}
+
+	var failed bool
+	for _, m := range stale {
+		if m.WasConnected {
+			// Reconnecting without disconnecting first errors "already exists"
+			// and neither refreshes the endpoint's network ID nor adds the alias.
+			if out, derr := dockerCLI(ctx, "network", "disconnect", "-f", m.Network, ctr); derr != nil {
+				logf("api-reach: disconnect of %s from %s FAILED: %v %s", ctr, m.Network, derr, strings.TrimSpace(out))
+				failed = true
+				continue
+			}
+		}
+		if out, err := dockerCLI(ctx, "network", "connect", "--alias", apiNetworkAlias, m.Network, ctr); err != nil {
+			// A network that does not exist here (a worker whose create failed)
+			// legitimately fails; requireUserNetwork refuses the task itself.
+			logf("api-reach: attach of API container %s to %s FAILED: %v %s", ctr, m.Network, err, strings.TrimSpace(out))
+			failed = true
+		} else {
+			logf("api-reach: attached API container %s to %s with alias %s (platform-API reach for default-deny nodes; net stays Internal:true, zero outbound)",
+				ctr, m.Network, apiNetworkAlias)
+		}
+	}
+	return lines, !failed
+}
+
+// logAPIAliasLines streams the attach/heal result through the worker logger so
+// an operator can grep one line per event.
+func (e *Executor) logAPIAliasLines(lines []string) {
+	for _, l := range lines {
+		e.log.Info(l)
+	}
+}
+
+// apiUserNetworkAttachNeeded is the per-task trigger: the heal only has to run
+// when a node actually lands on the internal-only user network (the default-deny
+// verdict) and this worker has not already confirmed the alias this process.
+// Cheap and monotonic: once confirmed, a task never pays for the docker calls
+// again; a worker restart re-checks (the attach is gone after an API recreate).
+func (e *Executor) apiUserNetworkAttachNeeded() bool {
+	e.apiAliasMu.Lock()
+	needed := !e.apiAliasConfirmed
+	e.apiAliasMu.Unlock()
+	return needed
+}
+
+func (e *Executor) apiUserNetworkAttachDone() {
+	e.apiAliasMu.Lock()
+	e.apiAliasConfirmed = true
+	e.apiAliasMu.Unlock()
 }

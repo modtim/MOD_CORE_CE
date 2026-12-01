@@ -139,9 +139,9 @@ return Promise.all([_hideCeComplianceNav(), _hideCePaidComplianceNav(),
 
 // What a CE install keeps in the sidebar: the core rows only.
 const CE_CORE_ROWS = ['help-nav-link', 'logs-nav-link', 'permissions-nav-link',
-    'settings-nav-link', 'system-nav-link', 'users-nav-link', 'workers-nav-link'];
+    'settings-nav-link', 'system-nav-link', 'users-nav-link'];
 // Rows updateUIVisibility hides unconditionally (consolidated into a hub / retired).
-const HIDDEN_BY_OWN_BLOCK = ['admin-nodes-nav-link', 'admin-plans-nav-link', 'capture-devices-nav-link',
+const HIDDEN_BY_OWN_BLOCK = ['admin-nodes-nav-link', 'admin-plans-nav-link',
     'gpu-pool-nav-link', 'payments-admin-nav-link', 'pricing-nav-link', 'stack-billing-nav-link',
     'storage-nav-link', 'webhooks-nav-link'];
 // Rows that ship display:none and that no script ever reveals.
@@ -213,6 +213,12 @@ function jsFiles() {
             : re;
         assert.ok(re.test(upd) || re2.test(upd), `${id} must stay hidden unconditionally in updateUIVisibility`);
     }
+    // FIX-ROLEVIEW-REPAINT (11-30): the 'Field - Capture' row is no longer hidden
+    // unconditionally: updateUIVisibility reveals it ONLY on a positive paid edition
+    // (isPaidEdition() is false on CE, unknown and error), so CE still never shows it.
+    assert.ok(/capture-devices-nav-link'\);\s*if \(captureNavLink\) \{\s*captureNavLink\.style\.display = \(await isPaidEdition\(\)\) \? 'flex' : 'none'/.test(upd),
+        'capture-devices-nav-link must be revealed only behind isPaidEdition() in updateUIVisibility');
+    assert.ok(/id="capture-devices-nav-link"[^>]*style="display:\s*none/.test(shell), 'capture-devices-nav-link must ship hidden');
     for (const id of NEVER_REVEALED) {
         // FIX-CE-DASH-SWEEP-C2: the CE scrub DELETES some of these paid nav rows from
         // dashboard-shell.html (open-core/manifest.yaml rows 4390/4392 etc.), so the

@@ -60,7 +60,7 @@ Capture what your devices see.
 
 Fire on events and schedules.
 
-### The City - Dashboard
+### Dashboard
 
 See everything, in one place.
 

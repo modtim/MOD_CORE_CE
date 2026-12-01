@@ -295,6 +295,13 @@ PRO_FEATURE_KEYS_HIDDEN_ON_CE = frozenset({
     "compliance.cui_requires_us_person",
     "compliance.itar_requires_us_residency",
     "compliance.withheld_stuck_minutes",
+    # TCOMP-HIDE-CE-1127 (owner Tim 11-25: yes): the first-withhold alert cap
+    # configures the same paid-only alerting module (services/compliance_refusal_alert.py
+    # -> manifest deny CORE/API/services/compliance_*.py, manifest.yaml:1351), which
+    # is not shipped in CE at all, so the row is inert there. Hidden from the
+    # Platform settings subtab on CE; the key stays registered on every edition
+    # and paid behaviour is byte-identical.
+    "compliance.first_withhold_alert_rate_per_min",
     "compliance.watermark_downloads_enabled",
     "compliance.watermark_min_label",
     "compliance.watermark_unsupported_action",
@@ -2707,7 +2714,7 @@ register(
 # key_id (API-key calls only), stack_id, service, scope "caller.identity".
 # Never name or email. Identity only: no on-behalf-of power. The per-stack
 # admin opt-in (slice 2, needs a migration) will narrow this; until then this
-# is the platform-wide switch. Shared code: CE + Paid.
+# is the platform-wide switch. Shared code:
 register(
     "stacks.call_identity_claim_enabled",
     bool,
@@ -2716,8 +2723,481 @@ register(
     description="Add the caller's user id (sub), kind, channel and stack/"
                 "service pins to the token MOD sends a stack on a call "
                 "through MOD (/v1/stacks/{id}/services/{svc}/call/...). "
-                "No name or email is ever included. Default False. "
-                "CE + Paid.",
+                "No name or email is ever included. Default False.",
+)
+# STACK-CALL-CALLER-IDENTITY slice 4 — the OBO run-start endpoint's switches
+# and circuit breakers (2b-4/2b-9): registry rows only, never env.
+register(
+    "stacks.obo_enabled",
+    bool,
+    True,
+    group="stacks",
+    description="Master switch for POST /v1/stacks/{id}/on-behalf-of/runs "
+                "(a stack starting a run for one of its callers). False = "
+                "the endpoint answers 403 obo_not_enabled at once. Default "
+                "True; per-stack opt-in (caller_identity_config) still gates "
+                "which stacks may delegate at all.",
+)
+register(
+    "stacks.obo.max_body_bytes",
+    int,
+    1024 * 1024,
+    group="stacks",
+    description="Max bytes for the `parameters` map of an on-behalf-of run "
+                "start (413 above this; the run route's own limits still "
+                "apply). Default 1 MiB. Circuit breaker, not a product cap.",
+)
+register(
+    "stacks.obo.rate_per_min_per_stack",
+    int,
+    600,
+    group="stacks",
+    description="On-behalf-of run-starts per minute per stack (429 above "
+                "this): a runaway-loop breaker against a buggy or hostile "
+                "stack. Default 600, admin-tunable.",
+)
+register(
+    "stacks.obo.rate_per_min_per_user",
+    int,
+    120,
+    group="stacks",
+    description="On-behalf-of run-starts per minute per acting user (429 "
+                "above this). Default 120. Circuit breaker, not a quantity "
+                "cap on runs a person may start.",
+)
+# V112-READ-OWN-RUN-RESULT-1130 — the stack's read of the result of a run it
+# started via OBO (GET /stacks/{id}/on-behalf-of/runs/{run_id}/result).
+register(
+    "stacks.obo.result_read_window_seconds",
+    int,
+    86400,
+    group="stacks",
+    description="How long after an on-behalf-of run was started its owning "
+                "stack may read the run's result with its identity token "
+                "(seconds, measured from the OBO jti-burn time). Default "
+                "86400 (24 h); 0 = no window. Not a cap on runs.",
+)
+register(
+    "stacks.obo.result_read_per_min_per_stack",
+    int,
+    600,
+    group="stacks",
+    description="Own-run result reads per minute per stack (429 above this). "
+                "Default 600. Scraping breaker, not a product cap.",
+)
+# BUILD-OBO-REFRESH-ROUTE-1129 — the refresh route's chain limits (OQ-3 = A:
+# registry rows only, admin-tunable, never env).
+register(
+    "stacks.obo.refresh_grace_seconds",
+    int,
+    900,
+    group="stacks",
+    description="Seconds an on-behalf-of token may already be EXPIRED by and "
+                "still be traded for a fresh one at POST "
+                "/v1/stacks/{id}/on-behalf-of/refresh. Default 900; values "
+                "above the hard ceiling STACK_OBO_REFRESH_MAX_GRACE_SECONDS "
+                "(900 s, enforced in code) are clamped down to it, so an "
+                "admin can tighten but never widen the grace. The run route "
+                "still refuses ANY expired token. A delegation-length bound, "
+                "not a product cap.",
+)
+register(
+    "stacks.obo.refresh_max_total_seconds",
+    int,
+    900,
+    group="stacks",
+    description="Total seconds a delegated on-behalf-of chain may span, "
+                "measured from the ORIGINAL token's iat (POST "
+                "/v1/stacks/{id}/on-behalf-of/refresh refuses past this). "
+                "Default 900. A delegation-length bound, not a product cap.",
+)
+register(
+    "stacks.obo.refresh_max_count",
+    int,
+    5,
+    group="stacks",
+    description="Max refreshes one delegated on-behalf-of chain may carry "
+                "(403 past this; each refresh also burns the old jti, so a "
+                "chain cannot be replayed). Default 5. A delegation-length "
+                "bound, not a product cap.",
+)
+register(
+    "stacks.obo.refresh_rate_per_min_per_stack",
+    int,
+    60,
+    group="stacks",
+    description="On-behalf-of refreshes per minute per stack (429 above "
+                "this): a runaway-loop breaker against a buggy or hostile "
+                "stack. Default 60, admin-tunable. Circuit breaker, not a "
+                "product cap.",
+)
+register(
+    "stacks.obo.refresh_rate_per_min_per_user",
+    int,
+    30,
+    group="stacks",
+    description="On-behalf-of refreshes per minute per acting user (429 "
+                "above this). Default 30. Circuit breaker, not a quantity "
+                "cap on delegations a person may keep alive.",
+)
+# BUILD-REPORTBACK-PERSON-1129 — the report-back read grant's window (owner
+# D-2: 86400 s, admin-tunable, registry row only, never env).
+register(
+    "stacks.report_back.grant_ttl_seconds",
+    int,
+    86400,
+    group="stacks",
+    description="Seconds the per-job 'view' grant on a report-back workflow "
+                "stays live (POST /v1/stacks/{id}/on-behalf-of/report-back/runs "
+                "writes ONE ResourcePermission row for the acting service "
+                "user, granter = the person the origin run was started for). "
+                "Default 86400 (1 day); a non-positive read falls back to the "
+                "default, never to unlimited. A grant window, not a product "
+                "cap on report-backs a stack may file.",
+)
+# GIT-BROKER-TOKEN-1128 — the brokered git credentials (option B2) switches
+# and circuit breakers (C4): registry rows only, never env. Descriptions are
+# worded as circuit breakers, never as a product cap or a plan gate (the CE
+# scrub rows rewrite quantity-cap wording; keep this wording stable).
+register(
+    "stacks.git.enabled",
+    bool,
+    True,
+    group="stacks",
+    description="Master switch for the brokered git credentials routes "
+                "(/v1/stacks/{id}/git/...). False = every git broker call "
+                "answers 403 git_disabled at once; per-stack policy "
+                "(caller_identity_config.git_broker) still gates which "
+                "stacks have any git path. Default True.",
+)
+register(
+    "stacks.git.rate_per_min_per_stack",
+    int,
+    30,
+    group="stacks",
+    description="Git broker token mints per minute per stack (429 git_rate_"
+                "limited above this): a runaway-loop breaker against a "
+                "buggy or hostile stack. Default 30, admin-tunable. "
+                "Circuit breaker, not a cap on what a stack may do.",
+)
+register(
+    "stacks.git.max_push_bytes",
+    int,
+    52428800,
+    group="stacks",
+    description="Max bytes a brokered git push may carry (413 push_too_"
+                "large above this): a request-size circuit breaker on the "
+                "proxy. Default 50 MiB, admin-tunable.",
+)
+register(
+    "stacks.git.max_concurrent_per_stack",
+    int,
+    2,
+    group="stacks",
+    description="Brokered git operations in flight at once per stack "
+                "(429 git_concurrency_limited above this): a circuit "
+                "breaker against a stack forking git in a loop. "
+                "Default 2, admin-tunable.",
+)
+register(
+    "stacks.git.upstream_host",
+    str,
+    "",
+    group="stacks",
+    description="Scheme-less host[:port] of the git server the broker "
+                "proxies to (https is fixed). Empty (the CE default): the "
+                "broker answers 503 git_broker_not_configured until an "
+                "admin sets it — no git server is assumed anywhere.",
+)
+register(
+    "stacks.git.max_response_bytes",
+    int,
+    2147483648,
+    group="stacks",
+    description="Max bytes the broker streams back for one git read "
+                "response (the stream stops and 413s above this): a "
+                "memory circuit breaker on the proxy, not a cap on repo "
+                "size. Default 2 GiB, admin-tunable.",
+)
+
+
+def _validate_git_public_base_url(value: str) -> None:
+    """FIX-GIT-BROKER-REVIEW-A2-1128 (M-7): the public base URL the git
+    token response hands back. Empty = derive it (edge-gated forwarded
+    host, else the validated local base). Non-empty must be a plain
+    http(s) origin: no whitespace, no control characters (a trailing
+    newline would splice straight into the minted url), no path/query
+    separator, no '*'. A refused value 422s at the settings route."""
+    if not isinstance(value, str) or not value:
+        return
+    if value != value.strip() or any(ord(c) < 32 or ord(c) == 127
+                                     for c in value):
+        raise ValueError(
+            "stacks.git.public_base_url must not contain whitespace or "
+            "control characters")
+    if not (value.startswith("http://") or value.startswith("https://")):
+        raise ValueError(
+            "stacks.git.public_base_url must start with http:// or https://")
+    rest = value[4:] if value.startswith("http://") else value[5:]
+    if not rest or rest[0] != ":" or set(rest[1:3]) != {"/"}:
+        raise ValueError(
+            "stacks.git.public_base_url must be an origin (http(s)://host[:port]), "
+            "not a path")
+    origin = rest[3:]
+    if not origin or "/" in origin:
+        raise ValueError(
+            "stacks.git.public_base_url must be an origin (http(s)://host[:port]) "
+            "with a non-empty host and no path")
+    if any(c in origin for c in "*?#@\\"):
+        raise ValueError(
+            "stacks.git.public_base_url origin must not carry a wildcard, "
+            "query, fragment or backslash")
+
+
+register(
+    "stacks.git.public_base_url",
+    str,
+    "",
+    validator=_validate_git_public_base_url,
+    group="stacks",
+    description="Absolute http(s) origin the git broker token response uses "
+                "for its ``url`` (the address a worker must call). Empty "
+                "(the default): derive it — behind a trusted edge the "
+                "forwarded public host is used, otherwise the validated "
+                "local base. NEVER the raw Host header of an untrusted "
+                "peer, so a hostile Host can never steer the minted url.",
+)
+# GIT-BROKER-SOURCE-NET-1128 (owner Tim 11-28 Q5 A) — the source-network
+# breaker for broker calls (token mint + git proxy). Registry rows only,
+# never env. Wording is a circuit breaker, never a product cap or a plan
+# gate. Default is OBSERVE-ONLY ("audit"): nothing is refused until an admin
+# arms it, because the API cannot see a stack's own docker network range
+# (see services/stack_git_source.py).
+def _validate_git_source_check(value: str) -> None:
+    if value not in ("off", "audit", "enforce"):
+        raise ValueError(
+            "stacks.git.source_check must be one of off|audit|enforce "
+            f"(got {value!r}) — 'off' disables the breaker, 'audit' only "
+            "records the source class, 'enforce' refuses non-stack sources.")
+
+
+def _validate_git_allowed_source_cidrs(value: list) -> None:
+    import ipaddress
+    if len(value) > 256:
+        raise ValueError(
+            "stacks.git.allowed_source_cidrs accepts at most 256 entries "
+            f"(got {len(value)}) — list the subnets, not one per container.")
+    for item in value:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(
+                "stacks.git.allowed_source_cidrs contains a non-string "
+                f"entry: {item!r}")
+        try:
+            net = ipaddress.ip_network(item.strip(), strict=False)
+        except ValueError:
+            raise ValueError(
+                "stacks.git.allowed_source_cidrs contains an invalid CIDR: "
+                f"{item!r}") from None
+        if net.prefixlen == 0:
+            raise ValueError(
+                "stacks.git.allowed_source_cidrs must not contain "
+                f"{item.strip()!r} (any-address) — a list that matches "
+                "everywhere cannot tell a stack source from a stolen token "
+                "used from the internet.")
+
+
+register(
+    "stacks.git.source_check",
+    str,
+    "audit",
+    validator=_validate_git_source_check,
+    group="stacks",
+    description="Source-network breaker for brokered git calls "
+                "(services/stack_git_source.py classify_source on the token "
+                "mint and every proxy route): 'audit' (the default) records "
+                "the source class in the audit row and refuses nothing; "
+                "'enforce' answers 403 source_not_allowed for a call that "
+                "did not come from a stack-class source (an edge/proxy or "
+                "public-internet arrival of a stolen stack identity token); "
+                "'off' is the full bypass. Arm it only after "
+                "stacks.git.allowed_source_cidrs lists the subnets your "
+                "workers actually arrive from. Default audit.",
+)
+register(
+    "stacks.git.allowed_source_cidrs",
+    list,
+    [],
+    validator=_validate_git_allowed_source_cidrs,
+    group="stacks",
+    description="CIDR ranges treated as legitimate stack sources for "
+                "stacks.git.source_check (mesh/LAN workers, a worker on "
+                "another host). Empty (the default) means the API cannot "
+                "tell, so a private non-edge address still classifies as "
+                "'stack' and enforce stays safe-by-observation; list the "
+                "ranges before arming enforce, or those workers get 403 "
+                "source_not_allowed. Circuit-breaker input, not a cap on "
+                "who may use git. Default empty.",
+)
+# GIT-BROKER-QUARANTINE-1128 (C11/C12) — the authorship/merge quarantine and
+# the git-gate sidecar wiring. Registry rows only, never env. Wording is a
+# circuit breaker, never a product cap or a plan gate.
+def _validate_git_quarantine_mode(value: str) -> None:
+    if value not in ("off", "enforce"):
+        raise ValueError(
+            "stacks.git.quarantine_mode must be one of off|enforce "
+            f"(got {value!r}) — 'off' is the slice-1 behaviour (no author "
+            "check), 'enforce' checks every push at the git-gate.")
+
+
+def _validate_git_gate_url(value: str) -> None:
+    if not isinstance(value, str) or not value:
+        raise ValueError("stacks.git.gate_url must not be empty")
+    if "?" in value or "#" in value or "@" in value:
+        raise ValueError(
+            f"stacks.git.gate_url must be a bare internal service URL "
+            f"(got {value!r}) — no query, no fragment, no userinfo.")
+    scheme, sep, rest = value.partition("://")
+    if scheme not in ("http", "https") or not sep or not rest.strip("/"):
+        raise ValueError(
+            f"stacks.git.gate_url must be an http(s) URL (got {value!r})")
+
+
+def _validate_git_positive_int(value) -> None:
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise ValueError("must be an integer >= 1")
+
+
+register(
+    "stacks.git.quarantine_mode",
+    str,
+    "enforce",
+    validator=_validate_git_quarantine_mode,
+    group="stacks",
+    description="Authorship/merge quarantine for brokered git pushes: "
+                "'enforce' (the default) sends every push's pack to the "
+                "git-gate sidecar and refuses it when a commit's author or "
+                "committer email does not match the repo's "
+                "author_email_pattern, when it carries a merge commit and "
+                "allow_merge_commits is false, or when it exceeds "
+                "stacks.git.quarantine_max_commits. 'off' is the slice-1 "
+                "behaviour (no author check, no gate call). A "
+                "security circuit breaker: it is what stops a stack from "
+                "laundering commits through a brokered repo. Default "
+                "enforce.",
+)
+register(
+    "stacks.git.quarantine_max_commits",
+    int,
+    1000,
+    validator=_validate_git_positive_int,
+    group="stacks",
+    description="Commits one brokered push may introduce (ref_denied "
+                "too_many_commits above this; the gate also truncates its "
+                "walk at this count): a runaway-loop breaker against a "
+                "stack pushing a generated history. Default 1000, "
+                "admin-tunable. Circuit breaker, not a cap on what a "
+                "stack may push over time.",
+)
+register(
+    "stacks.git.quarantine_timeout_seconds",
+    int,
+    60,
+    validator=_validate_git_positive_int,
+    group="stacks",
+    description="Wall-clock budget the git-gate gets for ONE pack check "
+                "(its process group is killed past this and the push is "
+                "refused 504/503): a hang breaker on the sidecar, not a "
+                "size limit. Must stay below stacks.git.gate_timeout_"
+                "seconds. Default 60, admin-tunable.",
+)
+register(
+    "stacks.git.gate_url",
+    str,
+    "http://git-gate:8099",
+    validator=_validate_git_gate_url,
+    group="stacks",
+    description="Internal URL of the git-gate sidecar the API frames packs "
+                "to (the ONLY place MOD runs git; the API image has no git "
+                "at all). Reachable only over the internal git-gate-net, so "
+                "this is never a public address — an admin retargets it "
+                "only to move the sidecar. Empty/invalid values are "
+                "refused; a gate that cannot be reached fails every push "
+                "closed (503 quarantine_unavailable). Default "
+                "http://git-gate:8099.",
+)
+
+
+def _validate_git_gate_key_file(value: str) -> None:
+    """FIX-GIT-BROKER-ROUND2-A-1128 (H-1): absolute path to the gate key file,
+    no traversal (``..``) and no whitespace/control characters. A bad value is
+    refused at the settings write path; a missing/empty file fails the push
+    closed at the GateClient."""
+    if not isinstance(value, str) or not value:
+        raise ValueError("stacks.git.gate_key_file must be a non-empty path")
+    if value != value.strip() or any(c.isspace() or ord(c) < 32 or ord(c) == 127
+                                     for c in value):
+        raise ValueError(
+            "stacks.git.gate_key_file must not contain whitespace or control "
+            "characters")
+    if ".." in value:
+        raise ValueError("stacks.git.gate_key_file must not contain '..'")
+    if not value.startswith("/"):
+        raise ValueError("stacks.git.gate_key_file must be an absolute path")
+
+
+register(
+    "stacks.git.gate_key_file",
+    str,
+    "/run/secrets/git_gate_key",
+    validator=_validate_git_gate_key_file,
+    group="stacks",
+    description="Absolute path of the shared gate key file (0600, mounted "
+                "read-only into the API container). The API reads it at gate "
+                "client construction and sends it as X-Gate-Key on every gate "
+                "request except /healthz; on a 401 it re-reads once so a "
+                "rotated key works. A missing or empty file FAILS CLOSED "
+                "(503 quarantine_unavailable): no push is forwarded without "
+                "the gate's author check. A security circuit breaker against "
+                "an unauthenticated gate hop, not a cap on pushes. Default "
+                "/run/secrets/git_gate_key.",
+)
+register(
+    "stacks.git.gate_timeout_seconds",
+    int,
+    90,
+    validator=_validate_git_positive_int,
+    group="stacks",
+    description="Client-side total timeout for one git-gate call "
+                "(above this the push is refused 503 quarantine_unavailable): "
+                "a hang breaker on the internal hop. Must exceed "
+                "stacks.git.quarantine_timeout_seconds so the gate's own "
+                "kill fires first. Default 90, admin-tunable.",
+)
+register(
+    "stacks.git.gate_max_repo_bytes",
+    int,
+    536870912,
+    validator=_validate_git_positive_int,
+    group="stacks",
+    description="Max bytes the API will prime into ONE git-gate repo "
+                "(above this the priming is refused and the push fails "
+                "closed): a memory circuit breaker on the sidecar's "
+                "scratch tmpfs, not a cap on repo size in MOD. Default "
+                "512 MiB, admin-tunable.",
+)
+# GIT-BROKER-MERGE-1128 (C11) — the merge circuit breaker. Registry row only,
+# never env; wording is a breaker, never a product cap or a plan gate.
+register(
+    "stacks.git.merge_per_min_per_stack",
+    int,
+    6,
+    validator=_validate_git_positive_int,
+    group="stacks",
+    description="Merge requests one stack may put through the git broker per "
+                "minute (429 git_rate_limited above this): a runaway-loop "
+                "breaker against a stack hammering the upstream's PR/merge "
+                "endpoints. Default 6, admin-tunable. Circuit breaker, not a "
+                "cap on what a stack may merge over time.",
 )
 register(
     "stacks.identity_token_enabled",

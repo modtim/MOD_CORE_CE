@@ -326,7 +326,7 @@ func initWslcSession(wslcAvailable bool, scratchRoot string, log *slog.Logger) {
 	m.StartSession = func() error { return nil } // TODO(GP.17b): real session create
 	m.StopSession = func() error { return nil }  // TODO(GP.17b): real WslcTerminateSession
 	wslcSession = m
-	log.Info("wslc NOAH session lifecycle enabled", "scratch", filepath.Join(scratchRoot, "wslc"))
+	log.Info("wslc Field session lifecycle enabled", "scratch", filepath.Join(scratchRoot, "wslc"))
 }
 
 // isWslcTask reports whether the API stamped this task for the wslc backend

@@ -83,6 +83,7 @@ def list_published(
         )
     return query.order_by(
         models.ChangelogEntry.published_at.desc(),
+        models.ChangelogEntry.id.desc(),
     ).offset(offset).limit(limit).all()
 
 
@@ -92,7 +93,10 @@ def get_latest_published(db: Session, *, audience: Optional[str]) -> Optional[mo
     )
     if audience is not None:
         query = query.filter(models.ChangelogEntry.audience == audience)
-    return query.order_by(models.ChangelogEntry.published_at.desc()).first()
+    return query.order_by(
+        models.ChangelogEntry.published_at.desc(),
+        models.ChangelogEntry.id.desc(),
+    ).first()
 
 
 def get_published_by_slug(db: Session, slug: str, *, audience: Optional[str]) -> Optional[models.ChangelogEntry]:

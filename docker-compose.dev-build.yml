@@ -171,3 +171,16 @@ services:
         org.opencontainers.image.revision: "${CE_IMAGE_REVISION:-}"
         org.opencontainers.image.version: "${CE_IMAGE_TAG:-latest}"
         org.opencontainers.image.source: "https://github.com/modtim/MOD_CORE_CE"
+
+  # GIT-BROKER (C12): the git-gate sidecar — the ONLY container in which MOD runs
+  # git (owner Tim 11-28: "git runs in a SEPARATE CONTAINER"). Security feature:
+  # ships in CE with no licence gate and no quantity cap. The paid tree builds the
+  # SAME directory (CORE/startup/docker-compose.yml `build: context:
+  # ../DockerContainers/git-gate`), so one context feeds both editions.
+  git-gate:
+    build:
+      context: ./CORE/DockerContainers/git-gate
+      labels:
+        org.opencontainers.image.revision: "${CE_IMAGE_REVISION:-}"
+        org.opencontainers.image.version: "${CE_IMAGE_TAG:-latest}"
+        org.opencontainers.image.source: "https://github.com/modtim/MOD_CORE_CE"

@@ -177,6 +177,45 @@ def _should_redact_graph(db, db_workflow_run, user) -> bool:
         return False
 
 
+def _preview_entries(db, nr, run_id: int) -> List[Dict[str, Any]]:
+    """Normalise one NodeRun's `outputs` JSONB into a list of preview entry dicts.
+
+    Container nodes store a LIST of {content_hash, file_extension, logical_name}
+    dicts. In-process nodes (Stack Service Call) store a DICT (the call's
+    response payload) and record their artifact (`response.json`) only as a
+    workflow_node_outputs row, so for a dict (or any non-list) the entries come
+    from those rows. Malformed entries (non-dicts) are skipped, never raised.
+    """
+    outs = nr.outputs
+    if isinstance(outs, list):
+        return [o for o in outs if isinstance(o, dict)]
+    if isinstance(outs, dict) and outs.get('content_hash'):
+        return [outs]  # a single bare output entry
+    try:
+        rows = (
+            db.query(models.WorkflowNodeOutput)
+            .filter(
+                models.WorkflowNodeOutput.workflow_run_id == run_id,
+                models.WorkflowNodeOutput.node_run_id == nr.id,
+                models.WorkflowNodeOutput.is_visible.is_(True),
+            )
+            .order_by(models.WorkflowNodeOutput.output_index.asc())
+            .all()
+        )
+    except Exception:
+        return []
+    return [
+        {
+            'content_hash': r.content_hash,
+            'file_extension': r.file_extension,
+            'logical_name': r.logical_name or '',
+            'mime_type': r.mime_type,
+            'size_bytes': r.size_bytes,
+        }
+        for r in rows
+    ]
+
+
 def list_run_previews(
     db,
     *,
@@ -201,11 +240,13 @@ def list_run_previews(
             continue
 
         node_previews = []
-        for output in nr.outputs:
+        for output in _preview_entries(db, nr, run_id):
             content_hash = output.get('content_hash')
             file_ext = output.get('file_extension', '')
-            if not content_hash:
+            if not content_hash or not isinstance(content_hash, str):
                 continue
+            if not isinstance(file_ext, str):
+                file_ext = ''
 
             category = _preview_categorize(file_ext)
             mime = _preview_mime_for(file_ext)
@@ -260,6 +301,8 @@ def list_run_previews(
                 'category': category,
                 'content_hash': content_hash,
                 'logical_name': output.get('logical_name', ''),
+                **({'mime_type': output['mime_type']} if output.get('mime_type') else {}),
+                **({'size_bytes': output['size_bytes']} if output.get('size_bytes') is not None else {}),
             })
 
         if node_previews:

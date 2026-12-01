@@ -38,6 +38,10 @@ import { initializeSettingsOauthConnections } from './settings-oauth-connections
 import { initializeK8sClustersPage } from './k8s-clusters.js';
 import { initBudgetsPanel } from './settings-budgets.js';
 import { setActiveTab, getActiveTab } from './tab-state.js';
+// V112-ROLE-VIEWS (owner 11-30, [V:1.1.2]) — the three UI views. applySettingsViewFilter
+// only ever HIDES tabs the role/edition gates above already revealed (AND rule);
+// initViewPanel wires the Settings -> View tab (always visible, every user).
+import { applySettingsViewFilter, getViewPreference, initViewPanel } from './ui-view.js';
 import {
     loadSchedulerRuntimeConfig,
     saveSchedulerRuntimeConfig,
@@ -124,6 +128,11 @@ export function initializeSettingsPage() {
                 loadStackTls();
             } else if (panelId === 'main-panel-byok') {
                 _openByokTab();
+            } else if (panelId === 'main-panel-view') {
+                // V112-ROLE-VIEWS — wire the View tab (idempotent; the three
+                // choice buttons call setViewPreference, which repaints the
+                // sidebar + Settings immediately, no re-login).
+                initViewPanel();
             } else if (panelId === 'main-panel-knowledge') {
                 // BUG.B59c (owner Q-B59=A) — the knowledge-sources picker now lives
                 // on the Knowledge Base tab, so it hydrates on THIS click. Fire-and-
@@ -194,32 +203,18 @@ async function verifyAccess() {
         currentUser = await me.get();
         isSuperAdmin = currentUser.parent_user_id === null;
 
-        if (!isSuperAdmin) {
-            // Non-super-admin trying to access settings
-            const pageContent = document.getElementById('page-content');
-            if (pageContent) {
-                pageContent.innerHTML = `
-                    <div class="flex items-center justify-center min-h-screen">
-                        <div class="bg-red-50 border border-red-200 rounded-lg p-8 max-w-md">
-                            <div class="flex items-center mb-4">
-                                <svg class="w-8 h-8 text-red-600 mr-3" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                                    <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/>
-                                </svg>
-                                <h2 class="text-xl font-bold text-red-800">Access Denied</h2>
-                            </div>
-                            <p class="text-red-700">
-                                You do not have permission to access the Settings page.
-                                This page is restricted to super administrators only.
-                            </p>
-                            <button onclick="window.location.hash = '#home'" class="mt-6 bg-red-600 hover:bg-red-700 text-white px-6 py-2 rounded-lg transition-colors">
-                                Return to Home
-                            </button>
-                        </div>
-                    </div>
-                `;
-            }
-            return; // Stop initialization
-        }
+        // V112-ROLE-VIEWS (owner 11-30, [V:1.1.2]) — the Settings page is NO
+        // LONGER super-admin-only. The USER view (the default for EVERY user,
+        // admin or not) shows Settings with a cut-down list: Secrets, API keys,
+        // AI configuration, Knowledge base, Permissions — so the old Access-
+        // Denied screen is gone and every user can reach it.
+        // HIDING ONLY, not security: the per-tab role/edition gates below plus
+        // the VIEW filter hide everything the user may not see, and every
+        // Settings endpoint keeps its own server-side check (403 either way).
+        // The VIEW filter runs LAST (AND rule: an item shows only if the gate
+        // AND the view allow it).
+        const _uiView = await getViewPreference();
+        window.__uiView = _uiView;
 
         // Platform-admin-only tabs in Settings:
         //   - main-tab-ai           (AI Configuration, LDF-4 #1) — now also
@@ -287,6 +282,12 @@ async function verifyAccess() {
 
         // Default tab: platform admin lands on Integrations (where
         // they configure SMTP). Tenant admins land on Secrets since
+        // V112-ROLE-VIEWS — apply the VIEW filter AFTER every role/edition
+        // gate above has run (AND rule: an item shows only if the gate AND
+        // the view allow it; the filter only ever adds 'hidden'). The View
+        // tab itself is never hidden, so any user can switch back.
+        applySettingsViewFilter(_uiView);
+
         // Integrations is hidden for them. The HTML default-active
         // class is on Integrations, so we also need to flip that
         // visually for tenant admins so they don't land on a hidden

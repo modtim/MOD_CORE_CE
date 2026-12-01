@@ -1057,12 +1057,14 @@ func TestC8W1SecretTargetName(t *testing.T) {
 	}
 }
 
-// N1/N3. writeStackSecrets accepts a prefixed name (into the 0700 identity
-// sub-dir) and an unprefixed legacy name side by side.
+// N1/N3. writeStackSecrets accepts a prefixed name (into the 0755 identity
+// sub-dir) and an unprefixed legacy name side by side. The API sends the
+// identity token with mode 0444 so a service user other than the worker's
+// euid can read it; a legacy secret keeps its own 0400.
 func TestC8W1WriteStackSecretsIdentitySubdir(t *testing.T) {
 	dir := t.TempDir()
 	_, vals, err := writeStackSecrets(dir, []transport.StackSecretFile{
-		{Name: "identity/mod_identity_token", ContentB64: b64Of("tok-1"), Mode: "0400"},
+		{Name: "identity/mod_identity_token", ContentB64: b64Of("tok-1"), Mode: "0444"},
 		{Name: "legacy_plain", ContentB64: b64Of("leg-1"), Mode: "0400"},
 	})
 	if err != nil {
@@ -1074,12 +1076,12 @@ func TestC8W1WriteStackSecretsIdentitySubdir(t *testing.T) {
 	sub := filepath.Join(dir, identitySubdir)
 	if fi, err := os.Stat(sub); err != nil {
 		t.Fatalf("identity sub-dir missing: %v", err)
-	} else if fi.Mode().Perm() != 0o700 {
-		t.Fatalf("identity sub-dir mode = %o, want 0700", fi.Mode().Perm())
+	} else if fi.Mode().Perm() != 0o755 {
+		t.Fatalf("identity sub-dir mode = %o, want 0755", fi.Mode().Perm())
 	}
 	rel := filepath.Join(identitySubdir, "mod_identity_token")
-	if modeAt(dir, rel) != 0o400 {
-		t.Fatalf("identity secret mode = %o, want 0400", modeAt(dir, rel))
+	if modeAt(dir, rel) != 0o444 {
+		t.Fatalf("identity secret mode = %o, want 0444", modeAt(dir, rel))
 	}
 	if contentAt(dir, rel) != "tok-1" {
 		t.Fatalf("identity secret content wrong")

@@ -121,13 +121,33 @@ function _oauthClear(host) {
 }
 
 function _oauthRenderProviders(host, providers, isAdmin) {
+  if (!providers.length) {
+    const empty = _oauthEl('p', 'text-sm text-gray-500');
+    empty.textContent = 'No OAuth providers registered.';
+    host.appendChild(empty);
+    return;
+  }
+  // V112-1130 layout pass: the providers read as one long stack before — they
+  // now sit in a responsive grid (owner 11-30: "it doesn't look good at all").
+  const grid = _oauthEl('div', 'oauth-providers-grid grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3');
+  host.appendChild(grid);
   providers.forEach((p) => {
     const name = typeof p.provider === 'string' ? p.provider : String(p.provider ?? '');
     const row = _oauthEl('div', 'oauth-provider-row flex items-center gap-2 py-1');
     row.appendChild(_oauthEl('span', 'text-sm text-gray-800', name));
     row.appendChild(_oauthBadge(p.configured ? 'Configured' : 'Not configured', !p.configured));
+    if (!p.configured) {
+      // WHY the button is disabled, spelled out inline (owner 11-30: "the connect
+      // buttons don't work"): a fresh install has no OAuth client credentials,
+      // so the row says exactly what to set — the tenant Vault secrets the
+      // service reads (services/oauth_broker.py _client_credentials:
+      // oauth_client_id_<provider> + oauth_client_secret_<provider>).
+      const setup = _oauthEl('span', 'oauth-provider-setup text-xs text-gray-500');
+      setup.textContent = `Not configured: store the tenant Vault secrets oauth_client_id_${name} and oauth_client_secret_${name} (Settings -> Secrets), then Connect.`;
+      row.appendChild(setup);
+    }
     if (isAdmin) {
-      const btn = _oauthEl('button', 'px-3 py-1 text-xs rounded border-gray-300');
+      const btn = _oauthEl('button', 'px-3 py-1 text-xs rounded border-gray-300 bg-white');
       btn.textContent = 'Connect';
       if (!p.configured) {
         btn.disabled = true;
@@ -137,11 +157,18 @@ function _oauthRenderProviders(host, providers, isAdmin) {
       }
       row.appendChild(btn);
     }
-    host.appendChild(row);
+    grid.appendChild(row);
   });
 }
 
 function _oauthRenderConnections(host, rows, isAdmin) {
+  if (!rows.length) {
+    // Proper empty state (owner 11-30: bare table headers read as a broken stack).
+    const empty = _oauthEl('p', 'oauth-connections-empty text-sm text-gray-500');
+    empty.textContent = 'No connections yet — connect a provider above to link its account.';
+    host.appendChild(empty);
+    return;
+  }
   const table = _oauthEl('table', 'oauth-connections-table w-full border border-gray-200 rounded-md text-sm');
   const head = _oauthEl('tr');
   const headers = ['Provider', 'Account', 'Scopes', 'Status', 'Expires', 'Created'];
@@ -239,13 +266,21 @@ export async function initializeSettingsOauthConnections() {
   _oauthContainer.appendChild(_oauthStatusEl);
   await _oauthConnectedToast();
   const isAdmin = await _oauthIsTenantAdmin();
+  // V112-1130 layout pass: the panel reads as one long stack before — it is now
+  // a card (title + one-line description + the two hosts), matching the other
+  // Settings cards (bg-white border rounded p-5).
+  const card = _oauthEl('div', 'oauth-connections-card bg-white border border-gray-200 rounded-lg p-5 space-y-4');
+  _oauthContainer.appendChild(card);
   const heading = _oauthEl('h3', 'text-lg font-medium text-gray-800 mb-2');
   heading.textContent = 'OAuth connections';
-  _oauthContainer.appendChild(heading);
+  card.appendChild(heading);
+  const intro = _oauthEl('p', 'text-sm text-gray-500 mb-3');
+  intro.textContent = 'Link an external account (Google, GitHub, Slack, …). Each provider needs its own client credentials in this tenant\'s Vault; connections are tenant-wide.';
+  card.appendChild(intro);
   const providersHost = _oauthEl('div', 'oauth-providers-host');
   _oauthConnectionsHost = _oauthEl('div', 'oauth-connections-host');
-  _oauthContainer.appendChild(providersHost);
-  _oauthContainer.appendChild(_oauthConnectionsHost);
+  card.appendChild(providersHost);
+  card.appendChild(_oauthConnectionsHost);
   _oauthRenderProviders(providersHost, await _oauthLoadProviders(), isAdmin);
   _oauthRenderConnections(_oauthConnectionsHost, await _oauthLoadConnections(), isAdmin);
 }

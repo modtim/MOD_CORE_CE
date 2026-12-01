@@ -7,7 +7,7 @@
 //   1) the 7 reference anchors (files, workflows, marketplace, compliance-center,
 //      security, workers, capture-devices) carry data-theme-key=<key> in
 //      dashboard-shell.html, and the OZ-A3 guard's own anchor regex still sees
-//      30 anchors with today's literals unchanged (the attribute cannot break
+//      29 anchors with today's literals unchanged (the attribute cannot break
 //      open-core/tests/test_mod_theme_names_off_equals_today_literals.py);
 //   2) the 6 page h1s that exist carry data-theme-key (workflows has NO page
 //      file: ui.js redirects #workflows to the external WORKFLOWS_URL);
@@ -28,13 +28,15 @@ const DASH = path.resolve(__dirname, '..');
 const read = (rel) => fs.readFileSync(path.join(DASH, rel), 'utf8');
 
 const KEYS = ['files', 'workflows', 'marketplace', 'compliance-center', 'security', 'workers', 'capture-devices'];
+// Workers has NO sidebar row (owner 12-01): its label key lives on the System page tab only.
+const SHELL_KEYS = KEYS.filter((k) => k !== 'workers');
 const LITERALS = { files: 'Data', workflows: 'Workflow Builder', marketplace: 'Marketplace', 'compliance-center': 'Compliance', security: 'Security', workers: 'Workers', 'capture-devices': 'Capture Devices' };
 
 // --- 1) the 7 sidebar anchors -------------------------------------------
 const shell = read('pages/dashboard-shell.html');
 // ONE hook (11-14 unify): data-theme-key sits on the label span whose text is the name,
 // never on the <a> (a textContent write on the <a> would wipe its svg icon).
-for (const key of KEYS) {
+for (const key of SHELL_KEYS) {
   assert.ok(new RegExp(`<a href="#${key}"[\\s\\S]{0,1200}?<span class="ml-3" data-theme-key="${key}">`).test(shell),
     `sidebar label span inside #${key} must carry data-theme-key="${key}"`);
   assert.ok(!new RegExp(`<a href="#${key}"[^>]*data-theme-key=`).test(shell),
@@ -50,8 +52,9 @@ for (const key of KEYS) {
 }
 const A3_ANCHOR_RE = /<a href="#([a-z-]+)"[^>]*class="[^"]*nav-link[^"]*"/g;
 const ids = [...shell.matchAll(A3_ANCHOR_RE)].map((m) => m[1]);
-assert.strictEqual(ids.length, 30, `A3 guard expects 30 nav anchors, got ${ids.length}`);
-for (const key of KEYS) {
+assert.ok(!/id="workers-nav-link"/.test(shell), 'no Workers sidebar row (12-01)');
+assert.strictEqual(ids.length, 29, `A3 guard expects 29 nav anchors, got ${ids.length}`);
+for (const key of SHELL_KEYS) {
   const at = shell.match(new RegExp(`<a href="#${key}"[^>]*>`));
   assert.ok(at, `anchor #${key} tag must still parse`);
   // Tolerant of another lane's per-span attribute (e.g. data-oz-key): the

@@ -461,6 +461,19 @@ export async function loadFiles(parentId, opts = {}) {
                     _previewCogName = item.name;
                     _previewOwnerId = item.owner_id;
                     if (!isFolder) {
+                        // BUG-FILES-PREVIEW-SHARE-BTN-1128: openPreview() is async
+                        // and awaits the marking-banner capability check BEFORE it
+                        // unhides the panel, so the header, the tab bar and the
+                        // Share button loadPreviewPermissions() puts in the actions
+                        // div stayed display:none (the `hidden` class) until that
+                        // fetch resolved — a hand tester clicking Share right
+                        // after the row click missed it (CPU4-RC5-FILE-ACL-UI-CHECK
+                        // F-3). Unhide the panel synchronously here; openPreview()
+                        // repeats the same two lines after its await (idempotent).
+                        const previewPlaceholder = document.getElementById('preview-placeholder');
+                        const previewActive = document.getElementById('preview-active');
+                        if (previewPlaceholder) previewPlaceholder.classList.add('hidden');
+                        if (previewActive) previewActive.classList.remove('hidden');
                         openPreview(item);
                         // Refresh the permissions list for THIS file so the panel
                         // doesn't keep showing the previously-opened file.

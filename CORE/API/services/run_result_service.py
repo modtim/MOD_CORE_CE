@@ -55,13 +55,22 @@ def _get_viewable_run(db, *, run_id: int, tenant_id: int, user: "models.User") -
     Tenant-scoped fetch first (a run in another tenant resolves to None ->
     404, never 403, so run ids do not leak across tenants), then the same
     per-workflow view gate the other run-content endpoints use.
+
+    V112-OWN-RUN-LOGS-1130 (owner Tim 11-30): the gate is
+    ``resource_permissions.can_read_run`` = the existing per-workflow view gate
+    OR the caller STARTED the run themselves (``is_own_run``: the run's
+    ``triggered_by_user_id`` is the caller, same tenant). A person who holds only
+    ``execute`` on the workflow can still read the result of a run they started —
+    that is how they file a bug report. Another person's run keeps the exact
+    current view answer, so it stays a 404; tenant scoping is resolved first
+    either way.
     """
-    from resource_permissions import can_view_workflow_run
+    from resource_permissions import can_read_run
 
     db_workflow_run = crud.get_workflow_run_by_id(db, run_id=run_id, tenant_id=tenant_id)
     if not db_workflow_run:
         raise NotFoundError("Workflow run not found")
-    if not can_view_workflow_run(db, user, db_workflow_run):
+    if not can_read_run(db, user, db_workflow_run):
         raise NotFoundError("Workflow run not found")
     return db_workflow_run
 

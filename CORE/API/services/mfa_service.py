@@ -27,6 +27,7 @@ from urllib.parse import urlencode
 from sqlalchemy.orm import Session
 
 import models
+from utils.paid_import import is_ce_edition as _is_ce_edition
 from services import kc_mfa
 from services import platform_settings as psr
 from services._base import ConflictError, NotFoundError, ServiceError
@@ -161,6 +162,14 @@ def mfa_status(db: Session, current_user: models.User,
         MFA_REQUIRED_FOR_ADMINS_SETTING, db)
     if _setting(MFA_REQUIRED_FOR_ALL_SETTING, db):
         required = True
+    # V112-CE-MFA-REQUIRED-FALLBACK-FALSE — CE never advertises a 'required'
+    # MFA line on the account page. The two auth.mfa_required_* settings are
+    # still readable in a CE install (a value set before the hide survives, and
+    # CORE/startup/keycloak-init.sh seeds realm defaults), so the edition
+    # fallback is forced here rather than relying on the setting being absent.
+    # Paid (pro/saas) behaviour is byte-identical to before.
+    if _is_ce_edition():
+        required = False
     exempt = is_exempt_account(
         current_user.username, current_user.email,
         is_service_account=bool(getattr(current_user, "is_service_account", False)))

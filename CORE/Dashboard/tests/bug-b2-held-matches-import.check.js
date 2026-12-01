@@ -66,7 +66,10 @@ const expectedExports = [
     'webhooks', 'storageConnections', 'tenantStorage', 'adminStorage',
     'tenantDsar', 'platformDsarRequests', 'securityNotices', 'accessReviews',
     'complianceProfiles', 'permissions', 'permissionRequests', 'apiKeys',
-    'burst', 'burstAccounts', 'notifications', 'files',
+    // 'burst' dropped from the list: 2acd17ffe5 (FU3-BURST-03-DASH-API-BURSTJS) removed
+    // the burst-to-MOD api.js client and burst.js on the owner's decision; burstAccounts
+    // (the tenant-admin client) stays.
+    'burstAccounts', 'notifications', 'files',
 ];
 for (const name of expectedExports) {
     const re = new RegExp(`\\bexport\\b[\\s\\S]{0,80}?\\b${name}\\b`);

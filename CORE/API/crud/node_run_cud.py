@@ -145,6 +145,12 @@ def get_workflow_runs(
             # GY.C7 — run's effective data-classification label (highest label
             # among its input cogs). Resolved in ONE batched query below.
             "data_classification": _gy_c7_labels.get(run.id),
+            # STACK-CALL-CALLER-IDENTITY slice 4 — the stack that asked for
+            # this run (null when none did); plain columns, no join.
+            "initiated_by_stack": (
+                {"stack_id": run.initiated_by_stack_id,
+                 "service": run.initiated_by_stack_service}
+                if run.initiated_by_stack_id is not None else None),
             # Guarded by include_details: when lightweight, do NOT touch
             # run.node_runs / run.run_files — accessing an un-eager-loaded
             # collection would lazy-load it (an N+1 query per run).

@@ -50,12 +50,55 @@ import os
 import threading
 import time
 from dataclasses import dataclass, field
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 from services import platform_settings as _psr
 from product_names import themed_logger
 
 logger = themed_logger(__name__, 'stacks')
+
+# ---------------------------------------------------------------------------
+# WAKE.2.4b (tasks.md:511) — controller-failure health signal
+# ---------------------------------------------------------------------------
+# Every fault the wake controller swallows (a resolve that raises, an audit row
+# that cannot be written, a placement lookup that fails, a redrive row that dies)
+# used to leave only a debug log line: a BROKEN controller looked identical to a
+# healthy one from the outside. `note_controller_failure` makes each swallowed
+# fault named and COUNTABLE. The counter is process-global (the controller is a
+# singleton policy, not a per-request object), never reset in production, and
+# the wake-metrics payload surfaces it as `controller_failures` +
+# `controller_failure_sites` so an operator can see "the wake controller has
+# swallowed N faults, here is where" instead of discovering silence.
+# This changes NO wake behaviour: it only records, next to the existing log.
+_CONTROLLER_FAILURE_LOCK = threading.Lock()
+_controller_failures: Dict[str, int] = {}
+
+
+def note_controller_failure(site: str) -> None:
+    """Record one swallowed controller fault at `site` (the first statement of
+    every instrumented except path). Never raises, never changes behaviour."""
+    with _CONTROLLER_FAILURE_LOCK:
+        _controller_failures[site] = _controller_failures.get(site, 0) + 1
+
+
+def controller_failure_count() -> int:
+    """Total controller faults recorded since process start (the health signal).
+    0 means the controller has run its fault-free path in this process."""
+    with _CONTROLLER_FAILURE_LOCK:
+        return sum(_controller_failures.values())
+
+
+def controller_failure_sites() -> Dict[str, int]:
+    """Per-site breakdown of the recorded faults (operator-facing detail)."""
+    with _CONTROLLER_FAILURE_LOCK:
+        return dict(_controller_failures)
+
+
+def reset_controller_failures() -> None:
+    """Test-only: zero the counters so a unit test can assert exact deltas."""
+    with _CONTROLLER_FAILURE_LOCK:
+        _controller_failures.clear()
+
 
 # ---------------------------------------------------------------------------
 # Platform settings (admin-toggleable, never env vars).
@@ -270,6 +313,7 @@ def resolve_required_stack(node, *, tenant_id: Optional[int] = None) -> Optional
             return StackRef(key=node_kind, stack_name=spec.stack_name,
                             tenant_id=tid, family="nim")
     except Exception:  # noqa: BLE001 — resolution must never wedge dispatch
+        note_controller_failure("resolve.nim")
         logger.debug("stack_wake: NIM resolve failed for %s", node_kind, exc_info=True)
 
     # (2b/c) brand VLM / SDXL consuming nodes.
@@ -283,6 +327,7 @@ def resolve_required_stack(node, *, tenant_id: Optional[int] = None) -> Optional
             return StackRef(key=node_kind, stack_name=sdxl_name,
                             tenant_id=tid, family="sdxl")
     except Exception:  # noqa: BLE001
+        note_controller_failure("resolve.brand")
         logger.debug("stack_wake: brand resolve failed for %s", node_kind, exc_info=True)
 
     # (2d) the served / wizard LLM (the fast generator, alias `ollama`).
@@ -300,6 +345,7 @@ def resolve_required_stack(node, *, tenant_id: Optional[int] = None) -> Optional
             return StackRef(key="wizard-llm", stack_name=_mai.GENERATOR_STACK_NAME,
                             tenant_id=tid, family="llm")
         except Exception:  # noqa: BLE001
+            note_controller_failure("resolve.llm")
             logger.debug("stack_wake: llm resolve failed", exc_info=True)
 
     return None
@@ -444,6 +490,7 @@ def _audit(db, ref: StackRef, action: str, prior_state: str, reason: str,
             },
         ))
     except Exception:  # noqa: BLE001
+        note_controller_failure("audit.append")
         logger.debug("stack_wake: audit append failed for %s/%s",
                      ref.stack_name, action, exc_info=True)
 
@@ -474,6 +521,7 @@ def _weights_source(db, row) -> str:
                 .first())
         return "cached" if row2 is not None else "fetched"
     except Exception:  # noqa: BLE001 — the marker must never fail the wake
+        note_controller_failure("weights_source")
         logger.debug("stack_wake: weights-source check failed for %s",
                      getattr(row, "name", "?"), exc_info=True)
         return "unknown"
@@ -512,6 +560,7 @@ def _audit_ready(db, ref: StackRef, row, actor: Optional[int],
         ))
         db.commit()
     except Exception:  # noqa: BLE001
+        note_controller_failure("audit.ready")
         try:
             db.rollback()
         except Exception:
@@ -568,6 +617,7 @@ def _safely_freeable(db, competitor, requester_ref: StackRef) -> bool:
         if _stack_has_inflight_task(db, comp_ref):
             return False  # live work needs it → never evict
     except Exception:  # noqa: BLE001 — if we cannot prove it idle, do not evict
+        note_controller_failure("placement.inflight_check")
         logger.debug("stack_wake: in-flight check failed for competitor %s",
                      getattr(competitor, "name", "?"), exc_info=True)
         return False
@@ -606,6 +656,7 @@ def _resident_slack(db, competitor) -> tuple:
     try:
         return stack_predictive.resident_slack(db, competitor)
     except Exception:  # noqa: BLE001 — unprovable slack → treat as non-recoverable
+        note_controller_failure("placement.resident_slack")
         logger.debug("stack_wake: resident-slack read failed for %s",
                      getattr(competitor, "name", "?"), exc_info=True)
         return False, 0.0, 0.0
@@ -666,6 +717,7 @@ def _cached_eligible_host(db, row, demand) -> Optional[str]:
             if satisfies(available_devices(db, w), demand):
                 return w.worker_name
     except Exception:  # noqa: BLE001 — the preference must never fail the wake
+        note_controller_failure("placement.host_locality")
         logger.debug("stack_wake: weight-locality host lookup failed",
                      exc_info=True)
     return None
@@ -1526,6 +1578,7 @@ def redrive_held_tasks(db) -> int:
             result = ensure_for_node(
                 db, node, tenant_id=task.tenant_id, task=task)
         except Exception:  # noqa: BLE001 — one row must never stop the sweep
+            note_controller_failure("redrive.ensure_for_node")
             logger.debug("stack_wake: redrive failed for task %s",
                          getattr(task, "id", "?"), exc_info=True)
             continue
@@ -1546,6 +1599,7 @@ def redrive_held_tasks(db) -> int:
             db.flush()
             cleared += 1
         except Exception:  # noqa: BLE001 — report but do not abort the sweep
+            note_controller_failure("redrive.clear_marker")
             logger.debug("stack_wake: failed to clear marker on task %s",
                          getattr(task, "id", "?"), exc_info=True)
     if rows:
@@ -1580,6 +1634,7 @@ def release_for_task(db, task, *, actor: Optional[int] = None) -> ReleaseResult:
         if hint:
             lookup_key["requires_stack"] = hint
     except Exception:  # noqa: BLE001
+        note_controller_failure("release_for_task.unreadable")
         return ReleaseResult(slept=False, reason="unreadable task")
     ref = resolve_required_stack(lookup_key, tenant_id=tenant_id)
     return release_stack(db, ref, task=task, actor=actor)
@@ -1600,6 +1655,7 @@ def ensure_llm_ready_for_base_url(db, base_url: str, *,
             return EnsureResult(ready=False, reason="wizard-llm not resolvable")
         return ensure_stack_ready(db, ref, actor=actor)
     except Exception:  # noqa: BLE001
+        note_controller_failure("wizard_llm.ensure")
         logger.debug("stack_wake: wizard LLM ensure failed for %s", base_url,
                      exc_info=True)
         return EnsureResult(ready=False, reason="ensure raised (ignored)")

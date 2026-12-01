@@ -96,6 +96,7 @@ DOMAIN_REGISTRARS: tuple[tuple[str, str], ...] = (
     ("tts", "register_tts"),
     ("web_scraper", "register_web_scraper"),
     ("webhook_post", "register_webhook_post"),
+    ("stack_service_call", "register_stack_service_call"),
 )
 
 # ---------------------------------------------------------------------------

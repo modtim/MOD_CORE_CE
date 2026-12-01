@@ -625,7 +625,7 @@ def list_network_zones_view(db: Session) -> List[str]:
 
 def get_noah_fleet_view(db: Session) -> Dict[str, Any]:
     from utils.paid_import import require_paid
-    _noah = require_paid("services.noah", "NOAH idle-worker harvest")
+    _noah = require_paid("services.noah", "Field idle-worker harvest")
 
     platform = _noah.get_platform_noah(db)
     db.commit()
@@ -669,7 +669,7 @@ def get_noah_fleet_view(db: Session) -> Dict[str, Any]:
 
 def get_worker_noah_settings_view(db: Session, worker_name: str) -> Dict[str, Any]:
     from utils.paid_import import require_paid
-    _noah = require_paid("services.noah", "NOAH idle-worker harvest")
+    _noah = require_paid("services.noah", "Field idle-worker harvest")
 
     worker = get_worker_or_404(db, worker_name)
     fields = ("enabled", "sustained_quiet_s", "pause_grace_s", "plugged_in_only",
@@ -688,7 +688,7 @@ def set_worker_noah_settings_view(
     db: Session, worker_name: str, *, inherit: bool, values: Dict[str, Any]
 ) -> Dict[str, Any]:
     from utils.paid_import import require_paid
-    _noah = require_paid("services.noah", "NOAH idle-worker harvest")
+    _noah = require_paid("services.noah", "Field idle-worker harvest")
 
     worker = get_worker_or_404(db, worker_name)
     fields = ("enabled", "sustained_quiet_s", "pause_grace_s", "plugged_in_only",

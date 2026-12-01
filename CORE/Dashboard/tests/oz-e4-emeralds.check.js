@@ -14,7 +14,9 @@
 //   3) That span sits between id="main-tab-stacks" and the next </button>,
 //      and the svg icon is still inside that button.
 //   4) id= / href= / main-panel-stacks line counts equal the pre-edit
-//      HEAD baseline (278 / 5 / 1 per grep -c).
+//      HEAD baseline (265 / 4 / 1 per grep -c; refreshed 11-28 by
+//      TTEST-DASH-SYSTEM-TABS-GROUP-1128: sub-tab removal 74435bf5ee
+//      + Managers theme rework 4e7bf80fd3 changed the page, owner-approved).
 
 const fs = require('node:fs');
 const path = require('node:path');
@@ -51,8 +53,8 @@ assert.ok(html.slice(btnStart, btnEnd).includes('<svg'), 'svg icon missing from 
 const idCount = lines.filter((l) => l.includes('id=')).length;
 const hrefCount = lines.filter((l) => l.includes('href=')).length;
 const panelCount = lines.filter((l) => l.includes('main-panel-stacks')).length;
-assert.strictEqual(idCount, 278, 'id= line count changed: ' + idCount);
-assert.strictEqual(hrefCount, 5, 'href= line count changed: ' + hrefCount);
+assert.strictEqual(idCount, 265, 'id= line count changed: ' + idCount);
+assert.strictEqual(hrefCount, 4, 'href= line count changed: ' + hrefCount);
 assert.strictEqual(panelCount, 1, 'main-panel-stacks count changed: ' + panelCount);
 
 console.log('oz-e4-emeralds.check.js: 4 checks passed');

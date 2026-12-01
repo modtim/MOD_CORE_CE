@@ -2292,6 +2292,36 @@ class WorkflowRun(SoftDeleteWithActorMixin, Base):
     workflow_version_id = Column(ForeignKey("workflow_versions.id"), index=True)
     triggered_by_user_id = Column(ForeignKey("users.id"))
     triggered_by_trigger_id = Column(ForeignKey("workflow_triggers.id"))
+    # STACK-CALL-CALLER-IDENTITY slice 3 (design 2b-5): when a run was started
+    # through the OBO endpoint, WHICH stack asked for it and which of its
+    # services made the call. Plain ints, NO FK (the stack may be long gone;
+    # the record must survive), nullable, no default, no backfill.
+    initiated_by_stack_id = Column(Integer, nullable=True)
+    initiated_by_stack_service = Column(String(64), nullable=True)
+    # BUILD-APPKEY-RUN-ENDPOINTS-1130 [V:1.1.2] — WHICH API key started this run.
+    # An App key's `triggered_by_user_id` is the App's backing SERVICE user, so
+    # "was this run started by THIS key" was unanswerable from the row: the run
+    # panels, cancel and the output reads for an App had nothing per-key to check.
+    # Plain Integer, NO FK (the key may be long gone; the record must survive -
+    # same rule as initiated_by_stack_id), nullable, no default, no backfill:
+    # rows written before migrations/20261130a keep NULL and fall back to the
+    # only identity the row carries (see services/app_key_scope.run_started_by_key).
+    initiated_by_api_key_id = Column(Integer, nullable=True)
+    # BUILD-REPORTBACK-PERSON-1129 (design option c, owner-approved 11-29) —
+    # the SECOND hop of a delegated job: a stack's own service starts a
+    # report-back run hours after the person's 120 s OBO window lapsed. The
+    # handle the manager sends back is the ORIGIN RUN ID (W1); MOD re-derives
+    # the person, the stack and the tenant from rows only the OBO run route
+    # can write (``triggered_by_user_id`` + ``initiated_by_stack_id`` + a
+    # ``stack_obo_token_uses`` row pointing at W1) and stamps THIS run with
+    # what it proved. Plain ints, NO FK (same reason as the two above: the
+    # person may be soft-deleted and the origin run may be long gone; the
+    # record must survive), nullable, no default, no backfill. Written ONLY
+    # by POST /v1/stacks/{id}/on-behalf-of/report-back/runs, never from the
+    # body. ``triggered_by_user_id`` on the report-back run stays the ACTING
+    # service user (owner OQ-5 = A: authority = who acted).
+    report_back_origin_run_id = Column(Integer, nullable=True)
+    report_back_person_user_id = Column(Integer, nullable=True)
     # project-agent §3.1 — the project this run was dispatched for.
     #
     # WorkflowRunEvent hangs off a single workflow_run_id, so an agent that
@@ -17495,6 +17525,134 @@ class StorageMoveJob(Base):
         Index("ix_storage_move_jobs_tenant_connection",
               "tenant_id", "connection_id"),
         Index("ix_storage_move_jobs_status", "status"),
+    )
+
+
+class StackOboTokenUse(Base):
+    """STACK-CALL-CALLER-IDENTITY slice 3 (design 1b/2b jti burn) —
+    ``stack_obo_token_uses``: one row per OBO token USE (the jti is burned
+    here so a captured token cannot be replayed; UNIQUE(stack_id, jti) is
+    the single-use enforcement). Rows are history: never deleted.
+
+    ``id`` is BIGSERIAL PRIMARY KEY in the migration (never a max()-subquery
+    DEFAULT — Postgres rejects subqueries in DEFAULT). The FK to
+    ``workflow_runs`` is ON DELETE SET NULL (two words) so the use record
+    survives the run it points at.
+    """
+    __tablename__ = "stack_obo_token_uses"
+
+    id = Column(BigInteger().with_variant(Integer, "sqlite"),
+                primary_key=True, autoincrement=True)
+    tenant_id = Column(Integer, nullable=False)
+    stack_id = Column(Integer, nullable=False)
+    jti = Column(String(64), nullable=False)
+    request_hash = Column(String(64), nullable=False)
+    workflow_run_id = Column(ForeignKey("workflow_runs.id",
+                                        ondelete="SET NULL"),
+                             nullable=True)
+    # BUILD-REPORTBACK-PERSON-1129 (owner OQ-4 = A) — the BOUNDED second hop.
+    # The handle a manager sends back is the ORIGIN RUN ID, so the burn row
+    # that already proves that run happened is also the counter for what may
+    # be started against it: ONE report-back per (origin_run_id, workflow_id),
+    # enforced by one atomic UPDATE ... WHERE report_back_uses < 1 in
+    # routers/stack_obo.py (the same shape as the git broker's bounded
+    # contract replays on ``stack_git_token_uses``). Migration
+    # 20261129c_report_back_person_columns.py adds the column.
+    report_back_uses = Column(Integer, nullable=False, default=0,
+                               server_default="0")
+    created_at = Column(DateTime(timezone=True), nullable=False,
+                        server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("stack_id", "jti",
+                         name="stack_obo_token_uses_single_use"),
+    )
+
+
+class StackGitTokenUse(Base):
+    """GIT-BROKER-TOKEN-1128 — ``stack_git_token_uses``: ONE row per git
+    token jti with per-phase USE counters (git protocol v2 makes a clone
+    THREE HTTP calls — info/refs, ls-refs POST, fetch POST — so a single-
+    use burn would break real git; the CONTRACT replays are BOUNDED:
+    info_refs_uses <= 2, rpc_uses <= 6, enforced by one atomic
+    UPDATE ... WHERE <phase>_uses < limit in services/stack_git_broker.py,
+    plus the 120 s TTL). Rows are history: never deleted. No FK (the stack
+    may be long gone; the record survives).
+
+    ``id`` is BIGSERIAL PRIMARY KEY in the migration (never a max()-subquery
+    DEFAULT — Postgres rejects subqueries in DEFAULT).
+    """
+    __tablename__ = "stack_git_token_uses"
+
+    id = Column(BigInteger().with_variant(Integer, "sqlite"),
+                primary_key=True, autoincrement=True)
+    tenant_id = Column(Integer, nullable=False)
+    stack_id = Column(Integer, nullable=False)
+    jti = Column(String(64), nullable=False)
+    alias = Column(String(32), nullable=False)
+    op = Column(String(8), nullable=False)
+    info_refs_uses = Column(Integer, nullable=False, default=0,
+                            server_default="0")
+    rpc_uses = Column(Integer, nullable=False, default=0,
+                      server_default="0")
+    created_at = Column(DateTime(timezone=True), nullable=False,
+                        server_default=func.now())
+    last_used_at = Column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        UniqueConstraint("stack_id", "jti",
+                         name="stack_git_token_uses_single_use"),
+    )
+
+
+class StackOboRefresh(Base):
+    """BUILD-OBO-REFRESH-ROUTE-1129 — ``stack_obo_refreshes``: the refresh
+    ledger for ``POST /v1/stacks/{id}/on-behalf-of/refresh``.
+
+    ONE row per SUCCESSFUL refresh: the OLD OBO token's jti (``old_jti``) and
+    the NEW token's jti (``new_jti``), plus the chain bookkeeping the route
+    needs to enforce the window without trusting the tokens' own ``iat``:
+    ``chain_origin_iat`` is the ORIGINAL token's ``iat`` carried forward,
+    ``chain_depth`` counts refreshes since that origin.
+
+    ``UNIQUE(stack_id, old_jti)`` is the replay gate: refreshing the SAME
+    old token twice is refused (403), so a captured refresh response cannot
+    extend a chain. Rows are history: never deleted.
+
+    ``id`` is BIGSERIAL PRIMARY KEY in the migration (never a DEFAULT max()-
+    subquery — Postgres rejects subqueries in DEFAULT). NO FK at all: the
+    jtis are opaque VARCHAR keys, not ids, and the stack may be long gone
+    while the record must survive (same rule as ``stack_git_token_uses``),
+    so there is nothing to write an ON DELETE SET NULL clause for.
+
+    SHARED code: this table ships to CE and Paid; the migration is
+    ``migrations/20261129a_stack_obo_refreshes.py``.
+    """
+    __tablename__ = "stack_obo_refreshes"
+
+    id = Column(BigInteger().with_variant(Integer, "sqlite"),
+                primary_key=True, autoincrement=True)
+    tenant_id = Column(Integer, nullable=False)
+    stack_id = Column(Integer, nullable=False)
+    old_jti = Column(String(64), nullable=False)
+    new_jti = Column(String(64), nullable=False)
+    service = Column(String(64), nullable=False)
+    sub = Column(String(128), nullable=False)
+    chain_origin_iat = Column(BigInteger, nullable=False)
+    # FIX-OBO-REFRESH-REVIEW-1129 (I-5): the chain's identity is the ORIGINAL
+    # token's jti, not its mint SECOND — two chains born in the same second
+    # used to share one count bucket (denial-only, but wrong). `chain_origin_iat`
+    # stays (the window arithmetic needs the timestamp); the COUNT keys on this.
+    chain_origin_jti = Column(String(64), nullable=False, default="",
+                              server_default="")
+    chain_depth = Column(Integer, nullable=False, default=1,
+                         server_default="1")
+    created_at = Column(DateTime(timezone=True), nullable=False,
+                        server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("stack_id", "old_jti",
+                         name="stack_obo_refreshes_one_per_old_jti"),
     )
 
 

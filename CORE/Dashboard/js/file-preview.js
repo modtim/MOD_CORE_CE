@@ -2769,12 +2769,12 @@ export async function openPreview(item) {
     currentPreviewCogId = item.id;
     _currentItem = item;
     _resetMediaInfo();
-    // FX.79 p3a — CUI/ITAR marking banner on this asset (silent: a failed
-    // fetch or an unmarked asset simply leaves the banner empty).
-    loadAssetMarkingBanner(item.id, () => currentPreviewCogId === item.id,
-        // FX.163 p3b4a — the banner's "Clear" button is tenant-admin / superadmin
-        // only; the verdict is resolved from the cached /me (silent → false).
-        await _canClearMarking());
+    // BUG-FILE-PREVIEW-UNHIDE-BEFORE-AWAIT-1128: every synchronous paint step
+    // runs BEFORE the marking-capability await. openPreview() is async and its
+    // first await is _canClearMarking() -> meApi.get() on /me; while that fetch
+    // is in flight the panel used to stay `hidden` (display:none) — header,
+    // tabs, Share button — for any caller other than the Files row click, which
+    // unhides synchronously as its own workaround (BUG-FILES-PREVIEW-SHARE-BTN-1128).
     // Seed the Details tab with what we know synchronously; IMG/VIDEO
     // load callbacks will refresh with dimensions/duration once
     // available.
@@ -2796,6 +2796,15 @@ export async function openPreview(item) {
             <div class="animate-spin rounded-full h-8 w-8 border-b-2 border-primary"></div>
         </div>
     `;
+
+    // FX.79 p3a — CUI/ITAR marking banner on this asset (silent: a failed
+    // fetch or an unmarked asset simply leaves the banner empty).
+    // FX.163 p3b4a — the banner's "Clear" button is tenant-admin / superadmin
+    // only; the verdict is resolved from the cached /me (silent → false).
+    // Still after the await, and still guarded by the current-cog predicate so
+    // a quick second click cannot paint the old banner.
+    loadAssetMarkingBanner(item.id, () => currentPreviewCogId === item.id,
+        await _canClearMarking());
 
     // Metadata — resolveExt prefers backend-supplied authoritative
     // file_extension/mime_type so the visualizer keeps working after a

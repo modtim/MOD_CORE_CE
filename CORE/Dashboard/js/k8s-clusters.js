@@ -128,6 +128,14 @@ function _k8sCapsText(caps) {
 }
 
 function _k8sRenderClusters(host, rows, isAdmin) {
+  if (!rows.length) {
+    // V112-1130: proper empty state — a bare header row read as a broken stack
+    // (owner 11-30: "it doesn't look good at all").
+    const empty = _k8sEl('p', 'k8s-clusters-empty text-sm text-gray-500');
+    empty.textContent = 'No clusters registered yet — add one below to let workers dispatch on it.';
+    host.appendChild(empty);
+    return;
+  }
   const table = _k8sEl('table', 'k8s-clusters-table w-full border border-gray-200 rounded-md text-sm');
   const head = _k8sEl('tr');
   const headers = ['Cluster', 'Mode', 'Probe', 'Probed at'];
@@ -305,12 +313,15 @@ export async function initializeK8sClustersPage() {
   _k8sContainer = container;
   _k8sStatusEl = _k8sEl('div', 'k8s-status text-sm text-gray-500');
   _k8sContainer.appendChild(_k8sStatusEl);
+  // V112-1130 layout pass: card like the other Settings sections (owner 11-30).
+  const card = _k8sEl('div', 'k8s-card bg-white border border-gray-200 rounded-lg p-5 space-y-4');
+  _k8sContainer.appendChild(card);
   const heading = _k8sEl('h3', 'text-lg font-medium text-gray-800 mb-2');
   heading.textContent = 'Kubernetes clusters';
-  _k8sContainer.appendChild(heading);
+  card.appendChild(heading);
   const intro = _k8sEl('p', 'text-sm text-gray-500 mb-3');
   intro.textContent = 'Register the Kubernetes cluster your workers dispatch on. The kubeconfig itself stays in Vault — this page only stores its reference.';
-  _k8sContainer.appendChild(intro);
+  card.appendChild(intro);
   _k8sListHost = _k8sEl('div', 'k8s-clusters-host');
   _k8sContainer.appendChild(_k8sListHost);
   _k8sRenderClusters(_k8sListHost, first.rows, true);

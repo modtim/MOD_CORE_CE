@@ -1797,6 +1797,17 @@ def require_bearer_or_api_key(
                         # An API key carried as a bearer token is still
                         # programmatic. Reading "has a Bearer header" as
                         # interactive is the obvious way to get this wrong.
+                        # APIKEY-BEARER-OWNER-1127 (parity): the X-API-Key
+                        # branch and _resolve_current_user both run the FX.110
+                        # owner gate; this branch used to skip it, so an
+                        # external collaborator's key kept working on the six
+                        # c3-J2b routes after their access expired. Same helper,
+                        # same fail-closed posture; claims is the verified JWT's
+                        # claims, require_terms=True matches the interactive
+                        # branch's hard-coded value. Internal owners never enter
+                        # the gate (zero extra work).
+                        _enforce_external_gate_for_key_owner(
+                            db, user, claims, True)
                         return _mark("programmatic", user, db_api_key)
             else:
                 # BUG-1027p (SECURITY): this branch used to be a bare

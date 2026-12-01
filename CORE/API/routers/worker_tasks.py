@@ -6901,7 +6901,13 @@ async def get_container_logs(
     # task's own tenant_id (or platform admin). Workers only PUSH logs (SendLog
     # -> Redis) via a different endpoint, so this pull-side gate does not affect
     # the ingest path.
-    from resource_permissions import can_view_workflow_run
+    # V112-OWN-RUN-LOGS-1130 (owner Tim 11-30): the gate is can_read_run — the
+    # same view gate OR the caller STARTED the run (own run), so a user holding
+    # only `execute` on the workflow can read the container logs of a run they
+    # started and file a bug report. Another person's run keeps the exact current
+    # answer (404, never 403); tenant isolation and the GY.V4b read-side redaction
+    # below are unchanged.
+    from resource_permissions import can_read_run
     if getattr(caller, "is_platform_admin", False):
         _authorized = True
     elif task.workflow_run_id is not None:
@@ -6909,7 +6915,7 @@ async def get_container_logs(
         _authorized = bool(
             run is not None
             and run.tenant_id == caller.tenant_id
-            and can_view_workflow_run(db, caller, run)
+            and can_read_run(db, caller, run)
         )
     else:
         # No associated run (build/system task): keep the caller's own-tenant
@@ -6994,8 +7000,12 @@ async def get_workflow_run_container_logs(
     # container logs by run id. Workers only PUSH logs (SendLog -> Redis); the
     # only pull consumer is the UI's BuildProgressCard, whose caller owns the
     # build run — so the owner/granted/admin view gate keeps it working.
-    from resource_permissions import can_view_workflow_run
-    if run.tenant_id != caller.tenant_id or not can_view_workflow_run(db, caller, run):
+    # V112-OWN-RUN-LOGS-1130 (owner Tim 11-30): can_read_run — view gate OR the
+    # caller's OWN run (they started it), so execute-only users can read the
+    # aggregated logs of a run they launched. Tenant check stays first; a run
+    # that is neither theirs nor viewable stays a 404.
+    from resource_permissions import can_read_run
+    if run.tenant_id != caller.tenant_id or not can_read_run(db, caller, run):
         raise HTTPException(status_code=404, detail="Workflow run not found")
 
     child_tasks = worker_tasks_status_crud.list_child_tasks_for_workflow_run(db, workflow_run_id)
@@ -9219,6 +9229,30 @@ def enqueue_task_internal(request: TaskEnqueueRequest, db: Session) -> dict:
                 len(_filled_extra),
                 node_data.get('nodeDefinitionId') or node_kind_value,
             )
+    except ImportError:  # NODE-NESTED-DEFAULTS-CE-1129 — CE cut
+        # services/node_config_env_defaults.py is DENIED from CE
+        # (open-core/manifest.yaml deny:), so the import above fails there and
+        # the panel's nested configuration_schema.extra_variables defaults never
+        # reached the node_data bag — an untouched node ran with the container's
+        # built-ins instead of what the config panel showed. Fall back to the
+        # orchestrator's CE-shipping twin (workflow_orchestrator.py is api_allow)
+        # reading the node's already-enriched configuration_schema, so no extra
+        # DB lookup. Same rule: fill-if-missing only (user values, incl. False/0,
+        # always win); secret/password specs never injected. Best-effort.
+        try:
+            from services.workflow_orchestrator import _fill_extra_variable_defaults
+            _filled_extra = _fill_extra_variable_defaults(node_data)
+            if _filled_extra:
+                logger.info(
+                    "filled %d extra_variables default(s) for node %s (CE fallback)",
+                    len(_filled_extra),
+                    node_data.get('nodeDefinitionId') or node_kind_value,
+                )
+        except Exception:  # noqa: BLE001 — a definition-read blip never wedges dispatch
+            logger.warning(
+                "extra_variables defaults skipped for node %s",
+                node_kind_value,
+            )
     except Exception:  # noqa: BLE001 — a definition-read blip never wedges dispatch
         logger.warning(
             "extra_variables defaults skipped for node %s",
@@ -9616,6 +9650,36 @@ def enqueue_task_internal(request: TaskEnqueueRequest, db: Session) -> dict:
         if _flat_cfg:
             payload['_flat_config_keys'] = sorted(
                 k for k in _flat_cfg if not _flat_key_secretish(k)
+            )
+    except ImportError:  # NODE-CONFIG-DEFAULTS-1129 — CE cut
+        # services/node_config_env_defaults.py is DENIED from CE
+        # (open-core/manifest.yaml deny:), so the import above fails there and
+        # the flat configuration_schema defaults (GEO_OP/TEXT_OP/CRYPTO_OP/...)
+        # never reached the container — a node dragged in and run untouched
+        # failed `unknown GEO_OP ''`. Fall back to the orchestrator's CE-shipping
+        # helper (workflow_orchestrator.py is api_allow) reading the node's
+        # already-enriched configuration_schema. Fill-if-missing/blank only; a
+        # user-set value always wins. Best-effort: never fail dispatch.
+        try:
+            from services.workflow_orchestrator import _apply_flat_config_defaults
+            _env_before = dict(payload.get('container_env') or {})
+            payload['container_env'] = _apply_flat_config_defaults(
+                node_data, payload.get('container_env')
+            )
+            _flat_cfg = {
+                k: v for k, v in payload['container_env'].items()
+                if _env_before.get(k) is None or (
+                    isinstance(_env_before.get(k), str) and not _env_before[k].strip()
+                )
+            }
+            if _flat_cfg:
+                payload['_flat_config_keys'] = sorted(
+                    k for k in _flat_cfg if not _flat_key_secretish(k)
+                )
+        except Exception:  # noqa: BLE001 — a definition-read blip never wedges dispatch
+            logger.warning(
+                "flat configuration_schema defaults skipped for node %s",
+                node_data.get('nodeDefinitionId') or node_kind,
             )
     except Exception:  # noqa: BLE001 — a definition-read blip never wedges dispatch
         logger.warning(
@@ -10581,7 +10645,7 @@ def _maybe_cache_short_circuit(db: Session, request, payload: dict):
         _bust = _run_conf.get('cache_bust_nodes') or []
         if str(request.node_id) in {str(x) for x in _bust}:
             return None  # forced re-run for this node — skip the cache
-        input_hash = (payload or {}).get('source_file_location') or ''
+        input_hash = _cache_input_hash(payload or {})
         if not input_hash:
             # Input nodes + export nodes — nothing to key on.
             return None
@@ -10627,6 +10691,27 @@ def _maybe_cache_short_circuit(db: Session, request, payload: dict):
             "file_extension": _hit_ext,
             "size_bytes": _hit_size,
         }]
+        # OUTPUT-CACHE-FIXES-1128 fix 2 — a cache HIT must replay EVERY output
+        # of the original run (index + name), not one synthetic row at
+        # output_index=0: a node that emitted media + a sidecar reported only
+        # its single cached primary output on hits. Prefer the recorded rows of
+        # the newest run that produced this cached hash; when the original run
+        # left no rows (cache rows written before recording) fall back to the
+        # single primary hash exactly as before.
+        _replay_rows = []
+        try:
+            _replay_rows = worker_tasks_status_crud.get_cache_hit_output_rows(
+                db, hit.output_content_hash, request.tenant_id)
+        except Exception as e:
+            logger.debug("cache_hit: could not load replay rows for %s: %s",
+                         hit.output_content_hash[:12], e)
+        if _replay_rows:
+            result_outputs = [{
+                "content_hash": _r.content_hash,
+                "file_name": _r.logical_name or "",
+                "file_extension": _r.file_extension or "",
+                "size_bytes": _r.size_bytes or 0,
+            } for _r in _replay_rows]
         result_payload = {
             "outputs": result_outputs,
             "log_tail": "",
@@ -10661,23 +10746,36 @@ def _maybe_cache_short_circuit(db: Session, request, payload: dict):
 
         # Insert a WorkflowNodeOutput row pointing at the cached
         # content_hash. Downstream nodes find it via the standard
-        # parent_outputs resolution path.
+        # parent_outputs resolution path. OUTPUT-CACHE-FIXES-1128 fix 2:
+        # replay EVERY output of the original run with its own index + name
+        # (falling back to the single primary row when the original run left
+        # no rows). Fix 3: the dedupe check is on (content_hash, node_run_id,
+        # output_index), so identical bytes at two indexes keep two rows.
         try:
             from models import WorkflowNodeOutput
             from datetime import timedelta
             if request.node_run_id:
-                existing = worker_tasks_status_crud.get_existing_cache_output_row(
-                    db, hit.output_content_hash, request.node_run_id)
-                if not existing:
+                _replay = (
+                    [(_r.output_index, _r.content_hash, _r.logical_name or "",
+                      _r.file_extension or "", _r.size_bytes or 0)
+                     for _r in _replay_rows]
+                    if _replay_rows else
+                    [(0, hit.output_content_hash, _hit_name, _hit_ext, _hit_size)]
+                )
+                for _idx, _chash, _name, _ext, _size in _replay:
+                    existing = worker_tasks_status_crud.get_existing_cache_output_row(
+                        db, _chash, request.node_run_id, _idx)
+                    if existing:
+                        continue
                     db.add(WorkflowNodeOutput(
-                        content_hash=hit.output_content_hash,
+                        content_hash=_chash,
                         tenant_id=request.tenant_id,
                         workflow_run_id=request.workflow_run_id,
                         node_run_id=request.node_run_id,
-                        output_index=0,
-                        logical_name=_hit_name,
-                        file_extension=_hit_ext,
-                        size_bytes=_hit_size,
+                        output_index=_idx,
+                        logical_name=_name,
+                        file_extension=_ext,
+                        size_bytes=_size,
                         is_terminal=True,
                         output_type=(payload or {}).get('node_kind', ''),
                         retention_expires_at=now + timedelta(days=2555),
@@ -10688,7 +10786,7 @@ def _maybe_cache_short_circuit(db: Session, request, payload: dict):
                     # a cache hit keeps the provenance signature claim.
                     from services import output_signature as _out_sig
                     _out_sig.record_output_signature(
-                        db, hit.output_content_hash, request.tenant_id)
+                        db, _chash, request.tenant_id)
         except Exception as e:
             logger.warning("cache_hit: WorkflowNodeOutput insert failed: %s", e)
 
@@ -10764,6 +10862,39 @@ def _flat_key_secretish(key: str) -> bool:
     """
     k = key.upper()
     return any(t in k for t in ("SECRET", "PASSWORD", "TOKEN", "CREDENTIAL", "_KEY", "KEY_"))
+
+
+def _cache_input_hash(payload: dict) -> str:
+    """OUTPUT-CACHE-FIXES-1128 — the cache key's INPUT component must cover
+    EVERY staged input, not just `source_file_location` (the FIRST input).
+
+    A multi-file task (grouped node, multi-port node) whose first file was
+    byte-identical to an earlier run replayed that run's output: the second
+    file (e.g. the request JSON beside a tar) never entered the key. Here we
+    fold `source_file_location` + every `input_files[].content_hash` into ONE
+    64-hex component in a STABLE order (sorted, so dict/list order can't
+    change the key). A single-input task keeps its hash EXACTLY (no
+    invalidation of existing cache rows for the only case that works today).
+    """
+    if not isinstance(payload, dict):
+        return ""
+    hashes = set()
+    src = payload.get("source_file_location") or ""
+    if src:
+        hashes.add(src)
+    files = payload.get("input_files")
+    if isinstance(files, list):
+        for _f in files:
+            if isinstance(_f, dict):
+                _h = _f.get("content_hash") or ""
+                if _h:
+                    hashes.add(_h)
+    if not hashes:
+        return ""
+    if len(hashes) == 1:
+        return next(iter(hashes))
+    import hashlib
+    return hashlib.sha256("|".join(sorted(hashes)).encode("utf-8")).hexdigest()
 
 
 def _cache_config_for_payload(payload: dict) -> dict:
@@ -11248,9 +11379,11 @@ def _record_task_outputs(db: Session, task: ApiTaskQueue, outputs: list):
         if not content_hash:
             continue
 
-        # Check if already recorded (idempotent)
+        # Check if already recorded (idempotent). OUTPUT-CACHE-FIXES-1128 fix
+        # 3: the dedupe is on (content_hash, node_run_id, output_index) — two
+        # outputs of ONE task with identical bytes are two rows, not one.
         existing = worker_tasks_status_crud.get_existing_cache_output_row(
-            db, content_hash, task.node_run_id)
+            db, content_hash, task.node_run_id, i)
         if existing:
             continue
 
@@ -11331,7 +11464,7 @@ def _record_task_outputs(db: Session, task: ApiTaskQueue, outputs: list):
             from services import node_output_cache
             from utils.minio_client import get_tenant_bucket_name
             payload = task.task_payload or {}
-            input_hash = payload.get('source_file_location') or ''
+            input_hash = _cache_input_hash(payload)
             # node-version-pinning — must mirror the READ-side key: prefer the
             # immutable digest so a pinned run's outputs are stored under the
             # exact build, not the mutable tag.
@@ -12714,6 +12847,108 @@ def _dispatch_lock_wait_secs() -> float:
         return 30.0
 
 
+# rc20-J157c — PROMPT re-drive after a contention-exhaustion SKIP.
+# The existing nets for a skipped cascade are (a) the immediate unlocked
+# _redrive_ready_frontier, which loses when the concurrent holder still holds
+# the lock (its acquire returns None again), and (b) _sweep_wedged_runs, whose
+# grace is _WEDGED_RUN_IDLE_SECONDS = 30 MINUTES. Observed on the xeon CE
+# (workflow 20, runs 1173/1179, Image Input -> Image Resize -> Return Assets
+# Export): node 3's cascade SKIPPED, the immediate re-drive lost the same lock,
+# and nothing else completed for the run, so the node stayed QUEUED with no
+# task row for ~29 minutes until the sweep tick. A dispatched node's next task
+# lands within SECONDS of its parent completing, so a few short retries close
+# the gap; the 30-minute sweep stays as the backstop for a holder that never
+# finishes. Both knobs are bounded and env-overridable.
+def _dispatch_redrive_after_skip_secs() -> float:
+    """Delay between prompt re-drive attempts (rc20-J157c)."""
+    try:
+        return max(0.0, float(os.getenv("MOD_DISPATCH_REDRIVE_AFTER_SKIP_SECS", "5")))
+    except (TypeError, ValueError):
+        return 5.0
+
+
+def _dispatch_redrive_attempts() -> int:
+    """Retry bound for the prompt re-drive (rc20-J157c). Never unbounded."""
+    try:
+        return max(1, int(os.getenv("MOD_DISPATCH_REDRIVE_ATTEMPTS", "3")))
+    except (TypeError, ValueError):
+        return 3
+
+
+def _pending_frontier_count(db: Session, run_id: int, plan) -> int:
+    """Nodes dispatchable right now (every parent COMPLETED) that have NO task
+    row yet — exactly the state a skipped cascade leaves behind. Same predicates
+    _redrive_ready_frontier uses to pick a re-drive parent; read-only, no
+    dispatch.
+
+    Used only to decide whether another prompt retry is worth attempting: when
+    the concurrent holder already dispatched the frontier there is nothing
+    pending and the retry budget must not be burned.
+    """
+    dependencies = (plan or {}).get("dependencies", {}) or {}
+    if not dependencies:
+        return 0
+    task_nodes = {
+        r[0] for r in worker_tasks_results_crud.list_task_node_ids(db, run_id)
+    }
+    completed_nodes = {
+        r[0] for r in worker_tasks_results_crud.list_completed_task_node_ids(db, run_id)
+    }
+    return sum(
+        1 for node_id, parents in dependencies.items()
+        if node_id not in task_nodes and parents
+        and all(p in completed_nodes for p in parents)
+    )
+
+
+def _redrive_run_after_skip(db: Session, run_id: int) -> bool:
+    """rc20-J157c — retry the frontier re-drive a few SECONDS after a SKIPPED
+    cascade, OUTSIDE the lock, bounded. Returns True iff the run advanced.
+
+    A contention-exhaustion skip leaves the run's next node QUEUED with no task
+    row. The immediate unlocked re-drive loses when the concurrent holder still
+    holds the per-run advisory lock; the holder releases it when ITS cascade
+    finishes, which is seconds away in the normal case (the bounded 30 s wait
+    already elapsed, so the holder is at worst a few seconds from its finally
+    block). So: try now, and if the run still has pending frontier, retry after
+    a short delay, at most _dispatch_redrive_attempts() times. Each attempt
+    re-enters the SAME re-drive entry point (_redrive_ready_frontier ->
+    _check_and_dispatch_downstream), which takes the lock through the normal
+    acquire — nothing here bypasses or weakens the lock, and the _redrive_active
+    guard still stops recursion. When the retries are exhausted the run falls
+    back to the existing _sweep_wedged_runs tick (unchanged backstop).
+    """
+    if getattr(_redrive_active, "on", False):
+        # Nested inside another re-drive pass: that pass owns the frontier walk.
+        return False
+    try:
+        _run = db.query(WorkflowRun).filter(
+            WorkflowRun.id == run_id).first()
+        if not _run:
+            return False
+        _plan = (_run.parameters or {}).get("execution_plan")
+        if not _plan:
+            return False
+        for _i in range(_dispatch_redrive_attempts()):
+            if _i:
+                time.sleep(_dispatch_redrive_after_skip_secs())
+            if _redrive_ready_frontier(db, _run, _plan):
+                return True
+            if not _pending_frontier_count(db, run_id, _plan):
+                # Nothing pending — the holder (or a later net) already covered
+                # it; do not burn the retry budget.
+                return False
+        logger.warning(
+            "dispatch-skip re-drive still pending for run %s after %d attempt(s) "
+            "— leaving it to the wedged-run sweep",
+            run_id, _dispatch_redrive_attempts(),
+        )
+        return False
+    except Exception as e:  # noqa: BLE001 — best-effort; the sweeps still cover
+        logger.warning("dispatch-skip re-drive failed for run %s: %s", run_id, e)
+        return False
+
+
 def _acquire_dispatch_lock(db: Session, run_id) -> Optional[bool]:
     """Serialize dispatch for one run.
 
@@ -13072,19 +13307,13 @@ def _check_and_dispatch_downstream(db: Session, completed_task: ApiTaskQueue):
         # later completion's cascade) covers the rest. The re-drive re-enters
         # this function; a still-contended acquire returns None again and the
         # _redrive_active guard (:12421) stops any recursion.
-        try:
-            _skip_run = db.query(WorkflowRun).filter(
-                WorkflowRun.id == completed_task.workflow_run_id
-            ).first()
-            if _skip_run:
-                _skip_plan = (_skip_run.parameters or {}).get("execution_plan")
-                if _skip_plan:
-                    _redrive_ready_frontier(db, _skip_run, _skip_plan)
-        except Exception as e:  # noqa: BLE001 — best-effort; frontier net retries
-            logger.warning(
-                "dispatch-lock skip re-drive failed for run %s: %s",
-                completed_task.workflow_run_id, e,
-            )
+        # rc20-J157c: the immediate unlocked re-drive LOSES when the concurrent
+        # holder still holds the lock, and the only other net (_sweep_wedged_runs)
+        # waits 30 minutes — observed on the xeon CE (workflow 20, runs 1173/1179):
+        # node 3 stayed QUEUED with no task row for ~29 min. _redrive_run_after_skip
+        # retries the SAME re-drive entry point a bounded number of times with a
+        # short delay, so the run advances in seconds once the holder releases.
+        _redrive_run_after_skip(db, completed_task.workflow_run_id)
         return
     # rc20: the completion notification makes EXTERNAL HTTP (tenant workflow_webhook_url
     # -> MOD's own surface, Slack, email queue). It must NOT run while this session still
@@ -13503,8 +13732,23 @@ def _check_and_dispatch_downstream(db: Session, completed_task: ApiTaskQueue):
                 )
                 _run_extra, _per_node_inputs = _run_extra_values(project_info)
                 if _run_extra or _per_node_inputs:
+                    _unmatched_extra_vars: list = []
                     node_data = _apply_run_extra_variables(
-                        node_data, _run_extra, _per_node_inputs, downstream_id)
+                        node_data, _run_extra, _per_node_inputs, downstream_id,
+                        unmatched_out=_unmatched_extra_vars)
+                    if _unmatched_extra_vars:
+                        # RUN-INPUT-UNDECLARED-EXTRA-VARIABLES-1130: names
+                        # only, never values.
+                        _emit_run_event(
+                            db, completed_task.workflow_run_id, "orchestrator",
+                            "warn",
+                            f"run-level extra_variables matched no variable "
+                            f"on node {downstream_id} (dropped): "
+                            f"{', '.join(sorted(set(_unmatched_extra_vars)))}",
+                            {"node_id": downstream_id,
+                             "unmatched_extra_variable_names":
+                                 sorted(set(_unmatched_extra_vars))},
+                        )
                 node_conf = {
                     "tenant_id": completed_task.tenant_id,
                     # GC.MWL.7c: no keycloak_token — never persisted in
@@ -13674,6 +13918,22 @@ def _check_and_dispatch_downstream(db: Session, completed_task: ApiTaskQueue):
                     graph_json={"nodes": (plan or {}).get("nodes", []),
                                 "edges": (plan or {}).get("edges", [])},
                     agent_input=parent_outputs,
+                ):
+                    continue
+
+                # BUILD-STACK-CALL-NODE-1129 — a `stack_service_call` node mid-graph.
+                # Same shape as the agent node above: it runs API-side on a bg
+                # thread, so nothing is enqueued here.
+                from services.workflow_orchestrator import start_stack_service_call_node
+                if start_stack_service_call_node(
+                    db,
+                    tenant_id=getattr(completed_task, "tenant_id", None),
+                    workflow_run_id=completed_task.workflow_run_id,
+                    node_run_id=node_run_id,
+                    node_id=downstream_id,
+                    node_kind=node_kind,
+                    node_data=node_data,
+                    node_input=parent_outputs,
                 ):
                     continue
 

@@ -170,6 +170,15 @@ func cleanupStackFiles(project string) {
 // restart (a FILE bind pins the container to the old inode: BUG-1027h).
 const identitySubdir = "identity"
 
+// identitySubdirMode is the mode of that sub-dir on disk: 0755, NOT 0700. The
+// worker that stamps it runs as one uid (root on CE, 10001 on dev/paid) while a
+// stack service declares its own `user:` (e.g. 1000), so a 0700 dir makes the
+// bind target unreadable to that service (BUG: 403 error code 1003 on a CE
+// install, results-1110/PROOF-CPU4-OBO-CHAIN-1129.md:31). 0755 keeps the dir
+// traversable by everyone while staying non-writable; the PARENT per-stack
+// secrets dir stays 0700, so a stack never sees another stack's secrets.
+const identitySubdirMode = 0o755
+
 // identityNamePattern is the shape of the part AFTER `identity/`. It is
 // deliberately narrower than the unprefixed rule: the sub-dir is the platform's
 // own namespace, so a name in it must be a plain token.
@@ -361,13 +370,19 @@ func writeStackSecrets(dir string, files []transport.StackSecretFile) (string, [
 			return "", nil, fmt.Errorf("invalid secret file name")
 		}
 		if filepath.Dir(rel) == identitySubdir {
-			// The identity sub-dir is the dir the API binds at /run/mod-identity:
-			// private, like the secrets dir itself.
+			// The identity sub-dir is the dir the API binds at /run/mod-identity.
+			// Unlike the per-stack secrets dir (which stays 0700 and is never
+			// bind-mounted), this dir IS the mount target, so a stack service
+			// running as any user other than the worker's euid has to traverse
+			// it: stamp it 0755 (world-traversable, never world-writable). The
+			// token file itself carries 0444 (see secretFileMode) so a service
+			// user can read it; the PARENT secrets dir keeps 0700, so each
+			// stack still mounts only its own identity dir, read-only.
 			sub := filepath.Join(dir, identitySubdir)
-			if err := os.MkdirAll(sub, 0o700); err != nil {
+			if err := os.MkdirAll(sub, identitySubdirMode); err != nil {
 				return "", nil, fmt.Errorf("create identity sub-dir: %w", err)
 			}
-			if err := os.Chmod(sub, 0o700); err != nil {
+			if err := os.Chmod(sub, identitySubdirMode); err != nil {
 				return "", nil, fmt.Errorf("chmod identity sub-dir: %w", err)
 			}
 		}

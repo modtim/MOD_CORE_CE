@@ -167,12 +167,15 @@ check('CE mesh deep links still fall back: topology',
     runDeepLink('topology', true, false, false).target === 'system');
 check('CE mesh deep links still fall back: managers',
     runDeepLink('managers', true, false, false).target === 'system');
-check('CE Apps deep link still falls back (B3 item 6 unchanged)',
-    runDeepLink('apps', false, true, false).target === 'system');
+// F24-CE-APPS-UI-VISIBLE (11-16, Tim: "Apps and Webhooks stay in CE") SUPERSEDES B3
+// item 6: the Apps deep link opens on CE for a tenant root (role gate only), so apps
+// left the _ceEditionAn fallback clause too - only the mesh family stays in it.
+check('CE Apps deep link opens for a tenant root (F24: Apps stay in CE)',
+    runDeepLink('apps', false, true, false).target === 'apps');
 check('shipped source: burst-accounts is NOT in the _ceEditionAn fallback clause',
     !/_ceEditionAn\s*&&\s*\([^)]*burst-accounts[^)]*\)/.test(analyticsSrc));
-check('shipped source: apps IS still in the _ceEditionAn fallback clause',
-    /_ceEditionAn\s*&&\s*\([^)]*apps[^)]*\)/.test(analyticsSrc));
+check('shipped source: apps is NOT in the _ceEditionAn fallback clause (F24)',
+    !/_ceEditionAn\s*&&\s*\([^)]*apps[^)]*\)/.test(analyticsSrc));
 check('shipped source: tenantAdminOnly role gate intact',
     /tenantAdminOnly\.includes\(wanted\) && !\(currentUser\?\.is_platform_admin \|\| isSuperAdmin\)/.test(analyticsSrc));
 

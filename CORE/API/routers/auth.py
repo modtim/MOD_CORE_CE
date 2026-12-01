@@ -477,11 +477,19 @@ def auth_discovery(db: Session = Depends(get_db)):
 
 class DeviceStartRequest(BaseModel):
     client_id: Optional[str] = None
+    # PKCE-ROUTER-WIRE-1127: the client-held (private) device grant needs the
+    # client's own S256 challenge here; the CE/Team server-held variant
+    # accepts and ignores both fields (the server generates its own pair).
+    code_challenge: Optional[str] = None
+    code_challenge_method: Optional[str] = None
 
 
 class DevicePollRequest(BaseModel):
     device_code: str
     client_id: Optional[str] = None
+    # PKCE-ROUTER-WIRE-1127: the client's verifier for the client-held
+    # variant; ignored by the server-held variant (its stored verifier wins).
+    code_verifier: Optional[str] = None
 
 
 @router.post("/device/start", response_model=DeviceStartResponse, summary="Begin the OAuth device authorization grant")
@@ -491,7 +499,12 @@ def auth_device_start(
 ):
     rate_limit_auth(request)
     from keycloak_auth import device_authorization_start
-    return device_authorization_start(body.client_id)
+    # PKCE-ROUTER-WIRE-1127: pass the client's PKCE fields by keyword; the
+    # private (client-held) handler uses them, the CE/Team server-held
+    # variant accepts and ignores them.
+    return device_authorization_start(body.client_id,
+                                      code_challenge=body.code_challenge,
+                                      code_challenge_method=body.code_challenge_method)
 
 
 @router.post("/device/poll", response_model=DevicePollResponse, summary="Poll the device grant for tokens")
@@ -506,7 +519,10 @@ def auth_device_poll(
         window_seconds=60,
     )
     from keycloak_auth import device_token_poll
-    result = device_token_poll(body.device_code, body.client_id)
+    # PKCE-ROUTER-WIRE-1127: the client-held variant needs the client's
+    # verifier here; the server-held variant ignores it.
+    result = device_token_poll(body.device_code, body.client_id,
+                               code_verifier=body.code_verifier)
     # FX.101 part 2a (Q87=A) — the kiosk/second-device login is the same
     # interactive login as the browser flow: a require-SSO tenant's
     # verified-domain user may only complete it through the tenant's IdP.

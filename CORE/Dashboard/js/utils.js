@@ -163,5 +163,5 @@ export async function modCopyText(text, buttonEl) {
     }
     return ok;
 }
-window.modCopyText = modCopyText;
+if (typeof window !== 'undefined') window.modCopyText = modCopyText;
 // FIX-DASHBOARD-SHARED-COPY-HELPER END

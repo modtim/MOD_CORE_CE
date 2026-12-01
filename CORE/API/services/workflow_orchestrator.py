@@ -72,6 +72,7 @@ HUMAN_APPROVAL_NODE_KIND = "human_approval"
 
 # FX 4.1 — the graph node kind services/agent_node_runtime.py runs API-side.
 AGENT_NODE_KIND = "agent"
+STACK_SERVICE_CALL_NODE_KIND = "stack_service_call"
 
 # FIX-CE-DP-NOISE-FAIL-CLOSED (owner decision 11-10 10:50 PM CT) — the FIXED text
 # a CE node/task carries when it asked for differential privacy but services.dp_noise
@@ -313,8 +314,16 @@ def _declared_var_names(node_data: dict) -> set:
     return names
 
 
+RUN_EXTRA_RESERVED_KEYS = frozenset({
+    "STACK_ID", "SERVICE", "METHOD", "PATH", "QUERY_JSON", "CONTENT_TYPE",
+})
+"""Keys the declares-nothing fallback NEVER applies (dispatch plumbing names;
+a tenant-authored node's own knobs are free-form, these six are not)."""
+
+
 def _apply_run_extra_variables(node_data: dict, run_extra: dict, per_node_inputs: dict,
-                               node_id: Optional[str] = None) -> dict:
+                               node_id: Optional[str] = None,
+                               unmatched_out: Optional[list] = None) -> dict:
     """Merge run-level ``extra_variables`` / per-node ``inputs`` into a node's
     configured ``extraVariables`` for a single dispatch (root or downstream).
 
@@ -328,6 +337,19 @@ def _apply_run_extra_variables(node_data: dict, run_extra: dict, per_node_inputs
     by variable name" contract from the request schema. Per-node (level 1) vars
     are applied unconditionally: the caller named this exact node, so it is an
     explicit intent, not a name match.
+
+    Declares-nothing fallback (RUN-INPUT-UNDECLARED-EXTRA-VARIABLES-1130): a
+    node that declares NO variable names at all (no ``extraVariables``/
+    ``extra_variables`` bag, no ``configuration_schema.extra_variables``) has
+    no name to match against, so tenant-authored nodes dragged in untouched
+    silently dropped every run-level var. For such a node ONLY, run-level vars
+    are applied — except the six reserved dispatch names in
+    ``RUN_EXTRA_RESERVED_KEYS``, which this fallback never applies. Nodes that
+    DO declare names keep the by-name contract unchanged (Scarecrow's OBO
+    relies on it). Every run-level key that matches nothing (neither a
+    declaration, nor the fallback) is recorded — NAMES ONLY, values never —
+    into ``unmatched_out`` (a caller-supplied list) so the caller can surface
+    a warning in the run log/response instead of dropping it silently.
 
     Returns a NEW dict (``node_data`` is never mutated). Only the
     ``extraVariables`` (camelCase, the runtime bag the worker's extra-vars→env
@@ -352,12 +374,21 @@ def _apply_run_extra_variables(node_data: dict, run_extra: dict, per_node_inputs
 
     declared = _declared_var_names(node_data)
     effective = dict(node_data.get("extraVariables") or node_data.get("extra_variables") or {})
-    # Global run-level values: matched to THIS node by variable name only.
+    # Global run-level values: matched to THIS node by variable name only —
+    # unless the node declares NO names at all, where the fallback applies
+    # every non-reserved run-level var (it has nothing to match against).
+    fallback = not declared
     for k, v in run_extra.items():
         if v is None:
             continue
         if k in declared:
             effective[k] = v
+        elif fallback and k not in RUN_EXTRA_RESERVED_KEYS:
+            effective[k] = v
+        elif unmatched_out is not None and k not in RUN_EXTRA_RESERVED_KEYS:
+            # NAMES only — the value (which can be secret material) is never
+            # recorded or logged.
+            unmatched_out.append(k)
     # Explicit per-node values win over the global run-level ones (unconditional).
     for k, v in per_node.items():
         if v is not None:
@@ -388,6 +419,170 @@ def _run_extra_values(project_info: dict) -> tuple:
     if not isinstance(per_node_inputs, dict):
         per_node_inputs = {}
     return run_extra, per_node_inputs
+
+
+# NODE-CONFIG-DEFAULTS-1129 — configuration_schema flat defaults -> container env.
+# Domain node definitions (node_definitions_domains/*.py) declare the op a
+# container runs as a FLAT top-level UPPER_CASE key in configuration_schema
+# (e.g. {"GEO_OP": {"default": "geo_bbox"}, "TEXT_OP": {...}}). The container
+# reads os.getenv("GEO_OP","") and fails `unknown GEO_OP ''` when the key is
+# absent/blank. The dedicated services/node_config_env_defaults.py that already
+# applies these is DENIED from CE (open-core/manifest.yaml deny:), so the CE
+# cut never fills them and a node dragged in and run untouched fails. This
+# lives in the orchestrator (api_allow, ships in CE) so the declared default
+# reaches the dispatch env. Fill-if-missing/blank ONLY: a user-set value always
+# wins; secret/password specs are never injected; False/0 are legitimate.
+_FLAT_ENV_KEY_RE = re.compile(r"^[A-Z][A-Z0-9_]{0,63}$")
+_FLAT_ENV_IGNORED_KEYS = frozenset({
+    "EXTRA_VARIABLES", "TYPE", "PROPERTIES", "REQUIRED", "DEFAULT", "ENUM",
+    "ITEMS", "SCHEMA", "TITLE", "DESCRIPTION",
+})
+
+
+def _flat_config_env_defaults(configuration_schema: Any) -> Dict[str, str]:
+    """{UPPER_CASE_KEY: str(default)} for a definition's flat configuration_schema.
+
+    Pure shape logic (no DB, never raises): a non-dict schema yields {}. Picks
+    top-level keys matching the env-key shape whose spec is a dict with a
+    non-None ``default``; skips JSON-Schema scaffolding, nested objects, and
+    secret/password specs (``"secret": True`` or a password/secret type) so key
+    material never lands in a logged/hashed task env. bool -> true/false.
+    """
+    out: Dict[str, str] = {}
+    if not isinstance(configuration_schema, dict):
+        return out
+    for key, spec in configuration_schema.items():
+        if not isinstance(key, str) or key in _FLAT_ENV_IGNORED_KEYS:
+            continue
+        if not _FLAT_ENV_KEY_RE.match(key):
+            continue
+        if not isinstance(spec, dict):
+            continue
+        if spec.get("secret") is True:
+            continue
+        kind = spec.get("type")
+        if isinstance(kind, str) and kind.strip().lower() in {"password", "secret"}:
+            continue
+        default = spec.get("default")
+        if default is None:
+            continue
+        out[key] = "true" if default is True else "false" if default is False else str(default)
+    return out
+
+
+def _apply_flat_config_defaults(node_data: Any, container_env: Any) -> dict:
+    """Merge a node's flat configuration_schema defaults into its dispatch env.
+
+    Reads the (already enriched) node_data.configuration_schema — ``_enrich_from_def``
+    backfills it from the authoritative NodeDefinition row — and fills every
+    declared flat default that is MISSING or BLANK (None / empty/whitespace string)
+    in ``container_env``. A present non-blank value (user-set, or an input/export
+    handler) is never clobbered. Returns a NEW dict; never mutates the caller's
+    env in place; never raises (a non-dict env/schema is a no-op copy).
+    """
+    env = dict(container_env) if isinstance(container_env, dict) else {}
+    cfg = (node_data or {}).get("configuration_schema") if isinstance(node_data, dict) else None
+    for key, value in _flat_config_env_defaults(cfg).items():
+        cur = env.get(key)
+        if cur is None or (isinstance(cur, str) and not cur.strip()):
+            env[key] = value
+    return env
+
+
+# NESTED PANEL DEFAULTS → NODE_DATA EXTRA_VARIABLES (CE twin of the denied
+# module's fill_extra_variable_defaults). The config panel DISPLAYS
+# configuration_schema.extra_variables[*].default, but the builder only writes
+# node_data.extraVariables when the user edits a field, so an untouched node
+# silently ran with the container's own built-ins instead of what the panel
+# showed. The dedicated filler services/node_config_env_defaults.py is DENIED
+# from CE (open-core/manifest.yaml deny:), so the CE cut never fills them. This
+# lives in the orchestrator (api_allow, ships in CE) so worker_tasks.py falls
+# back here when that import fails. Fill-if-missing ONLY: a name already in the
+# camelCase bag (user value, run-level merge) is never overridden — False/0/""
+# are legitimate user values and are kept. Secret/password specs are never
+# injected (the value would land plaintext in a logged/hashed task payload).
+# Both real extra_variables shapes are supported: the dict-of-specs seeds use
+# and the list-of-{name,default} objects the builder emits.
+def _is_secret_spec(spec: Any) -> bool:
+    """True when a schema entry declares secret/password material."""
+    if not isinstance(spec, dict):
+        return False
+    if spec.get("secret") is True:
+        return True
+    kind = spec.get("type")
+    return isinstance(kind, str) and kind.strip().lower() in {"password", "secret"}
+
+
+def _nested_extra_variable_defaults(configuration_schema: Any) -> Dict[str, Any]:
+    """{name: default} for a definition's configuration_schema.extra_variables.
+
+    Pure shape logic (no DB, never raises): a non-dict schema yields {}. Values
+    are returned RAW (not stringified) so the caller mirrors them into the
+    node_data bag with their native type. Secret/password entries and
+    ``None`` defaults are skipped.
+    """
+    out: Dict[str, Any] = {}
+    if not isinstance(configuration_schema, dict):
+        return out
+    ev = configuration_schema.get("extra_variables")
+    entries = []
+    if isinstance(ev, dict):
+        entries = ev.items()
+    elif isinstance(ev, list):
+        for entry in ev:
+            if isinstance(entry, dict) and isinstance(entry.get("name"), str):
+                entries.append((entry["name"], entry))
+    for name, spec in entries:
+        if not isinstance(name, str) or not name.strip():
+            continue
+        if _is_secret_spec(spec):
+            continue
+        if not isinstance(spec, dict) or "default" not in spec:
+            continue
+        value = spec["default"]
+        if value is None:
+            continue
+        out[name] = value
+    return out
+
+
+def _fill_extra_variable_defaults(node_data: Any) -> list:
+    """Fill missing node_data.extraVariables entries from schema defaults.
+
+    Reads the (already enriched) node_data.configuration_schema — _enrich_from_def
+    backfills it from the authoritative NodeDefinition row — so no extra DB
+    lookup is needed at the dispatch site. Fill-if-missing ONLY into the camelCase
+    runtime bag dispatch reads; when at least one name is filled, the snake-case
+    extra_variables mirror is updated too, but only where that key already exists
+    as a dict (the output-cache key reads extraVariables or extra_variables), so
+    we never invent a key the payload never had. Returns the sorted names filled;
+    [] when nothing resolved or nothing was missing. Never raises: a non-dict
+    node_data or a non-dict bag is a no-op.
+    """
+    if not isinstance(node_data, dict):
+        return []
+    defaults = _nested_extra_variable_defaults(node_data.get("configuration_schema"))
+    if not defaults:
+        return []
+    camel = node_data.get("extraVariables")
+    if camel is None:
+        camel = {}
+    if not isinstance(camel, dict):
+        return []
+    filled = []
+    for name, value in defaults.items():
+        if name not in camel:
+            camel[name] = value
+            filled.append(name)
+    if not filled:
+        return []
+    node_data["extraVariables"] = camel
+    snake = node_data.get("extra_variables")
+    if isinstance(snake, dict):
+        for name in filled:
+            if name not in snake:
+                snake[name] = defaults[name]
+    return sorted(filled)
 
 
 def park_for_human_approval(
@@ -503,12 +698,122 @@ def _agent_node_session() -> "Session":
     return SessionLocal()
 
 
+def _record_stack_node_output(bg: "Session", *, workflow_run_id: int,
+                              node_run_id: Optional[int], node_id: str,
+                              tenant_id: Optional[int],
+                              outputs: Optional[dict]) -> None:
+    """V112-STACKCALL-NODE-OUTPUT-VISIBLE-1130 — the stack-service-call node's
+    response becomes a FIRST-CLASS node output.
+
+    The node's receipt (the envelope `run_stack_service_call_node` already
+    masked + clamped) is stored as ONE text/JSON output named `response.json`
+    the way a container node's outputs are stored: a ContentBlob (the bytes
+    written to the tenant's own bucket, object name = the content hash, the
+    same convention `_presign`/`_read_inline_text` read) plus a
+    workflow_node_outputs row. That is what makes GET /v1/runs/{id}/result list
+    it in the node's `outputs` AND in `final_outputs` for a terminal node (the
+    run view reads those), instead of the response living only in
+    /road/workflow-runs/{id}/detailed-log under worker_task.outputs.
+
+    Same masking and size clamp the node already applied (the envelope is
+    serialized AS-IS, then clamped again with the SAME
+    `node_run.content_max_chars` cap so the stored blob never exceeds it);
+    tenant-bound (the blob row and the output row carry the run's tenant, and
+    the bytes go to that tenant's bucket). Idempotent on
+    (content_hash, node_run_id, output_index) exactly like
+    routers/worker_tasks.py `_record_task_outputs`. Best-effort: any failure
+    logs the exception CLASS name and returns - the node is already stamped
+    terminal and the DAG already advanced, so a storage/DB hiccup never fails
+    the node and never kills the thread. Container nodes never reach this
+    helper (the worker path owns their rows), so they are unchanged.
+    """
+    if node_run_id is None or tenant_id is None or not isinstance(outputs, dict):
+        return
+    import hashlib
+    import io
+    import os as _os
+    from datetime import datetime, timedelta
+    from models import WorkflowNodeOutput, ContentBlob
+    from crud.worker_tasks_status import (
+        get_existing_cache_output_row, get_content_blob,
+    )
+    from crud.node_run_cud import clamp_node_run_text
+    from utils.minio_client import MinioClient, get_tenant_bucket_name
+
+    try:
+        text = json.dumps(outputs, sort_keys=True, default=str)
+    except Exception:  # noqa: BLE001 — nothing serialisable: nothing to store
+        return
+    try:
+        from services import platform_settings as _ps
+        _cap = _ps.get_setting("node_run.content_max_chars", db=bg)
+    except Exception:  # noqa: BLE001 — a settings miss means "no extra clamp"
+        _cap = None
+    if isinstance(_cap, int) and _cap > 0:
+        text = clamp_node_run_text(text, _cap)
+
+    data = text.encode("utf-8")
+    content_hash = hashlib.sha256(data).hexdigest()
+    try:
+        if get_existing_cache_output_row(bg, content_hash, node_run_id, 0):
+            return
+        blob = get_content_blob(bg, content_hash, tenant_id)
+        if blob is None:
+            client = MinioClient(tenant_id=tenant_id)
+            bucket = get_tenant_bucket_name(tenant_id, bg)
+            client.ensure_bucket_exists()
+            client.client.put_object(
+                bucket_name=client.bucket_name or bucket,
+                object_name=content_hash,
+                data=io.BytesIO(data),
+                length=len(data),
+                content_type="application/json",
+            )
+            bg.add(ContentBlob(
+                id=content_hash,
+                tenant_id=tenant_id,
+                size_bytes=len(data),
+                mime_type="application/json",
+                file_extension="json",
+                storage_path=(f"{_os.getenv('STORAGE_SCHEME', 's3')}:"
+                              f"//{client.bucket_name or bucket}/{content_hash}"),
+            ))
+            bg.flush()
+        bg.add(WorkflowNodeOutput(
+            content_hash=content_hash,
+            tenant_id=tenant_id,
+            workflow_run_id=workflow_run_id,
+            node_run_id=node_run_id,
+            output_index=0,
+            logical_name="response.json",
+            file_extension="json",
+            size_bytes=len(data),
+            mime_type="application/json",
+            is_terminal=True,
+            output_type=STACK_SERVICE_CALL_NODE_KIND,
+            retention_expires_at=datetime.now(timezone.utc)
+            + timedelta(days=2555),
+        ))
+        bg.commit()
+    except Exception as exc:  # noqa: BLE001 — best-effort, never fails the node
+        try:
+            bg.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        logger.warning(
+            "stack-service-call node %s (run %s) output record failed: %s",
+            node_id, workflow_run_id, type(exc).__name__,
+        )
+        return
+
+
 def _agent_node_advance(bg: "Session", *, workflow_run_id: int,
                         node_run_id: "Optional[int]", node_id: str,
                         tenant_id: Optional[int], completed: bool,
                         outputs: Optional[dict],
                         error_message: Optional[str],
-                        dp_spec: Optional[dict] = None) -> None:
+                        dp_spec: Optional[dict] = None,
+                        task_node_kind: Optional[str] = None) -> None:
     """ONE orchestration path for an API-side agent node's terminal state.
 
     Writes the terminal NodeRun (mirroring routers/worker_tasks.py
@@ -673,7 +978,11 @@ def _agent_node_advance(bg: "Session", *, workflow_run_id: int,
         nr.error_message = str(error_message or "agent node failed")
     nr.completed_at = datetime.now(timezone.utc)
 
-    _synth_task_payload = {"node_kind": AGENT_NODE_KIND, "node_id": node_id}
+    # N-1 (REVIEW-STACK-CALL-NODE-1129): the synthetic row's label follows the
+    # node that ran, so a stack-service-call completion is not mislabelled "agent"
+    # in traceability/cache keys. Default keeps the agent path byte-identical.
+    _synth_task_payload = {"node_kind": task_node_kind or AGENT_NODE_KIND,
+                           "node_id": node_id}
     if dp_spec is not None:
         # traceability — mirrors worker_tasks.py:7769 flattening `dp` onto
         # ApiTaskQueue.task_payload (cache isolation keys off the same field).
@@ -716,6 +1025,156 @@ def _start_agent_node_thread(target, name: str) -> None:
     """
     import threading
     threading.Thread(target=target, name=name, daemon=True).start()
+
+
+def start_stack_service_call_node(
+    db: "Session",
+    *,
+    tenant_id: Optional[int],
+    workflow_run_id: int,
+    node_run_id: "Optional[int]",
+    node_id: str,
+    node_kind: str,
+    node_data: dict,
+    node_input: Any = None,
+) -> bool:
+    """BUILD-STACK-CALL-NODE-1129. If this node is a `stack_service_call` node,
+    run it API-side and return True (NOTHING IS ENQUEUED TO A WORKER).
+
+    The node calls an HTTP service of a MOD-managed stack THROUGH MOD from inside
+    the run: services/stack_call_shared.py `call_stack` is the SAME resolver the
+    `/v1/stacks/{id}/services/{svc}/call/{path}` route uses (one tenant pin, one
+    declared port, one mesh relay, one audit posture), so the node cannot gain an
+    egress the route does not already have. It is NOT the Webhook POST node and
+    does not touch it: the node accepts no URL, so the webhook node's private-IP
+    refusal is neither reused nor loosened.
+
+    Identity is the RUN's initiating user (`WorkflowRun.triggered_by_user_id`,
+    the authority the run acts under) - never a service user, never a user named
+    in the node config. The call token is minted for that user's tenant and the
+    audit row names that user under the route\'s own `stack_call` event, tagged
+    source=workflow_node + run_id + node_id. The node mints NO OBO token and
+    sends NO `X-MOD-On-Behalf-Of` header.
+
+    Same shape as `start_agent_node` above: the call can take minutes, so it runs
+    on a daemon thread with its OWN SessionLocal (commit the RUNNING row first),
+    and the terminal write goes through `_agent_node_advance` - the same helper a
+    worker completion uses, fed a synthetic ApiTaskQueue row. No second
+    orchestration path. No feature gate: the node ships in CE ungated (owner rule
+    11-10: CE has no gates and no quantity caps).
+    """
+    if node_kind != STACK_SERVICE_CALL_NODE_KIND:
+        return False
+
+    from models import (NodeRun, TaskStatus, WorkflowNode, WorkflowRun)
+
+    run = db.get(WorkflowRun, workflow_run_id)
+    if run is None:
+        return False
+
+    node_run = db.get(NodeRun, node_run_id) if node_run_id is not None else None
+    if node_run is None:
+        wn = db.query(WorkflowNode).filter(
+            WorkflowNode.workflow_id == run.workflow_id,
+            WorkflowNode.graph_node_id == node_id,
+        ).first()
+        if wn is not None:
+            node_run = db.query(NodeRun).filter(
+                NodeRun.workflow_run_id == workflow_run_id,
+                NodeRun.workflow_node_id == wn.id,
+            ).first()
+    if node_run is None:
+        return False
+
+    if node_run.status in (TaskStatus.COMPLETED, TaskStatus.FAILED,
+                           TaskStatus.SUCCESS, TaskStatus.FAILURE):
+        return True
+
+    node_run.status = TaskStatus.RUNNING
+    node_run.started_at = datetime.now(timezone.utc)
+    db.commit()
+
+    def _bg_stack_service_call_node():
+        """Background body: own session, never raises, writes the terminal state.
+
+        F-5 (REVIEW-STACK-CALL-NODE-1129): the thread's SessionLocal is CLOSED on
+        every path (try/finally) — the agent-node shape above leaves it to GC, and
+        this node multiplies it, so under concurrency the DB connection pool drifts
+        to exhaustion. The advance runs INSIDE the try so the close always follows
+        it, and a raised advance still closes the session."""
+        bg = _agent_node_session()
+        try:
+            result: Dict[str, Any] = {"status": "failed",
+                                      "failure_reason": "stack call node returned no envelope"}
+            try:
+                from node_definitions_domains.stack_service_call import (
+                    run_stack_service_call_node,
+                )
+                result = run_stack_service_call_node(
+                    bg,
+                    tenant_id=tenant_id,
+                    workflow_run_id=workflow_run_id,
+                    node_id=node_id,
+                    node_config=node_data,
+                    node_run_id=node_run_id,
+                    node_input=node_input,
+                )
+            except Exception as exc:  # noqa: BLE001 - nothing escapes the thread
+                logger.warning(
+                    "stack-service-call node %s (run %s) bg failed: %s",
+                    node_id, workflow_run_id, type(exc).__name__,
+                )
+            if not isinstance(result, dict):
+                result = {"status": "failed",
+                          "failure_reason": "stack call node returned no envelope"}
+            completed = result.get("status") == "completed"
+            _agent_node_advance(
+                bg,
+                workflow_run_id=workflow_run_id,
+                node_run_id=node_run_id,
+                node_id=node_id,
+                tenant_id=tenant_id,
+                completed=completed,
+                outputs=result.get("outputs"),
+                error_message=(None if completed
+                               else result.get("failure_reason")
+                               or "stack call node failed"),
+                dp_spec=(node_data or {}).get("dp"),
+                task_node_kind=STACK_SERVICE_CALL_NODE_KIND,
+            )
+            if completed:
+                # V112-STACKCALL-NODE-OUTPUT-VISIBLE-1130: the receipt is also a
+                # first-class node output (workflow_node_outputs row + blob), so
+                # GET /v1/runs/{id}/result and the run view show it. INSIDE the
+                # try so the bg session is still closed after it (F-5).
+                _record_stack_node_output(
+                    bg,
+                    workflow_run_id=workflow_run_id,
+                    node_run_id=node_run_id,
+                    node_id=node_id,
+                    tenant_id=tenant_id,
+                    outputs=result.get("outputs"),
+                )
+        finally:
+            try:
+                bg.close()
+            except Exception as _cl_exc:  # noqa: BLE001 — close is best-effort
+                logger.warning(
+                    "stack-service-call node %s (run %s) bg session close failed: %s",
+                    node_id, workflow_run_id, type(_cl_exc).__name__,
+                )
+
+    _start_agent_node_thread(
+        _bg_stack_service_call_node,
+        f"stack-service-call-{workflow_run_id}-{node_id}",
+    )
+
+    logger.info(
+        "Workflow %d: stack-service-call node %s started API-side (bg thread), "
+        "no worker task",
+        workflow_run_id, node_id,
+    )
+    return True
 
 
 def start_agent_node(
@@ -958,7 +1417,10 @@ def should_inject_vector_token(db: "Session", node_data: dict) -> bool:
 # Keep this set small and keep it maintenance-only. Anything that touches
 # user-supplied content should be getting a scoped credential instead — see the
 # rationale in utils/build_task_token.
-_PLATFORM_SERVICE_KEY_NODE_KINDS = frozenset({"system_harbor_scan_followup"})
+_PLATFORM_SERVICE_KEY_NODE_KINDS = frozenset({
+    "system_harbor_scan_followup",
+    "system_test_and_repair_one_variant",
+})
 
 
 def should_inject_platform_service_key(db: "Session", node_data: dict) -> bool:
@@ -2241,6 +2703,39 @@ def _check_removed_node_definitions(db, nodes_list: list) -> None:
     )
 
 
+def _resolved_batch_mode(db: Session, node_data: dict):
+    """BATCH-MODE-FALLBACK-1128 — one place decides batch vs grouped.
+
+    Precedence: an explicit saved `data.batch_mode` wins; otherwise fall back
+    to the NodeDefinition row's `batch_mode` (via `nodeDefinitionId`);
+    otherwise None (the caller's default, "batch"). A saved empty string /
+    null counts as MISSING, matching `_enrich_from_def`'s truthy-aware
+    `_fallback` semantics.
+    """
+    saved = (node_data or {}).get("batch_mode")
+    if saved:
+        return saved
+    nd_id = (node_data or {}).get("nodeDefinitionId")
+    from models import NodeDefinition
+    if nd_id:
+        nd = db.query(NodeDefinition).filter(NodeDefinition.id == nd_id).first()
+        if nd:
+            return nd.batch_mode
+    # FIX-GROUPED-ENQUEUE-ONE-TASK-PER-GROUP-1128 — an API/Scarecrow-built
+    # graph node can carry ONLY `label`/`name` (no nodeDefinitionId). The
+    # scan-status loop below resolves that shape by name; mode detection must
+    # use the same lookup, or a definition-grouped node silently runs as
+    # batch (one 66-byte "no request" task per cog). Explicit saved mode
+    # still wins, so no behaviour change for non-grouped nodes.
+    label = (node_data or {}).get("label") or (node_data or {}).get("name")
+    if label and db is not None:
+        nd = db.query(NodeDefinition).filter(
+            NodeDefinition.name == label).first()
+        if nd:
+            return nd.batch_mode
+    return None
+
+
 def _start_workflow(db: Session, conf: dict, workflow_run_id: int, only_nodes=None):
     """Internal: build plan + enqueue root tasks. Handles batch mode."""
     from models import WorkflowRun, NodeRun, TaskStatus, ApiTaskQueue, ApiTaskStatus
@@ -2254,11 +2749,17 @@ def _start_workflow(db: Session, conf: dict, workflow_run_id: int, only_nodes=No
     if not nodes_list:
         raise ValueError("No nodes in workflow conf")
 
-    # Detect execution mode from node data (batch = one run per file)
+    # Detect execution mode from node data (batch = one run per file).
+    # BATCH-MODE-FALLBACK-1128: a graph node saved WITHOUT data.batch_mode
+    # (API/Scarecrow-built versions, WB nodes that never baked it) must still
+    # follow its NodeDefinition's batch_mode — otherwise a definition-grouped
+    # node ran as batch (one task per input file) and the grouped container
+    # saw a "no request" payload (Scarecrow's 66 B tar-only task). An explicit
+    # saved value still wins; the default stays "batch" when neither has it.
     execution_mode = "batch"
     for node in nodes_list:
         node_data = node.get("data", {})
-        batch_mode = node_data.get("batch_mode")
+        batch_mode = _resolved_batch_mode(db, node_data)
         if batch_mode and batch_mode != "batch":
             execution_mode = batch_mode
             break
@@ -2338,7 +2839,17 @@ def _start_workflow(db: Session, conf: dict, workflow_run_id: int, only_nodes=No
     # and ensures the run-detail UI reflects the resolved fields too.
     from models import NodeDefinition as _NodeDef
     def _enrich_from_def(node_data):
+        # FIX-GROUPED-ENQUEUE-ONE-TASK-PER-GROUP-1128 — label-only graph
+        # nodes have no nodeDefinitionId; resolve the definition by name just
+        # as the mode loop now does, so the persisted plan carries the
+        # authoritative batch_mode (and every other backfilled field).
         nd_id = (node_data or {}).get("nodeDefinitionId")
+        if not nd_id:
+            _label = (node_data or {}).get("label") or (node_data or {}).get("name")
+            _row = (db.query(_NodeDef).filter(_NodeDef.name == _label).first()
+                    if _label else None)
+            if _row:
+                nd_id = _row.id
         if not nd_id:
             return node_data
         nd = db.query(_NodeDef).filter(_NodeDef.id == nd_id).first()
@@ -2379,6 +2890,12 @@ def _start_workflow(db: Session, conf: dict, workflow_run_id: int, only_nodes=No
         # explicitly 0.
         enriched.setdefault("cost_in_credits", nd.cost_in_credits or 0)
         _fallback("process_type", nd.process_type or "CPU")
+        # BATCH-MODE-FALLBACK-1128 — the saved graph node often lacks
+        # batch_mode entirely; the NodeDefinition row is authoritative then
+        # (and the enriched plan is persisted into run.parameters.execution_plan,
+        # so downstream dispatch + cost estimates see the SAME resolved mode as the
+        # root enqueue loop above, which resolves it via _resolved_batch_mode).
+        _fallback("batch_mode", nd.batch_mode or "batch")
         return enriched
 
     # Apply enrichment to every node in the plan (in-place).
@@ -2636,8 +3153,23 @@ def _start_workflow(db: Session, conf: dict, workflow_run_id: int, only_nodes=No
             # configured default). No-op when the run carries neither.
             _run_extra, _per_node_inputs = _run_extra_values(project_info)
             if _run_extra or _per_node_inputs:
+                _unmatched_extra_vars: list = []
                 node_data = _apply_run_extra_variables(
-                    node_data, _run_extra, _per_node_inputs, node_id)
+                    node_data, _run_extra, _per_node_inputs, node_id,
+                    unmatched_out=_unmatched_extra_vars)
+                if _unmatched_extra_vars:
+                    # RUN-INPUT-UNDECLARED-EXTRA-VARIABLES-1130: a run-level
+                    # var that matched nothing is no longer silent. Names only
+                    # — values (which can be secret material) are never logged.
+                    _emit_run_event(
+                        db, workflow_run_id, "orchestrator", "warn",
+                        f"run-level extra_variables matched no variable on "
+                        f"node {node_id} (dropped): "
+                        f"{', '.join(sorted(set(_unmatched_extra_vars)))}",
+                        {"node_id": node_id,
+                         "unmatched_extra_variable_names":
+                             sorted(set(_unmatched_extra_vars))},
+                    )
 
             # PERRUN-BINDINGS-SLICE-1 — write the run's chosen secret NAME into
             # a bindable ref so the claim-time resolver (which trusts the task
@@ -2810,6 +3342,22 @@ def _start_workflow(db: Session, conf: dict, workflow_run_id: int, only_nodes=No
                 node_data=node_data,
                 graph_json={"nodes": nodes_list, "edges": edges_list},
                 agent_input=node_conf.get("parent_outputs") or {},
+            ):
+                continue
+
+            # BUILD-STACK-CALL-NODE-1129 — a `stack_service_call` node as a root
+            # node. Same position and shape as the agent node just above: it runs
+            # API-side on a bg thread (no container, no worker slot), so nothing
+            # is enqueued here.
+            if start_stack_service_call_node(
+                db,
+                tenant_id=tenant_id,
+                workflow_run_id=workflow_run_id,
+                node_run_id=node_run_id,
+                node_id=node_id,
+                node_kind=node_kind,
+                node_data=node_data,
+                node_input=node_conf.get("parent_outputs") or {},
             ):
                 continue
 

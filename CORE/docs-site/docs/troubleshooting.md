@@ -11,6 +11,9 @@ description: Common issues + how to fix them. Worker not picking up tasks, slow 
 ### "Email verification required" on login
 Your platform admin needs to configure SMTP first (Gearworks - Settings > Gearworks - Integrations), then enable email verification. If you're the admin and stuck, the verification toggle is off by default. (Community Edition has no signup page; the seeded admin signs in directly.)
 
+### Sign-in keeps failing even though the password is right
+Too many wrong passwords locks sign-in for 15 minutes. If you are sure your password is right, wait 15 minutes and try again, or ask your administrator. While an account is locked, Keycloak keeps answering "Invalid username or password" even to the CORRECT password — that is on purpose: it never says which account is locked. Five wrong passwords in a row trigger the lock; the lock lasts up to 15 minutes. The sign-in page shows this hint too.
+
 ### Worker shows "Not profiled" or "Profile failed"
 The hardware benchmark container may not be in your registry. CE ships no build script for it: the platform's node builder builds it on demand (the compose `builder` profile and the `buildkitd` services). Re-run the node builder for the benchmark node and let the worker pick the image up.
 

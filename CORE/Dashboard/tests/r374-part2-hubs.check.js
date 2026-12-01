@@ -214,10 +214,11 @@ assert.ok(/_appsPanelLoaded/.test(analyticsJs),
     'analytics.js Apps init must run once per page mount');
 assert.ok(/return initializeAppsPage\(\);/.test(analyticsJs),
     'analytics.js must run the Apps initializer against the panel');
-// Gate copied 1:1 from the old apps-nav-link gate in ui.js (superadmin only), ANDed
-// with the CE edition gate (Tim B3 item 6 11-06: Apps is not in the CE first launch).
-assert.ok(/if \(isSuperAdmin && !_ceEditionAn\) \{\s*document\.getElementById\('main-tab-apps'\)/.test(analyticsJs),
-    'analytics.js must reveal the apps tab only to superadmins, and only on paid editions');
+// Gate copied 1:1 from the old apps-nav-link gate in ui.js (superadmin only).
+// The CE-edition AND is GONE: F24-CE-APPS-UI-VISIBLE (ffc18a5549, owner) made the
+// Apps tab CE-visible, superseding Tim B3 item 6 (11-06).
+assert.ok(/if \(isSuperAdmin\) \{\s*document\.getElementById\('main-tab-apps'\)/.test(analyticsJs),
+    'analytics.js must reveal the apps tab only to superadmins (CE-visible per F24)');
 
 // --- ui.js: old hash aliases to the System page + lands on its tab -------
 assert.ok(/'apps':\s*'analytics'[,\n]/.test(ui),

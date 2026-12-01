@@ -14,7 +14,7 @@
 //
 // Modals are built inline (injected into #modal-container, cleared with
 // closeModal) to follow the loadModal pattern without adding modal files.
-import { apiCall } from './api.js';
+import { apiCall, me } from './api.js';
 import { closeModal } from './ui.js';
 import { listEndpoints, createEndpoint, removeEndpoint } from './webhooks.js';
 
@@ -203,7 +203,23 @@ const EDGE_UPSTREAM_PLACEHOLDER = "<this-manager's tailnet name>";
 // default). When true the owner's edge forwards PLAIN http to the manager's
 // :80, so the block must target :80 (MOD also renders an explicit http://
 // site for the hostname then, so no 308 loop).
+//
+// UI-APPS-EDGE-403-1128: the 403 was right behaviour but a red console line
+// every tenant-admin page load (CPU4-RC2-UI-PRECHECK-BUILD F-5, repeated by
+// RC4 F-4). The setting is PLATFORM-only, so fetch it only for platform admins
+// (me.get() is the coalesced 30s /me cache, api.js _meCacheGet); everyone else
+// keeps the https default with NO request at all. What a platform admin sees is
+// unchanged.
 let _edgePlainHttp = false;
+
+async function _isPlatformAdmin() {
+    try {
+        const user = await me.get();
+        return !!user && user.is_platform_admin === true;
+    } catch {
+        return false;
+    }
+}
 
 function _edgeCaddyBlock(hostname, upstream) {
     if (!hostname) return '';
@@ -325,11 +341,16 @@ async function loadApps() {
         }
         // PLAIN-HTTP-APP-SITE: the edge-block variant switch. Platform admins
         // read it; anyone else (or any failure) keeps the https default.
-        try {
-            const r = await apiCall('/platform/settings/apps.edge_plain_http');
-            _edgePlainHttp = !!r && r.value === true;
-        } catch {
-            _edgePlainHttp = false;
+        // UI-APPS-EDGE-403-1128: tenant admins never fetch it at all — the
+        // 403 was right behaviour, the red console line was not.
+        _edgePlainHttp = false;
+        if (await _isPlatformAdmin()) {
+            try {
+                const r = await apiCall('/platform/settings/apps.edge_plain_http');
+                _edgePlainHttp = !!r && r.value === true;
+            } catch {
+                _edgePlainHttp = false;
+            }
         }
         renderApps();
     } catch (err) {

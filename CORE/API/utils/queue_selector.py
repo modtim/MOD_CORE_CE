@@ -72,6 +72,29 @@ def _native_metal_queue(node_def: Any) -> Optional[str]:
     return None
 
 
+# WINW.4.4 — when the platform guard refuses a node's work, say WHY in one
+# named requirement instead of a silent no-place. Pure read of the same
+# `native.platforms` map `_native_platforms` already reads; it never changes
+# a placement decision (queue routing stays exactly as before).
+def named_requirement_for_node(node_def: Any) -> Optional[str]:
+    """Human-readable named requirement for a native (platform-guarded) node.
+
+    Returns None for anything the platform guard does not fence (non-native
+    nodes). For a native node it names the runner/queue the work actually
+    needs — e.g. "needs a Windows runner (native windows recipe)" or
+    "requires the Metal queue (native macOS recipe)" — so an unplaceable
+    task reports the missing requirement instead of just "no place".
+    """
+    platforms = _native_platforms(node_def)
+    if not platforms:
+        return None
+    if "darwin" in platforms:
+        return f"requires the {METAL_QUEUE} queue (native macOS recipe)"
+    names = sorted(platforms.keys())
+    joined = ", ".join(name.lower() for name in names)
+    return f"needs a {joined} runner (native {joined} recipe)"
+
+
 def select_queue_for_node(node_def: Any) -> str:
     """Derive the ApiTaskQueue.queue_name for a NodeDefinition at enqueue
     time.
@@ -254,18 +277,35 @@ def compute_variant_status(node_def: Any) -> Dict[str, Dict[str, Any]]:
     if not isinstance(incompatible_reasons, dict):
         incompatible_reasons = {}
 
+    # WINW.4.4 — an unplaceable node says WHY: the platform guard's named
+    # requirement (e.g. "needs a windows runner") is attached to every
+    # per-variant entry, and for a native node with no variants at all (the
+    # common case — native recipes carry no gpu_variants) it is reported as
+    # one `unplaceable` entry named for the runner it needs. Derived display
+    # only; routing/queue decisions are untouched.
+    requirement = named_requirement_for_node(node_def)
     variants = set(gpu_variants.keys()) | set(incompatible_reasons.keys())
     result: Dict[str, Dict[str, Any]] = {}
+    if requirement and not variants:
+        result["native"] = {
+            "status": "unplaceable",
+            "perf_ratio": None,
+            "named_requirement": requirement,
+        }
+        return result
     for variant in sorted(variants):
         perf = performance.get(variant) if isinstance(performance, dict) else None
         ratio = perf.get("ref_cuda_ratio") if isinstance(perf, dict) else None
-        result[variant] = {
+        entry = {
             "status": variant_status_label(
                 variant, incompatible_reasons, verification_status,
                 not_recommended_variants,
             ),
             "perf_ratio": ratio,
         }
+        if requirement:
+            entry["named_requirement"] = requirement
+        result[variant] = entry
     return result
 
 

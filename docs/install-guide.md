@@ -2,6 +2,8 @@
 
 Everything behind the three-step start on the front page (usually 10-20 minutes on a first run, longer on a slow connection): what to check first, the full install, choosing images and resetting Keycloak. [Back to the README](../README.md).
 
+This guide is current for MOD Core CE 1.1.2 (cut 2026-12-01).
+
 ## Prerequisites
 
 Check these before the first `docker compose up`; the numbers below are derived
@@ -69,11 +71,11 @@ from this compose file, not guessed.
     `CORE/docs-site/docs/runbooks/ce-backup-and-restore.md` (shipped in the CE
     docs site as [Back up an install and restore it onto a new box](../CORE/docs-site/docs/runbooks/ce-backup-and-restore.md)) —
     what to snapshot, and how to bring it up on different hardware.
-- **Free disk ≥ 20 GiB (about 21 GB).** The compose file declares **27** services: **22** start
-  by default **when the node builder is on (the install script turns it on; 20 with it
-  off)** (14 long-running — `postgres-app`, `redis`, `mailpit`, `versitygw`,
+- **Free disk ≥ 20 GiB (about 21 GB).** The compose file declares **29** services: **24** start
+  by default **when the node builder is on (the install script turns it on; 22 with it
+  off)** (16 long-running — `postgres-app`, `redis`, `mailpit`, `versitygw`,
   `openbao`, `openbao-unseal`, `keycloak-db`, `keycloak`, `api`, `mod-worker`, `mod-dashboard`,
-  `mod-docs`, `workflow-builder`, `mcp-gateway` — the **node builder** pair `buildkitd-net` and
+  `mod-docs`, `workflow-builder`, `mcp-gateway`, `git-gate`, `qdrant-user` — the **node builder** pair `buildkitd-net` and
   `buildkitd`, and 6 one-shot jobs which exit when done:
   `openbao-data-perms`, `openbao-init`, `keycloak-admin-init`, `mod-migrate`, `db-owner-repair`,
   `ce-node-repair`), and **5 are profile-gated** and stay down unless you opt
@@ -116,6 +118,78 @@ pull built nodes; set `REGISTRY_BIND=127.0.0.1` to keep it on this machine. See 
   `ADD https://…` download steps in node Dockerfiles less reliably. Prefer the
   compose forms; if you do use plain `docker build`, run one build at a time
   (many concurrent builds on one box make those downloads flake).
+
+## Docker address pools and your LAN
+
+Docker picks a subnet for every network it creates from its own **address pools**:
+the 172.16.0.0/12 range in /16 pieces, and once those are used up, the range 192.168.0.0/16
+handed out in /20 pieces. That 192.168 range is exactly where home and office LANs live,
+so on a busy host a new network can land **inside your LAN**. When that happens the
+network's bridge captures that whole private range: packets for it stop reaching the
+host, and a LAN service or an SSH session that worked yesterday simply hangs. That is
+how a dev host lost its admin's SSH session one day: a new network took a /20 block
+inside 192.168.0.0/16 that happened to contain the admin's SSH client address.
+
+MOD's own stack networks are not exposed to this: the worker pins each one from
+MOD's own pool (10.208.0.0/12 in /24 blocks, `MOD_STACK_NET_POOL` overrides) and warns
+when a live network looks like it shadows a LAN. If your own LAN sits inside that
+pool, the worker's own allocation avoids ranges it can see on its host, and you can
+add yours with `MOD_STACK_NET_AVOID=<your CIDR>` (comma-separated; read from the
+worker's environment, and also honoured by the stack's egress subnet picker).
+Plain `docker compose` networks —
+including the ones the CE install itself creates — use Docker's defaults, so check
+those:
+
+```bash
+scripts/check-docker-pools.sh
+```
+
+It is read-only (it never starts, stops, restarts or reconfigures Docker, and never
+edits `daemon.json` or touches a network). It reports any overlap between Docker's
+pools and your own LAN ranges, how many `/16` and `/24` slots are still free, and a
+recommendation. Exit codes: `0` no overlap, `1` overlap found, `2` usage error.
+`scripts/install.sh` runs it as a warning step only — it never blocks an install.
+To skip the check inside `scripts/install.sh` (you already ran it yourself, or you
+want the install's output without the pool block), set it to 1:
+
+```bash
+MOD_SKIP_DOCKER_POOL_CHECK=1 scripts/install.sh
+```
+
+Nothing else changes: the step is read-only, and skipping it cannot change the install's
+result or exit code.
+
+Ranges reachable only through a router are invisible to the host's own routing table,
+so list them yourself, comma-separated, as CIDRs:
+
+```bash
+MOD_LAN_RANGES=192.0.2.0/24,10.10.10.0/24 scripts/check-docker-pools.sh
+```
+
+If it reports an overlap, get a pool base that cannot touch your ranges and merge
+the snippet it prints:
+
+```bash
+MOD_LAN_RANGES=192.0.2.0/24 scripts/check-docker-pools.sh --suggest
+```
+
+`--suggest` reads `MOD_DOCKER_POOL_BASE` (default 10.250.0.0/16) and
+`MOD_DOCKER_POOL_SIZE` (default `24`), tries that base first, then walks the usual
+alternatives, and prints the exact `default-address-pools` JSON to merge plus the
+restart warning. If every candidate collides it tells you to set
+`MOD_DOCKER_POOL_BASE` yourself. To have the script merge the key for you, keeping
+every other key in the file and writing a timestamped backup next to it:
+
+```bash
+scripts/check-docker-pools.sh --write-daemon-json ./daemon.json
+```
+
+It refuses if that file is not valid JSON, and refuses to write the live
+`/etc/docker/daemon.json` unless you also pass `--yes`. Either way **nothing is
+restarted**: applying a new pool means restarting the Docker host, which restarts
+every container on it, so do it at a quiet moment (stop the stack first with
+`docker compose down` if that is safer). Networks already created keep their old
+subnets until they are recreated.
 
 ## Quickstart
 
@@ -196,6 +270,15 @@ WorkflowBuilder `:3001`, Keycloak `:8080`).
 > `scripts/first-run-secrets.sh` again before `docker compose up` to add
 > any new keys. A key the compose file requires but `.env` lacks makes `up`
 > refuse to start with `run scripts/first-run-secrets.sh`.
+> The git-gate key file (`/var/lib/mod/git-gate-key`) belongs to uid 10001 at
+> mode 0400 — both the `git-gate` container and the api run as uid 10001 and read it
+> through the compose secrets bind; a root-owned 0600 file is unreadable to both.
+> **Running the installer as a regular account (in the `docker` group, not root) is
+> supported:** the script hands the key file to uid 10001 itself — via passwordless
+> `sudo` when you have it, otherwise via a one-shot root container from an image
+> already on your host — and if neither is available it prints the exact
+> `sudo chown 10001:10001 /var/lib/mod/git-gate-key && sudo chmod 0400 /var/lib/mod/git-gate-key`
+> to run yourself.
 
 > **Upgrading an existing install?** The `postgres-app` image is PostgreSQL 17 (with the
 > `pg_tle` extension). A database volume created by the earlier `postgres:17.11` image

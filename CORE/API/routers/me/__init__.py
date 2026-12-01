@@ -150,13 +150,17 @@ def update_current_user_profile(
     return crud.update_user_profile(db=db, db_user=current_user, profile_update=profile_update)
 
 
-from . import identity_tenancy, iam_permissions, auth_apikeys, mfa  # noqa: E402
+from . import identity_tenancy, iam_permissions, auth_apikeys, mfa, ui_view  # noqa: E402
 
 router.include_router(identity_tenancy.router)
 router.include_router(iam_permissions.router)
 router.include_router(auth_apikeys.router)
 # GY.C4.MFA — 2FA status + MOD-branded enrollment URL (GET /v1/me/mfa).
 router.include_router(mfa.router)
+# V112-ROLE-VIEWS (owner 11-30, [V:1.1.2]) — GET/PUT /v1/me/ui-view: the per-user
+# UI VIEW display preference (user|devops|sysadmin) on the existing UserSetting
+# JSONB table (key ui_view_v1). Display only; no access check changes.
+router.include_router(ui_view.router)
 
 # Backward-compat re-exports (callers/tests import these off routers.me)
 from .identity_tenancy import (  # noqa: E402,F401

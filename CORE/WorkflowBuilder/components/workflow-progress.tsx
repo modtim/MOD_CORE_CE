@@ -80,7 +80,11 @@ export function WorkflowProgress({ workflowRunId, accessToken, onComplete, isAdm
     const progressData = await progressResponse.json();
     setProgress(progressData);
     // Stop polling if completed or failed (flips `enabled` false → poller stops).
-    if (progressData.status === "success" || progressData.status === "failure") {
+    // BUG-RUN-PROGRESS-STALE-1127: the API serializes WorkflowRun.status to its
+    // TaskStatus VALUE — a finalized run reads "completed"/"failed", not just
+    // "success"/"failure" — so accept all four terminal values.
+    if (progressData.status === "success" || progressData.status === "failure"
+      || progressData.status === "completed" || progressData.status === "failed") {
       setIsPolling(false);
       if (onComplete) onComplete();
     }
@@ -106,9 +110,13 @@ export function WorkflowProgress({ workflowRunId, accessToken, onComplete, isAdm
 
   const getStatusIcon = (status: string) => {
     switch (status) {
+      // BUG-RUN-PROGRESS-STALE-1127: the API serializes WorkflowRun.status to
+      // its TaskStatus VALUE ("completed"/"failed"), not only "success"/"failure".
       case "success":
+      case "completed":
         return <CheckCircle2 className="h-4 w-4 text-green-600" />;
       case "failure":
+      case "failed":
         return <XCircle className="h-4 w-4 text-red-600" />;
       case "running":
         return <Loader2 className="h-4 w-4 text-green-500 animate-spin" />;
@@ -120,7 +128,9 @@ export function WorkflowProgress({ workflowRunId, accessToken, onComplete, isAdm
   const getStatusBadge = (status: string) => {
     const variants: Record<string, "default" | "secondary" | "destructive" | "outline"> = {
       success: "default",
+      completed: "default",
       failure: "destructive",
+      failed: "destructive",
       running: "secondary",
       pending: "outline",
     };
@@ -201,7 +211,13 @@ export function WorkflowProgress({ workflowRunId, accessToken, onComplete, isAdm
                 )}
               </div>
               <div className="text-lg font-semibold">
-                {formatTime(progress.estimated_seconds_remaining)}
+                {/* BUG-RUN-PROGRESS-STALE-1127: a terminal run shows no countdown.
+                    The API nulls estimated_seconds_remaining at 100%, but a
+                    failed/cancelled run can still carry a stale estimate —
+                    hide it whenever the run itself is terminal. */}
+                {["success", "failure", "completed", "failed"].includes(String(progress.status).toLowerCase())
+                  ? "Done"
+                  : formatTime(progress.estimated_seconds_remaining)}
               </div>
             </div>
           </div>

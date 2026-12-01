@@ -46,8 +46,16 @@ import os
 import re
 import shutil
 import sys
-import pikepdf
 from pathlib import Path
+
+try:
+    import pikepdf
+except ImportError:
+    # form_fill only needs pypdf; the ops that use pikepdf (extract/merge/ocr
+    # dedup/flatten) fail there if it is missing. The image always installs it
+    # (pip line above); this keeps the script importable where it is absent
+    # (the API test env), which is what the golden-path tests exercise.
+    pikepdf = None
 
 IN = Path("/data/input")
 OUT = Path("/data/output")
@@ -202,7 +210,7 @@ def _page_fingerprint(pdf_path: str, idx: int) -> str:
     return _content_fingerprint(content_bytes, resource_keys)
 
 
-def dedup_pages(paths: list[Path]) -> tuple[pikepdf.Pdf, int]:
+def dedup_pages(paths: list[Path]) -> "tuple[pikepdf.Pdf, int]":
     """Merge *paths* while dropping pages whose fingerprint matches an earlier page.
 
     Returns (merged_pdf, dropped_count). All IO lives here; the keep/drop
@@ -305,9 +313,65 @@ def op_ocr(paths):
     write_text("text.txt", "\f".join(pages))
 
 
+def _fields_file():
+    """The field-map file on the node's `data` port.
+
+    A literal /data/input/fields.json is what the golden-path tests stage and
+    what a hand-staged run carries, so it wins. But the worker stages a task's
+    inputs by cog id, not by original name (Worker/internal/executor/
+    native_staging.go:stagingFileRefs -> `<cog_id><ext>`, and the mc sidecar
+    buildDownloadCmd names them the same way), so a fields.json wired through
+    the cog pipeline lands as e.g. `412.json`. Accept exactly one such JSON
+    file; more than one is ambiguous and stays a NO_INPUT rather than a coin
+    flip."""
+    p = IN / "fields.json"
+    if p.is_file():
+        return p
+    candidates = [f for f in inputs() if f.suffix.lower() == ".json"]
+    if len(candidates) == 1:
+        return candidates[0]
+    return None
+
+
+def _form_field_lookup(reader):
+    """{plain field name: get_fields() key} for a form, on every pypdf version.
+
+    `PdfReader.fields` is gone in newer pypdf (AttributeError: 'PdfReader'
+    object has no attribute 'fields'), and where it exists it is a list of
+    field DICTS (unhashable), not names — so `set(reader.fields or [])` never
+    worked. The supported call is `reader.get_fields()`, which returns a dict
+    keyed by the QUALIFIED field name ("/T" for top-level fields) or None when
+    the PDF has no form. fields.json carries plain names, so this maps plain
+    -> qualified and the fill uses the qualified keys.
+    """
+    fields = None
+    if hasattr(reader, "get_fields"):
+        try:
+            fields = reader.get_fields()
+        except Exception:
+            fields = None
+    if fields is None:
+        legacy = getattr(reader, "fields", None)
+        if isinstance(legacy, dict):
+            fields = legacy
+        elif legacy:
+            fields = {
+                (f.get("/T") or f.get("title") or "") if isinstance(f, dict) else str(f)
+                for f in legacy
+            }
+    if not fields:
+        return {}
+    lookup = {}
+    for key in fields:
+        name = key[1:] if str(key).startswith("/") else str(key)
+        if name:
+            lookup[name] = key
+    return lookup
+
+
 def op_form_fill(paths):
-    fields_path = IN / "fields.json"
-    if not fields_path.is_file():
+    fields_path = _fields_file()
+    if fields_path is None:
         fail("PDF Form Fill needs fields.json on its input port", "NO_INPUT")
     data = json.loads(fields_path.read_text(encoding="utf-8"))
     if os.getenv("FLATTEN", "false").lower() in ("true", "1", "yes"):
@@ -316,11 +380,19 @@ def op_form_fill(paths):
         flatten = False
     from pypdf import PdfReader, PdfWriter
     reader = PdfReader(str(paths[0]))
-    available = set(reader.fields or [])
+    lookup = _form_field_lookup(reader)
+    available = set(lookup)
+    values = {lookup[k]: str(v) for k, v in data.items() if k in lookup}
     writer = PdfWriter()
-    for page in reader.pages:
-        writer.write_page(page)
-    writer.set_form_data({k: str(v) for k, v in data.items() if k in available})
+    # pypdf 5.1.0 (the pinned version) has neither write_page nor set_form_data;
+    # the documented recipe is clone_document_from_reader + update_page_form_field_values.
+    writer.clone_document_from_reader(reader)
+    if values:
+        # list(...) is required: pypdf's list branch checks isinstance(page, list)
+        # and writer.pages is a PageList, not a list.
+        writer.update_page_form_field_values(list(writer.pages), values, auto_regenerate=False)
+        if hasattr(writer, "set_need_appearances_writer"):
+            writer.set_need_appearances_writer()
     staged = OUT / ".filled.tmp.pdf"
     with open(staged, "wb") as fh:
         writer.write(fh)

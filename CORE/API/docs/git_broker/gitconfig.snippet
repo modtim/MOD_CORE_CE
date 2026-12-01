@@ -1,0 +1,24 @@
+# MOD git broker credential helper - git config for the worker image.
+#
+# The repo URL a stack worker clones is the broker URL, NOT the git host:
+#   http://api:80/v1/stacks/<stack_id>/git/<alias>.git
+# (api:80 is the in-network API address from env MOD_API_URL; <stack_id> is
+# this stack's id; <alias> is the repo alias from the stack's git policy.)
+#
+# Put these in /etc/gitconfig of the worker image (system-wide, so they
+# apply to every git invocation, including ones agent code starts):
+
+[credential]
+    # the helper is the reference script from this directory, installed
+    # at /usr/local/bin/mod-git-credential (mode 755)
+    helper = /usr/local/bin/mod-git-credential
+    # the helper needs the URL path to derive stack_id and alias
+    useHttpPath = true
+
+[http]
+    # never follow redirects: a redirect could point at another host, and
+    # the helper must not be asked for a credential there
+    followRedirects = false
+
+# core.askPass stays UNSET: git must never prompt for a credential; if the
+# helper fails, the operation fails (fail closed).

@@ -202,8 +202,18 @@ def delete_by_document(tenant_id: int, kb_document_id: Any) -> bool:
     from qdrant_client.models import (
         Filter, FieldCondition, MatchValue, FilterSelector,
     )
-    flt = Filter(must=[
-        FieldCondition(key="kb_document_id", match=MatchValue(value=kb_document_id)),
+    # Ingest stores the payload key as a STRING; Qdrant keyword matching is
+    # type-strict, so an int never matches it. Normalise to str AND also match
+    # the int form (older points written with an integer id) so no caller can
+    # leave orphan chunks behind via a type mismatch.
+    forms = [str(kb_document_id)]
+    try:
+        forms.append(int(str(kb_document_id)))
+    except (TypeError, ValueError):
+        pass
+    flt = Filter(should=[
+        FieldCondition(key="kb_document_id", match=MatchValue(value=v))
+        for v in forms
     ])
     try:
         client.delete(

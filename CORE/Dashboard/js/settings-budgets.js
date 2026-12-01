@@ -243,14 +243,18 @@ export async function initBudgetsPanel(container) {
     container.hidden = true;
     return;
   }
+  // V112-1130 layout pass: card like the other Settings sections (owner 11-30:
+  // "it doesn't look good at all" — the panel read as one long unstyled stack).
+  const card = _budgetsEl('div', 'budgets-card bg-white border border-gray-200 rounded-lg p-5 space-y-4');
+  container.appendChild(card);
   const statusEl = _budgetsEl('div', 'budgets-status text-sm text-gray-500');
-  container.appendChild(statusEl);
+  card.appendChild(statusEl);
   const heading = _budgetsEl('h3', 'text-lg font-medium text-gray-800 mb-2');
   heading.textContent = 'Workflow budgets';
-  container.appendChild(heading);
+  card.appendChild(heading);
   const help = _budgetsEl('p', 'text-sm text-gray-500 mb-2');
   help.textContent = 'Blank = no cap; 0 = block all spend. Removing a cap clears it (no delete) — the change is audited.';
-  container.appendChild(help);
+  card.appendChild(help);
   const list = gateResp && gateResp.ok ? await gateResp.json().catch(() => null) : null;
   if (list === null) { _budgetsFail(statusEl, 'Could not load budgets — please try again.'); return; }
   const isAdmin = await (async () => {
@@ -262,12 +266,12 @@ export async function initBudgetsPanel(container) {
     } catch { return false; }
   })();
   const host = _budgetsEl('div', 'budgets-table-host');
-  container.appendChild(host);
+  card.appendChild(host);
   _budgetsRenderTable(host, list, isAdmin, statusEl);
   if (!list.default || !(Array.isArray(list.overrides) && list.overrides.length)) {
     const empty = _budgetsEl('p', 'text-sm text-gray-500 mt-2');
     empty.textContent = 'No caps set yet — every workflow can spend without a limit.';
-    container.appendChild(empty);
+    card.appendChild(empty);
   }
   const addBtn = _budgetsEl('button', 'px-3 py-1 text-xs rounded border-gray-300 mt-2');
   addBtn.textContent = 'Add override';

@@ -1022,7 +1022,7 @@ def mark_offline_workers(db: Session, discovered_workers: List[str]):
                                 db.commit()
                 except Exception:
                     db.rollback()
-                    logger.exception("NOAH stale-release failed for %s", worker.worker_name)
+                    logger.exception("Field stale-release failed for %s", worker.worker_name)
 
             if time_since_heartbeat > timedelta(minutes=5):
                 if worker.status != WorkerStatus.OFFLINE:
@@ -4599,7 +4599,7 @@ async def get_noah_platform_settings(
     """Read the platform-default NOAH settings. Platform admin only."""
     if not current_user.is_platform_admin:
         raise HTTPException(status_code=403, detail="Platform admin only")
-    _noah = require_paid("services.noah", "NOAH idle-worker harvest")
+    _noah = require_paid("services.noah", "Field idle-worker harvest")
     d = _noah.get_platform_noah(db)
     online = _noah.count_pinnable_workers_online(db)
     db.commit()
@@ -4633,7 +4633,7 @@ async def set_noah_platform_settings(
     """Update the platform-default NOAH settings. Platform admin only."""
     if not current_user.is_platform_admin:
         raise HTTPException(status_code=403, detail="Platform admin only")
-    _noah = require_paid("services.noah", "NOAH idle-worker harvest")
+    _noah = require_paid("services.noah", "Field idle-worker harvest")
     d = _noah.get_platform_noah(db)
     for field in ("enabled", "sustained_quiet_s", "pause_grace_s", "plugged_in_only",
                   "schedule_start", "schedule_end", "batch_appetite", "stale_release_s"):

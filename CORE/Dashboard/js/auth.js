@@ -13,6 +13,8 @@ import { startIdleWarning, deadlineFromSession } from './idle-warning.js';
 // (http://<LAN-IP>), so the S256 challenge threw on every LAN install. This
 // helper keeps the native path when present and falls back to pure-JS SHA-256.
 import { sha256Digest, b64urlFromBytes } from './pkce-crypto.js';
+// FIX-EXPIRED-SESSION-SIGNIN-1130: dead refresh -> sign-in page + notice.
+import { createSessionExpiredHandler, isAuthRefreshFailure } from './session-expired.js';
 
 // --- PKCE Helper Functions ---
 // Function to generate a random string for the code verifier.
@@ -244,7 +246,15 @@ async function checkAndRefreshToken() {
     const token = sessionStorage.getItem("accessToken");
     const refreshToken = sessionStorage.getItem("refreshToken");
 
-    if (!token || !refreshToken) return;
+    if (!token) return;
+    if (!refreshToken) {
+        // No refresh token and the access token has lapsed: nothing can renew it.
+        try {
+            const p = parseJwt(token);
+            if (p && p.exp && p.exp * 1000 <= Date.now()) expireSession('no-refresh-token');
+        } catch (_) { /* unreadable token: leave to the API 401 path */ }
+        return;
+    }
 
     try {
         const payload = parseJwt(token);
@@ -303,6 +313,31 @@ function stopIdleWarning() {
     idleWarningHandle = null;
 }
 
+// Clear the dead session and send the user to the sign-in page (once per page
+// load, never while already there). Transient failures never reach this.
+let _expireHandler = null;
+function expireSession(reason) {
+    // Built lazily so nothing runs at module load.
+    if (!_expireHandler) _expireHandler = createSessionExpiredHandler({
+        storage: sessionStorage,
+        local: localStorage,
+        getHash: () => window.location.hash,
+        isOnSignIn: () => {
+            const el = document.getElementById('login-page');
+            return !!el && !el.classList.contains('hidden') && !sessionStorage.getItem('accessToken');
+        },
+        stopTimers: () => {
+            stopIdleWarning();
+            stopTokenRefreshInterval();
+            cleanupNotifications();
+        },
+        redirect: (u) => window.location.assign(u),
+        signInUrl: REDIRECT_URI + (REDIRECT_URI.includes('?') ? '&' : '?') + 'session_expired=1',
+    });
+    return _expireHandler(reason);
+}
+export function handleSessionExpired(reason) { return expireSession(reason); }
+
 // Attempt to refresh the access token via the BFF. Since dashboard-client
 // is a confidential client (Option C), the client_secret must be attached
 // to the refresh call — the browser cannot hold it, so the API proxies the
@@ -323,6 +358,9 @@ async function refreshAccessToken() {
 
         if (!response.ok) {
             console.warn('Token refresh failed:', response.status);
+            // Definite auth rejection (invalid_grant / expired): the session is
+            // dead, so go to sign-in. 429 / 5xx stay transient (retry as today).
+            if (isAuthRefreshFailure(response.status)) expireSession('refresh-' + response.status);
             return false;
         }
 

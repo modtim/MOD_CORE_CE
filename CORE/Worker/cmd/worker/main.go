@@ -633,7 +633,7 @@ func main() {
 	noah.wire(tun, preempt.handbackReport, func() {
 		preempt.yieldAll()
 		if wslcSession != nil { // GP.17e: hard-evict wslc tasks + stop session
-			wslcSession.OnYield("NOAH: human returned")
+			wslcSession.OnYield("Field: human returned")
 		}
 	}, preempt.resumeAll)
 	go wslcSessionTick(ctx) // no-op unless wslcSession is non-nil

@@ -215,16 +215,16 @@ func (c *preemptController) yieldAll() {
 		}
 		if pinned {
 			c.countHandback(now)
-		 c.log.Info("NOAH evict (pinned memory, cannot pause)", "task", id)
+		 c.log.Info("Field evict (pinned memory, cannot pause)", "task", id)
 			c.preempted[id] = true
-			go c.exec.EvictContainer(t.containerID, "NOAH: human returned, pinned memory")
+			go c.exec.EvictContainer(t.containerID, "Field: human returned, pinned memory")
 			continue
 		}
 		if err := c.exec.PauseContainer(context.Background(), t.containerID); err != nil {
 			c.countHandback(now)
-		 c.log.Warn("NOAH pause failed, evicting", "task", id, "error", err)
+		 c.log.Warn("Field pause failed, evicting", "task", id, "error", err)
 			c.preempted[id] = true
-			go c.exec.EvictContainer(t.containerID, "NOAH: pause failed")
+			go c.exec.EvictContainer(t.containerID, "Field: pause failed")
 			continue
 		}
 		t.paused = true
@@ -264,9 +264,9 @@ func (c *preemptController) evictAfterGrace(taskID int, containerID string) {
 		return // resumed within grace, or already gone
 	}
 	c.countHandback(time.Now())
-	 c.log.Info("NOAH grace expired, evicting paused task", "task", taskID)
+	 c.log.Info("Field grace expired, evicting paused task", "task", taskID)
 	c.preempted[taskID] = true
-	go c.exec.EvictContainer(containerID, "NOAH: human still active past grace window")
+	go c.exec.EvictContainer(containerID, "Field: human still active past grace window")
 }
 
 // resumeAll is called when the machine goes quiet again. Unpauses held tasks
@@ -293,7 +293,7 @@ func (c *preemptController) resumeAll() {
 			t.graceTimer = nil
 		}
 		if err := c.exec.UnpauseContainer(context.Background(), t.containerID); err != nil {
-			c.log.Warn("NOAH resume failed", "task", id, "error", err)
+			c.log.Warn("Field resume failed", "task", id, "error", err)
 		}
 		t.paused = false
 	}

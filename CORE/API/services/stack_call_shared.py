@@ -1,0 +1,462 @@
+"""BUILD-STACK-CALL-NODE-1129 — the through-MOD stack-call core, shared by the
+route and the workflow node.
+
+Design (DESIGN-STACK-CALL-NODE-AND-REPORTBACK-1129 Q1): `routers/stack_call.py`
+held one route plus its reusable pieces (`_upstream_base`, `_declared_port`,
+`_relay_for`, the caller-token mint, `_audit`). They are MOVED here unchanged and
+BOTH consumers call this module: the route (`/{stack_id}/services/{service}/call/{path}`)
+and the new "Stack Service Call" workflow node. One resolver, one tenant pin, one
+audit posture, no second network edge and no HTTP hop between them.
+
+Nothing here changes the route's behaviour: the route keeps its own body reading,
+path normalisation, header filtering and STREAMING response; the node keeps its
+own buffered envelope. The caps are the route's constants (64 MiB body / 5 s
+connect / 300 s read / 3600 s stream deadline) and are re-exported by the router
+under their old names so existing tests that patch `stack_call.MAX_BODY_BYTES`
+still hit the value the route actually reads.
+
+Reused seams (no second resolver/signer):
+  * tenant pin + read     services.persistent_stacks_shared_service.get_owned_stack
+                          (cross-tenant id -> 404, never 403)
+  * upstream resolution   services.app_routing.resolve_upstream (stack-service)
+  * caller identity       services.http_triggers.mint_call_token
+  * mesh relay            services.mesh_relay (remote-worker stacks)
+"""
+from __future__ import annotations
+
+import base64
+import json
+import time
+from types import SimpleNamespace
+from typing import Any, Dict, Optional
+
+import httpx
+from fastapi import HTTPException, Request
+from sqlalchemy.orm import Session
+
+import models
+from product_names import themed_logger
+
+logger = themed_logger(__name__, 'stacks')
+
+MAX_BODY_BYTES = 64 * 1024 * 1024
+CONNECT_TIMEOUT_S = 5.0
+READ_TIMEOUT_S = 300.0
+MAX_STREAM_S = 3600.0
+STACK_CALL_TOKEN_TTL_S = 120  # Q-6: one in-flight call; trigger fires keep 300
+
+_HOP_BY_HOP = frozenset({
+    "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+    "te", "trailer", "transfer-encoding", "upgrade", "host", "content-length",
+})
+_REQ_ALLOW = frozenset({"content-type", "accept", "accept-language", "user-agent"})
+_REQ_X_DENY_PREFIX = (
+    "x-mod-", "x-forwarded-",
+    "x-user", "x-tenant", "x-auth", "x-remote-", "x-end-user", "x-identity",
+    "x-principal", "x-subject", "x-oidc", "x-jwt",
+    "x-ms-client-principal", "x-goog-authenticated", "x-amzn-oidc",
+    "x-real-user", "x-email", "x-group", "x-role", "x-acting-as",
+    "x-on-behalf-of", "x-impersonate", "x-original-user", "x-admin",
+    "x-is-admin", "x-customer", "x-account", "x-org", "x-client-cert",
+    "x-ssl-client",
+    "x-actor", "x-caller", "x-owner", "x-permission", "x-uid", "x-sub",
+    "x-whoami",
+)
+_REQ_X_DENY = frozenset({"x-api-key", "x-real-ip"})
+_RESP_DROP = frozenset({"set-cookie", "set-cookie2", "server", "x-powered-by",
+                        "content-encoding"})
+
+
+def _client_factory() -> httpx.AsyncClient:
+    """Seam for tests. No redirect following (a 3xx is passed to the caller)."""
+    return httpx.AsyncClient(follow_redirects=False, timeout=httpx.Timeout(
+        READ_TIMEOUT_S, connect=CONNECT_TIMEOUT_S))
+
+
+def _normalize_path(path: str, raw: str = "") -> str:
+    """400 on anything that could steer the call off the resolved service."""
+    from urllib.parse import unquote
+    if (path or "").startswith("/") or (raw or "").startswith("/"):
+        raise HTTPException(status_code=400, detail="Invalid call path")
+    cands = [path or "", raw or "", unquote(raw or ""), unquote(unquote(raw or ""))]
+    for c in cands:
+        low = c.lower()
+        if ("\\" in c or "\x00" in c or "@" in c or "://" in c or "%00" in low
+                or "%5c" in low or "%2f" in low or c.startswith("//")):
+            raise HTTPException(status_code=400, detail="Invalid call path")
+        if any(seg in ("..", ".") for seg in c.split("/")):
+            raise HTTPException(status_code=400, detail="Invalid call path")
+    return "/" + (path or "").lstrip("/")
+
+
+def _declared_port(stack: models.PersistentStack, service: str) -> Optional[int]:
+    svc = ((stack.compose_spec or {}).get("services") or {}).get(service)
+    if not isinstance(svc, dict):
+        return None
+    for key in ("ports", "expose"):
+        for item in svc.get(key) or []:
+            raw = item.get("target") if isinstance(item, dict) else item
+            raw = str(raw).split("/")[0].split(":")[-1]
+            if raw.isdigit() and 1 <= int(raw) <= 65535:
+                return int(raw)
+    return None
+
+
+def _token_jti(token: Optional[str]) -> Optional[str]:
+    """The ``jti`` of a token MOD just minted (read back, unverified: we are the
+    signer). Only the id is returned/recorded, never the token itself."""
+    if not token:
+        return None
+    try:
+        seg = token.split(".")[1]
+        claims = json.loads(base64.urlsafe_b64decode(seg + "=" * (-len(seg) % 4)))
+        jti = claims.get("jti")
+        return str(jti)[:64] if jti else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _identity_claim_enabled(db: Session) -> bool:
+    """Platform switch ``stacks.call_identity_claim_enabled`` (default False).
+    A settings read failure degrades to OFF (never breaks the call)."""
+    try:
+        from services import platform_settings as _ps
+        return bool(_ps.get_setting("stacks.call_identity_claim_enabled", db=db))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _obo_for_call(db: Session, request, user: models.User,
+                  stack, service: str, method: str, path: str,
+                  body: bytes) -> tuple:
+    """BUILD-OBO-MINT-IN-STACK-CALL-1129 — the OBO delegation token for this
+    call, or None. NEVER raises: a refused mint must not fail the call (design
+    section 2). Rules: only a ``user`` / ``api_key`` caller (never a
+    ``stack_identity`` service principal, never an unknown channel — no
+    delegation chains), only for a stack that opted in (top-level
+    ``caller_identity_config.on_behalf_of``: ``enabled`` True AND a NON-EMPTY
+    ``allowed_workflow_ids``) AND while ``stacks.obo_enabled`` is on. The
+    claims come from ``_caller_claims`` (the auth dependency's RESULT, never a
+    re-read header). Audit + the token itself live in
+    ``services/stack_obo_mint.py``; the token is never logged, only stack_id
+    and jti.
+
+    ROUTE-ONLY. The workflow node never calls this: a node has no inbound
+    caller token to delegate, so it mints no OBO token and sends no
+    ``X-MOD-On-Behalf-Of`` header.
+    """
+    try:
+        from services import stack_obo_mint as _obo
+    except ImportError:  # CE tree without the mint module
+        return None, {}
+    try:  # F-5 (FIX-OBO-MINT-REVIEW-1129): _caller_claims reads DB-backed state
+        claims = _caller_claims(request, db, user, stack.id, service)
+    except Exception:  # noqa: BLE001 — never break the call for a mint hiccup
+        return None, {}
+    return _obo.mint_for_call(
+        db=db, caller=user, stack=stack, service=service, method=method,
+        path=path, body=body, sub=claims["sub"], sub_kind=claims["sub_kind"],
+        # F-1: the api-key row id from the SAME claims dict, so the mint can
+        # emit the key_id claim the OBO run route's expiry re-check needs.
+        key_id=claims.get("key_id"))
+
+
+def _caller_claims(request: Request, db: Session, user: models.User,
+                   stack_id: int, service: str) -> Dict[str, Any]:
+    """Caller-identity claims for the token (Q-3: user id only, never a name or
+    email; Q-7: an API-key call names the key OWNER plus sub_kind=api_key and
+    the key id, never any key material)."""
+    # The channel and key id come from the auth dependency's RESULT
+    # (request.state, written by require_bearer_or_api_key._mark), never from
+    # re-reading headers: a user session plus a junk X-API-Key header is a user.
+    state = getattr(request, "state", None)
+    channel = getattr(state, "auth_channel", None)
+    key_id = getattr(state, "auth_api_key_id", None)
+    if channel is None:
+        # No marker (a dependency override in tests / an auth path that did not
+        # mark): contextvar if the platform set one, else "unknown".
+        from utils import request_principal as _rp
+        channel = _rp.get_channel()
+        _k = _rp.get_api_key()
+        key_id = getattr(_k, "id", None) if _k is not None else None
+    if channel == "stack_identity":
+        sub_kind = "service"
+    elif channel == "programmatic":
+        sub_kind = "api_key"
+    elif channel == "interactive":
+        sub_kind = "user"
+    else:
+        sub_kind = "unknown"
+    claims: Dict[str, Any] = {
+        "sub": f"user:{int(user.id)}", "sub_kind": sub_kind,
+        "via": channel if channel in ("interactive", "programmatic",
+                                      "stack_identity") else "unknown",
+        "stack_id": int(stack_id), "service": service, "scope": "caller.identity",
+    }
+    if sub_kind == "api_key" and key_id is not None:
+        claims["key_id"] = int(key_id)
+    return claims
+
+
+def _audit(db: Session, user: models.User, stack_id: int, service: str,
+           method: str, path: str, status: Optional[int],
+           bytes_in: int = 0, started: Optional[float] = None,
+           caller_jti: Optional[str] = None,
+           obo_jti: Optional[str] = None,
+           source: Optional[str] = None,
+           run_id: Optional[int] = None,
+           node_id: Optional[str] = None) -> None:
+    try:
+        details = {"stack_id": stack_id, "service": service, "method": method,
+                   "path": path[:500], "status": status, "bytes_in": bytes_in,
+                   "duration_ms": int((time.time() - started) * 1000) if started else None}
+        if caller_jti:
+            details["caller_jti"] = caller_jti
+        if obo_jti:
+            # F-2 (FIX-OBO-MINT-REVIEW-1129): the OBO token's jti as a SECOND
+            # field, so mint (stack_obo_mint.jti) -> call (this row) -> use
+            # (stack_obo_run.jti) joins across the three event names.
+            details["obo_jti"] = obo_jti
+        if source:
+            # BUILD-STACK-CALL-NODE-1129: the SAME event name for the node, so
+            # one audit posture covers both consumers; `source` says which one.
+            details["source"] = source
+            if run_id is not None:
+                details["run_id"] = int(run_id)
+            if node_id:
+                details["node_id"] = str(node_id)[:64]
+        db.add(models.AuditEvent(
+            tenant_id=user.tenant_id, user_id=user.id, event_name="stack_call",
+            details=details,
+        ))
+        db.commit()
+    except Exception:  # noqa: BLE001 — audit must never break the call
+        db.rollback()
+        logger.exception("stack_call: audit write failed")
+
+
+def _upstream_base(db: Session, user: models.User, stack_id: int, service: str):
+    try:
+        from services import app_routing
+        from services import persistent_stacks_shared_service as _svc
+    except ImportError:  # CE tree without the stack modules
+        raise HTTPException(status_code=404, detail="Not found")
+    stack = _svc.get_owned_stack(db, stack_id, user)  # tenant pin -> 404
+    if service not in ((stack.compose_spec or {}).get("services") or {}):
+        raise HTTPException(status_code=404, detail="Stack service not found")
+    port = _declared_port(stack, service)
+    if not app_routing._stack_running(stack):
+        raise HTTPException(status_code=503, detail="Stack is not running")
+    route = SimpleNamespace(target_kind="stack-service", stack_service=service,
+                            stack_port=port or 0)
+    base = app_routing.resolve_upstream(route, stack)
+    if not base:
+        raise HTTPException(status_code=503,
+                            detail="Stack service has no routable endpoint")
+    return stack, base
+
+
+def _relay_for(db: Session, stack, service: str, port: Optional[int],
+               method: str, path: str):
+    """The mesh-relay hop for a stack hosted on a REMOTE worker.
+
+    STACK-CALL-MESH-RELAY: the API container has no route to the site tailnet
+    (100.96.0.0/12) and cannot resolve MagicDNS, so a remote-worker stack's
+    published host port is unreachable from here (the 502). The relay node IS
+    reachable — it sits on the private internal network `mod_mesh-relay-net`,
+    which only the API joins — and dials the target through its own tailnet
+    node. Returns (base_url, claim_headers) or None.
+
+    The target/port come ONLY from DB rows (the tenant-pinned stack row + the
+    hosting worker's site address), never from user input, and the pair is
+    HMAC-signed per call so the relay can only dial what was declared here.
+    """
+    try:
+        from services import mesh_relay
+    except ImportError:  # CE tree without the relay module
+        return None
+    claim = mesh_relay.build_claim(stack, service, port, method, path, db=db)
+    if not claim:
+        return None
+    return (mesh_relay.relay_base_url(), mesh_relay.claim_headers(claim, method, path))
+
+
+def _forward_headers(request, token: Optional[str]) -> Dict[str, str]:
+    """Filter what the caller may send. `request` is the FastAPI Request for the
+    route; the node passes a plain dict (or None) since it has no inbound
+    headers - the ONLY header it sets is the Content-Type of its body."""
+    out = {}
+    items = getattr(request, "headers", None)
+    pairs = items.items() if items is not None else (request or {}).items()
+    for k, v in pairs:
+        lk = k.lower()
+        if lk in _REQ_ALLOW or (lk.startswith("x-") and lk not in _REQ_X_DENY
+                                and not lk.startswith(_REQ_X_DENY_PREFIX)):
+            out[k] = v
+    if token:
+        out["Authorization"] = "Bearer " + token
+    return out
+
+
+def _response_headers(resp: httpx.Response) -> Dict[str, str]:
+    out = {}
+    for k, v in resp.headers.items():
+        lk = k.lower()
+        if lk in _HOP_BY_HOP or lk in _RESP_DROP:
+            continue
+        if lk == "location" and not (v.startswith("/") and not v.startswith("//")):
+            continue
+        out[k] = v
+    return out
+
+
+async def call_stack(*, db: Session, user: models.User, stack_id: int,
+                     service: str, method: str, path: str, raw_path: str = "",
+                     body: bytes = b"", query: Optional[Dict[str, Any]] = None,
+                     inbound_headers=None, started: Optional[float] = None,
+                     obo_request=None, max_response_bytes: int = 0,
+                     client_factory=None, max_body_bytes: int = 0,
+                     max_stream_s: float = 0.0,
+                     identity_claim_enabled=None,
+                     source: Optional[str] = None, run_id: Optional[int] = None,
+                     node_id: Optional[str] = None):
+    """Resolve + mint + relay + send ONE through-MOD stack call.
+
+    Returns ``(stack, base, response, caller_jti, obo_claims)``; the caller owns
+    the response's shape (the route streams it, the node buffers it) and MUST
+    close it (``resp.aclose()`` then the client). Raises the route's
+    ``HTTPException`` for a refused call: 400 bad path, 413 oversized body,
+    404 cross-tenant stack / unknown service, 503 stack not running / no
+    routable endpoint, 502 upstream unreachable. Every outcome is audited
+    against ``user`` (the run's initiating user for the node) under the SAME
+    ``stack_call`` event name, tagged ``source`` + ``run_id`` + ``node_id``
+    when the caller passes them.
+
+    ``obo_request`` is the FastAPI Request for the ROUTE path only; the node
+    passes nothing, so it mints no OBO token and sends no
+    ``X-MOD-On-Behalf-Of`` header. ``max_response_bytes`` > 0 buffers the
+    response with that cap (the node); 0 keeps the streamed response untouched
+    (the route).
+    """
+    started = time.time() if started is None else started
+    method = (method or "GET").upper()
+    norm = _normalize_path(path, raw_path)
+    # F-2 (REVIEW-STACK-CALL-NODE-1129) — ROUTE REGRESSION GUARD: the old router
+    # forwarded `params=list(request.query_params.multi_items())`, so a duplicated
+    # key (?a=1&a=2) kept BOTH values. Handing httpx the QueryParams MAPPING
+    # collapses it to the last value, so a mapping is always expanded to a list of
+    # (key, value) pairs here — the node's QUERY_JSON list of pairs passes through
+    # unchanged.
+    query_pairs = None
+    if query:
+        query_pairs = (list(query.multi_items())
+                       if hasattr(query, "multi_items") else list(query))
+    if len(body or b"") > (max_body_bytes or MAX_BODY_BYTES):
+        raise HTTPException(status_code=413, detail="Request body too large")
+
+    try:
+        stack, base = _upstream_base(db, user, stack_id, service)
+    except HTTPException as exc:
+        if exc.status_code == 503:
+            _audit(db, user, stack_id, service, method, norm, 503,
+                   len(body or b""), started, source=source, run_id=run_id,
+                   node_id=node_id)
+        raise
+
+    from services.http_triggers import mint_call_token
+    _flag = (identity_claim_enabled if identity_claim_enabled is not None
+             else _identity_claim_enabled)
+    claims = (_caller_claims(obo_request, db, user, stack.id, service)
+              if _flag(db) else None)
+    token = mint_call_token(tenant_id=user.tenant_id, target_kind="stack",
+                            target_id=stack.id, trigger_id=0, body=body,
+                            fired_at=int(started),
+                            ttl_seconds=STACK_CALL_TOKEN_TTL_S,
+                            extra_claims=claims)
+    caller_jti = _token_jti(token)
+
+    extra_headers: Dict[str, str] = {}
+    relay = _relay_for(db, stack, service, _declared_port(stack, service),
+                       method, norm)
+    if relay:
+        base, extra_headers = relay
+    url = base.rstrip("/") + norm
+
+    obo_token, obo_mint_claims = (None, {})
+    if obo_request is not None:
+        # BUILD-OBO-MINT-IN-STACK-CALL-1129 (design sections 1,2,3): the OBO
+        # delegation header is written LAST, after the merge of the filtered
+        # inbound headers and the mesh-relay claim pair. Two reasons it is not
+        # folded into _forward_headers: (a) `extra_headers` is merged with **
+        # AFTER the filtered dict, so a key collision there would win over
+        # MOD's value (mesh_relay.claim_headers uses X-Mod-Relay-* keys —
+        # confirmed, no collision — but the ordering makes that irrelevant
+        # either way); (b) the header must be the only authority MOD holds.
+        # The inbound denylist is NOT loosened: `_REQ_X_DENY_PREFIX` already
+        # drops every `x-mod-*` and `x-on-behalf-of*` copy the caller sent
+        # (case-insensitively, so X-MOD-On-Behalf-Of / x-mod-on-behalf-of /
+        # X-On-Behalf-Of-User are all stripped before this line), so a stack
+        # can never forge the delegation.
+        obo_token, obo_mint_claims = _obo_for_call(
+            db, obo_request, user, stack, service, method, norm, body)
+    hdrs = {**_forward_headers(inbound_headers, token), **extra_headers}
+    if obo_token:
+        hdrs["X-MOD-On-Behalf-Of"] = obo_token
+
+    client = (client_factory or _client_factory)()
+    try:
+        upstream_req = client.build_request(
+            method, url,
+            params=query_pairs,
+            headers=hdrs, content=body or None)
+        resp = await client.send(upstream_req, stream=True)
+    except httpx.HTTPError as exc:
+        await client.aclose()
+        logger.warning("stack_call: upstream unreachable stack=%s svc=%s: %s",
+                       stack_id, service, type(exc).__name__)
+        _audit(db, user, stack_id, service, method, norm, 502,
+               len(body or b""), started, caller_jti=caller_jti,
+               obo_jti=(obo_mint_claims or {}).get("jti"), source=source,
+               run_id=run_id, node_id=node_id)
+        raise HTTPException(status_code=502, detail="Stack service unreachable")
+
+    _audit(db, user, stack_id, service, method, norm, resp.status_code,
+           len(body or b""), started, caller_jti=caller_jti,
+           obo_jti=(obo_mint_claims or {}).get("jti"), source=source,
+           run_id=run_id, node_id=node_id)
+
+    if not max_response_bytes:
+        return stack, base, resp, caller_jti, obo_mint_claims, client
+
+    # Buffered variant (the node): the SAME caps, no streaming. Over-cap or an
+    # upstream that dies mid-body are node failures, never a silent truncation.
+    try:
+        raw = b""
+        deadline = time.monotonic() + (max_stream_s or MAX_STREAM_S)
+        async for chunk in resp.aiter_bytes():
+            raw += chunk
+            if len(raw) > max_response_bytes:
+                logger.warning(
+                    "stack_call: response over cap stack=%s svc=%s got=%s",
+                    stack_id, service, len(raw))
+                await resp.aclose()
+                await client.aclose()
+                raise HTTPException(status_code=502,
+                                    detail="upstream response too large")
+            if time.monotonic() > deadline:
+                logger.warning(
+                    "stack_call: response deadline hit stack=%s svc=%s sent=%s",
+                    stack_id, service, len(raw))
+                await resp.aclose()
+                await client.aclose()
+                raise HTTPException(status_code=502, detail="upstream_aborted")
+        return stack, base, {"status": resp.status_code,
+                    "headers": _response_headers(resp),
+                    "body": raw}, caller_jti, obo_mint_claims, None
+    except httpx.HTTPError as exc:
+        await resp.aclose()
+        await client.aclose()
+        logger.warning(
+            "stack_call: upstream aborted stack=%s svc=%s reason=%s",
+            stack_id, service, type(exc).__name__)
+        raise HTTPException(status_code=502, detail="upstream_aborted") from exc

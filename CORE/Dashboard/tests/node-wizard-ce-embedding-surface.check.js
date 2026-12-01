@@ -147,7 +147,10 @@ assert.ok(countRe(/!btn\.dataset\.adminOnly/, jsSrc) === 1,
     'the reveal loop keeps exactly one adminOnly reader — no CE path reveals an admin-gated tab');
 assert.ok(countNeedle(jsSrc, 'parent_user_id === null') === 3,
     'the tenant-admin gates are untouched (tenant user vs tenant-admin both keep the agent hide)');
-assert.ok(countNeedle(jsSrc, 'is_platform_admin') === 8,
+// 286dec1707 (KEEPWARM-UI, 2026-11-25) added the keep-warm platform-admin
+// settings tab to js/settings.js, introducing two additional is_platform_admin
+// references (lines for the new tab's init + reveal). Pin updated from 8→10.
+assert.ok(countNeedle(jsSrc, 'is_platform_admin') === 10,
     'the platform-admin gates are untouched by this reveal change');
 const stacksIds = stacksHide.match(/\[([^\]]*)\]/);
 assert.ok(stacksIds && stacksIds[1].trim() === "'ai-stacks-section'",

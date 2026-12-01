@@ -76,8 +76,11 @@ assert.ok(/async function _psKeepRunningSet\(/.test(jsSrc),
     'C3: handler _psKeepRunningSet(id, enabled) must exist');
 const handler = jsSrc.slice(jsSrc.indexOf('async function _psKeepRunningSet('));
 const hbody = handler.slice(0, handler.indexOf('\n}\n', 200) + 3);
-assert.ok(/apiCall\(`\/stacks\/\$\{id\}\/keep-running`/.test(hbody),
-    'C3: handler must call apiCall(`/stacks/${id}/keep-running`)');
+// Stale expectation refreshed after 45646c84a5 (FIX-DASH-KEEP-RUNNING-TOGGLE-OFF-MESSAGE-
+// REGRESSION-PIN14-D76): the handler normalises the id (`const sid = Number(id)`) and PUTs
+// with `${sid}`; the raw `${id}` only appears in the checkbox revert selector.
+assert.ok(/apiCall\(`\/stacks\/\$\{sid\}\/keep-running`/.test(hbody),
+    'C3: handler must call apiCall(`/stacks/${sid}/keep-running`)');
 assert.ok(/method:\s*'PUT'/.test(hbody), "C3: handler must use method: 'PUT'");
 assert.ok(/JSON\.stringify\(\{\s*enabled:\s*on\s*\}/.test(hbody),
     'C3: body must be JSON.stringify({ enabled: <bool> })');

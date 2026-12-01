@@ -90,7 +90,17 @@ async function refreshAccessToken() {
 }
 
 // Helper to perform logout
+let _loggingOut = false;
 function performLogout() {
+    if (_loggingOut) return;  // at most one logout redirect per page load
+    _loggingOut = true;
+    // FIX-EXPIRED-SESSION-SIGNIN-1130: leave a one-line notice for the sign-in
+    // page and remember where the user was (keys match session-expired.js).
+    try {
+        const _h = window.location.hash;
+        localStorage.setItem('mod_session_expired_notice', '1');
+        if (_h && _h !== '#home' && _h !== '#login') localStorage.setItem('post_login_hash', _h);
+    } catch (_) { /* storage blocked: still log out */ }
     sessionStorage.clear();
     const KEYCLOAK_URL = window.APP_CONFIG?.KEYCLOAK_URL || 'http://keycloak.localhost';
     const KEYCLOAK_REALM = window.APP_CONFIG?.KEYCLOAK_REALM || 'modtex';
@@ -525,6 +535,15 @@ export const me = {
     setNotificationPreferences: (updates) => fetchApi('/me/notification-preferences', {
         method: 'PUT',
         body: JSON.stringify(updates),
+    }),
+    // V112-ROLE-VIEWS (owner 11-30, [V:1.1.2]) — the per-user UI VIEW display
+    // preference (user|devops|sysadmin). GET /me/ui-view -> {view, source};
+    // PUT /me/ui-view body {view}. Backed by the existing user_settings JSONB
+    // row (key ui_view_v1) — no migration. Display only: never an access check.
+    getUiView: () => fetchApi('/me/ui-view'),
+    setUiView: (view) => fetchApi('/me/ui-view', {
+        method: 'PUT',
+        body: JSON.stringify({ view }),
     }),
     // --- My Account controls ---
     // Profile name fields (PUT /me/profile → ProfileUpdate {first_name, last_name}).

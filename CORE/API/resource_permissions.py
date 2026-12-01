@@ -476,6 +476,51 @@ def can_view_workflow_run(db: Session, user: User, workflow_run) -> bool:
     return bool(see_all or wf_id in (ids or set()))
 
 
+def is_own_run(db: Session, user: User, workflow_run) -> bool:
+    """True if `user` STARTED this run — the run's attributed actor is them.
+
+    V112-OWN-RUN-LOGS-1130 (owner Tim 11-30: a person must be able to read their
+    OWN run logs for the ability to provide bug reports). 'Own run' is deliberately
+    narrow and identity-based, never a capability:
+
+      * the run's ``triggered_by_user_id`` (the AUTHORITY for who triggered it —
+        set for in-app runs, for runs started through the stack OBO route, and
+        for runs started with an app/api key owned by that person wherever the
+        existing model already records the person) equals ``user.id``; AND
+      * the run is in the caller's tenant (tenant isolation is never widened;
+        a cross-tenant id match is not 'own').
+
+    A run with ``triggered_by_user_id`` NULL (system/scheduler-triggered, build
+    farm, sub-workflow runtime) is nobody's own run. Platform admins are NOT
+    special-cased here — they already see everything via can_view_workflow_run.
+    """
+    if workflow_run is None or user is None:
+        return False
+    actor_id = getattr(workflow_run, "triggered_by_user_id", None)
+    if actor_id is None:
+        return False
+    if actor_id != getattr(user, "id", None):
+        return False
+    run_tenant = getattr(workflow_run, "tenant_id", None)
+    return run_tenant is not None and run_tenant == getattr(user, "tenant_id", None)
+
+
+def can_read_run(db: Session, user: User, workflow_run) -> bool:
+    """True if `user` may READ a run's result/status/progress/logs.
+
+    The owner rule: a person can ALWAYS read the run they themselves started
+    (bug reports need the logs), even when they hold no ``view`` right on the
+    parent workflow — plus everything the existing view gate allows (owned /
+    view-granted / shared / platform admin). Nothing else is widened: another
+    person's run keeps exactly the current ``can_view_workflow_run`` answer, so
+    a run that is neither theirs nor viewable stays a 404 (no existence oracle).
+    Redaction/masking of outputs and logs is unchanged and applied downstream.
+    """
+    if can_view_workflow_run(db, user, workflow_run):
+        return True
+    return is_own_run(db, user, workflow_run)
+
+
 def can_manage_resource_grant(
     db: Session,
     user: User,

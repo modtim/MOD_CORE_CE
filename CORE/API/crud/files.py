@@ -38,3 +38,61 @@ def get_content_blob(db: Session, content_hash: str, tenant_id: int) -> Optional
         models.ContentBlob.id == content_hash,
         models.ContentBlob.tenant_id == tenant_id
     ).first()
+
+
+# FIX-LINT-R5-FILES-1128: the four raw db.query() sites the strict lint (rule
+# R5) flags in routers/files.py are the FIX-FILE-CONTENT-ACL (11-26) content
+# gates. They are read-only lookups, so they move here verbatim (same filters,
+# same order, same rows); the ACL decision itself stays in the router helpers.
+
+def get_run_ids_for_file(db: Session, file_id: int) -> list:
+    """WorkflowRun ids that carry `file_id` as a run file (not soft-deleted).
+
+    Ported 1:1 from the inline query in routers/files.py::_file_bytes_allowed;
+    returns the run ids (was a list of 1-tuples) in the same row order.
+    """
+    return [r[0] for r in db.query(
+        models.WorkflowRunFile.workflow_run_id
+    ).filter(
+        models.WorkflowRunFile.file_id == file_id,
+        models.WorkflowRunFile.deleted_at.is_(None),
+    ).all()]
+
+
+def get_file_rows_for_key(db: Session, tenant_id: int, object_key: str) -> list:
+    """Live File rows of `tenant_id` whose storage object is `object_key`.
+
+    Ported 1:1 from routers/files.py::_content_blob_bytes_allowed (exact key
+    match OR the legacy `.../<key>` suffix form).
+    """
+    from sqlalchemy import or_
+    return db.query(models.File).filter(
+        models.File.tenant_id == tenant_id,
+        models.File.deleted_at.is_(None),
+        or_(models.File.storage_path == object_key,
+            models.File.storage_path.like(f"%/{object_key}")),
+    ).all()
+
+
+def get_output_run_ids_for_key(db: Session, tenant_id: int, object_key: str) -> set:
+    """Distinct WorkflowRun ids with a node output whose content_hash is
+    `object_key`, scoped to `tenant_id` (ported 1:1; returned as a set of ids).
+    """
+    return {r[0] for r in db.query(
+        models.WorkflowNodeOutput.workflow_run_id
+    ).filter(
+        models.WorkflowNodeOutput.tenant_id == tenant_id,
+        models.WorkflowNodeOutput.content_hash == object_key,
+    ).distinct().all()}
+
+
+def get_run_ids_for_files(db: Session, file_ids: list) -> set:
+    """WorkflowRun ids that carry ANY of `file_ids` as a run file (not
+    soft-deleted). Ported 1:1; the caller keeps the non-empty guard.
+    """
+    return {r[0] for r in db.query(
+        models.WorkflowRunFile.workflow_run_id
+    ).filter(
+        models.WorkflowRunFile.file_id.in_(file_ids),
+        models.WorkflowRunFile.deleted_at.is_(None),
+    ).all()}

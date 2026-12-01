@@ -189,3 +189,66 @@ def reset_app_id(token: contextvars.Token) -> None:
 def get_app_id() -> Optional[int]:
     """The App id for this request, or None for a non-app-key caller."""
     return _current_app_id.get()
+
+
+# ---------------------------------------------------------------------------
+# Run ownership — which API key started the run this request is creating
+# ---------------------------------------------------------------------------
+#
+# BUILD-APPKEY-RUN-ENDPOINTS-1130 [V:1.1.2]. An App key's run row records
+# `triggered_by_user_id` = the App's backing SERVICE user, so "was this run
+# started by THIS key" was unanswerable from the row, and the run panels /
+# cancel / output reads for an App had nothing per-key to check.
+#
+# The channel is `request.state.auth_api_key_id` — written by
+# `dependencies.require_bearer_or_api_key._mark` — NOT a contextvar: a contextvar
+# written inside a SYNC dependency does not reach the route handler (the funnel's
+# own comment at :610 says so, which is why it writes request.state too), while
+# `request.state` IS the scope dict shared with the handler. This helper exists
+# so the handler-side read has one home and never parses headers itself.
+def run_owner_api_key_id(request) -> Optional[int]:
+    """The API-key id that authorised `request`, or None (bearer / system).
+
+    Read ONLY from what auth already recorded (`request.state.auth_api_key_id`,
+    set by `require_bearer_or_api_key` after the credential verified) - never
+    from a body field, a query param or the raw header, so a client cannot claim
+    another key's run.
+    """
+    state = getattr(request, "state", None)
+    val = getattr(state, "auth_api_key_id", None) if state is not None else None
+    try:
+        return int(val) if val is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+# ---------------------------------------------------------------------------
+# App-key run surface — the ApiKey row an app-key twin hands to a bearer handler
+# ---------------------------------------------------------------------------
+#
+# `get_api_key()` is invisible from a SYNC route body: FastAPI resolves the
+# dependency in the event loop and runs the body in a threadpool worker
+# (routers/workflows_domains/workflow_by_slug.py:_authorising_key documents the
+# same thing and falls back to the request-state marker). A route twin that wants
+# the bearer handler's OWN body to apply the App's scope verdict therefore has to
+# hand the key down itself - and hands it back EXPLICITLY, with a reset, so a
+# reused threadpool worker can never carry a stale value into the next request.
+_current_app_run_key: contextvars.ContextVar[Optional[Any]] = contextvars.ContextVar(
+    "mod_app_run_key", default=None)
+
+
+def set_app_run_key(api_key: Any) -> contextvars.Token:
+    """Record the App ApiKey for the handler subtree. Reset it after use."""
+    return _current_app_run_key.set(api_key)
+
+
+def reset_app_run_key(token: contextvars.Token) -> None:
+    try:
+        _current_app_run_key.reset(token)
+    except (ValueError, LookupError):
+        pass
+
+
+def get_app_run_key() -> Optional[Any]:
+    """The App ApiKey an app-key twin handed down, or None."""
+    return _current_app_run_key.get()

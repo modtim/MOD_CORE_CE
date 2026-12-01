@@ -40,7 +40,7 @@ pre{background:#1a1a1a;color:#d6d6d6;padding:.8rem;overflow-x:auto;border-radius
 <nav>
 <a href="/">Status</a>
 <a href="/pause">Pause / Resume</a>
-<a href="/noah">NOAH</a>
+<a href="/noah">Field</a>
 <a href="/logs">Logs</a>
 <a href="/apps">Detected apps</a>
 <a href="/disk">Disk usage</a>
@@ -144,7 +144,7 @@ func (s *Server) handlePauseOff(w http.ResponseWriter, r *http.Request) {
 // --- NOAH ------------------------------------------------------------------
 
 var noahTpl = mustPageTemplate("noah", `
-<h2>NOAH (opportunistic availability harvest)</h2>
+<h2>Field (opportunistic availability harvest)</h2>
 <p>The thresholds below are pushed by the manager (or set in this worker's static config) and stay read-only here. What a local user <em>can</em> change is whether this machine is being lent at all: "lend this machine" makes it available for opportunistic work right now, "pause lending" withholds it while you are using it, and "automatic" hands the decision back to the idle-detection rules below.</p>
 <table>
 <tr><th>Enabled</th><td>{{.Enabled}}</td></tr>

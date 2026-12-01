@@ -265,7 +265,149 @@ apply_sizing() {
 # registry-init accepts it, and the registry's basic-auth password has no charset
 # or length limits). An existing value in .env is kept on re-run, exactly as the
 # neighbours. Key NAME only is ever printed.
-INFRA_KEYS="POSTGRES_PASSWORD REDIS_PASSWORD VERSITYGW_ROOT_ACCESS_KEY VERSITYGW_ROOT_SECRET_KEY KEYCLOAK_DB_PASSWORD KEYCLOAK_ADMIN_PASSWORD KEYCLOAK_REALM_ADMIN_PASSWORD SECRET_ENCRYPTION_KEY AUDIT_HMAC_KEY PLATFORM_SERVICE_API_KEY MOD_INGRESS_ASK_TOKEN REGISTRY_PASSWORD"
+# FIX-GATE-COMPOSE-LOOSE-ENDS-1128: the git-gate shared key (compose top-level
+# `secrets:` block: git_gate_key -> file: /var/lib/mod/git-gate-key, mounted into
+# the gate at its default /run/secrets/git_gate_key and into the api). Generated
+# ONCE, ONLY if absent, with the same host-file idiom as /var/lib/mod/gocryptfs-
+# pass (first-run-sidecar.sh's write_secret): mktemp under umask 077 -> chmod
+# 0600 -> mv. 32 random bytes as urlsafe base64 (42 chars, no padding); the
+# value is NEVER printed and never goes into .env. GIT_GATE_KEY_FILE lets a test
+# point it at a temp dir (the same override idiom as SIDECAR_PERSIST_PASS_FILE).
+# FIX-GATE-KEY-OWNER-1129: BOTH the git-gate container and the api run as uid
+# 10001, so the final file must be owned by GIT_GATE_KEY_OWNER (default
+# 10001:10001) with mode 0400 (owner read-only) — a root:root 0600 file is
+# unreadable to both containers (fail-closed, but every fresh install broken).
+# Running as root: chown + chmod after the mv; an existing root-owned legacy
+# file (written by the old generator) is repaired IN PLACE (value untouched).
+# FIX-GATE-KEY-NONROOT-1129: a normal install is OFTEN run by a regular host
+# account that is in the docker group (NOT root). Then a plain chown fails,
+# the key stays owned by that account at mode 0600, the git-gate and api
+# containers (uid 10001) cannot read it, and every enforce-mode push fails
+# closed 503 — the feature is dead on such installs with only a printed
+# warning. gk_secure below takes the file to owner+mode by the FIRST route
+# that works, and returns 0 ONLY when the file is verifiably owned by
+# GIT_GATE_KEY_OWNER at mode 0400 (the VALUE is never rewritten and never
+# printed on any route):
+#   (1) already correct -> nothing to do;
+#   (2) this script runs as root -> direct chown + chmod 0400;
+#   (3) the file is already owned by GIT_GATE_KEY_OWNER -> chmod 0400;
+#   (4) sudo works WITHOUT a password -> sudo -n chown ... && sudo -n chmod
+#       0400 ...;
+#   (5) docker is usable by this account -> a ONE-SHOT root container over the
+#       file's directory, from an image ALREADY on the host (NEVER a pull in
+#       this step): the git-gate image ref from .env (CE_IMAGE_REGISTRY/
+#       CE_IMAGE_TAG) when present, else any image already pulled; the
+#       container is --network none with ALL caps dropped except CHOWN and
+#       no-new-privileges (the git-gate image is python:3.11-slim based, so
+#       sh/chown are present);
+#   (6) none of them worked -> the caller keeps the WARN with the exact
+#       commands; rc stays 0, the installer never aborts.
+GIT_GATE_KEY_FILE="${GIT_GATE_KEY_FILE:-/var/lib/mod/git-gate-key}"
+GIT_GATE_KEY_OWNER="${GIT_GATE_KEY_OWNER:-10001:10001}"
+
+# The image refs gk_secure may reuse, most specific first. Nothing here pulls:
+# `docker image inspect` only accepts a ref that is ALREADY on the host.
+gk_image_candidates() {
+  local reg="" tag=""
+  reg="${CE_IMAGE_REGISTRY:-}"
+  tag="${CE_IMAGE_TAG:-}"
+  if [ -f "$ENV_FILE" ]; then
+    [ -n "$reg" ] || reg="$(grep -m1 '^CE_IMAGE_REGISTRY=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- | tr -d '"' || true)"
+    [ -n "$tag" ] || tag="$(grep -m1 '^CE_IMAGE_TAG=' "$ENV_FILE" 2>/dev/null | cut -d= -f2- | tr -d '"' || true)"
+  fi
+  printf '%s\n' "${reg:-ghcr.io/modtim}/git-gate:${tag:-latest}"
+  docker images --format '{{.Repository}}:{{.Tag}}' 2>/dev/null | grep -vE '^(none:|<none>)' | head -n 5
+}
+
+gk_owner_ok() { # <file> -> 0 when it is already GIT_GATE_KEY_OWNER mode 0400
+  [ "$(stat -c '%u:%g' "$1" 2>/dev/null)" = "$GIT_GATE_KEY_OWNER" ] && \
+    [ "$(stat -c '%a' "$1" 2>/dev/null)" = "400" ]
+}
+
+# Routes (1)-(5) of the FIX-GATE-KEY-NONROOT-1129 note above.
+gk_secure() { # <file> -> 0 once the file is verifiably GIT_GATE_KEY_OWNER mode 0400
+  local dir base img
+  if gk_owner_ok "$1"; then
+    return 0
+  fi
+  if [ "$(id -u)" = 0 ]; then
+    chown "$GIT_GATE_KEY_OWNER" "$1" 2>/dev/null || true
+    chmod 0400 "$1" 2>/dev/null || true
+    if gk_owner_ok "$1"; then
+      return 0
+    fi
+  elif [ "$(stat -c '%u:%g' "$1" 2>/dev/null)" = "$GIT_GATE_KEY_OWNER" ]; then
+    # Already the right owner (root, or a test seam pointing at this account):
+    # only the mode needs tightening, and this account can always do that.
+    chmod 0400 "$1" 2>/dev/null || true
+    if gk_owner_ok "$1"; then
+      return 0
+    fi
+  fi
+  if command -v sudo >/dev/null 2>&1 && sudo -n true >/dev/null 2>&1; then
+    if sudo -n chown "$GIT_GATE_KEY_OWNER" "$1" 2>/dev/null && \
+       sudo -n chmod 0400 "$1" 2>/dev/null && gk_owner_ok "$1"; then
+      return 0
+    fi
+  fi
+  command -v docker >/dev/null 2>&1 || return 1
+  dir="$(dirname "$1")"
+  base="$(basename "$1")"
+  for img in $(gk_image_candidates); do
+    docker image inspect "$img" >/dev/null 2>&1 || continue
+    if docker run --rm --user 0 --network none --cap-drop ALL --cap-add CHOWN \
+      --security-opt no-new-privileges -v "$dir:/k" "$img" \
+      sh -c "chown $GIT_GATE_KEY_OWNER /k/$base && chmod 0400 /k/$base" \
+      >/dev/null 2>&1 && gk_owner_ok "$1"; then
+      return 0
+    fi
+  done
+  return 1
+}
+
+ensure_gate_key() {
+  if [ -s "$GIT_GATE_KEY_FILE" ]; then
+    # Legacy repair: the old generator left a root:root 0600 file; the
+    # containers (uid 10001) cannot read it. Repair ownership/mode IN PLACE —
+    # the VALUE is never touched, never rewritten.
+    if [ "$(stat -c '%u:%g' "$GIT_GATE_KEY_FILE")" != "$GIT_GATE_KEY_OWNER" ] || [ "$(stat -c '%a' "$GIT_GATE_KEY_FILE")" != "400" ]; then
+      if gk_secure "$GIT_GATE_KEY_FILE"; then
+        echo "first-run-secrets: repaired the git-gate key file at $GIT_GATE_KEY_FILE to owner $GIT_GATE_KEY_OWNER mode 0400 (value untouched)."
+      else
+        echo "first-run-secrets: WARN: the git-gate key at $GIT_GATE_KEY_FILE is not owned by $GIT_GATE_KEY_OWNER — the git-gate and api containers (uid 10001) cannot read it. Run exactly: sudo chown $GIT_GATE_KEY_OWNER '$GIT_GATE_KEY_FILE' && sudo chmod 0400 '$GIT_GATE_KEY_FILE'"
+      fi
+    fi
+    echo "first-run-secrets: git-gate key present at $GIT_GATE_KEY_FILE — kept (never rewritten)."
+    return 0
+  fi
+  mkdir -p "$(dirname "$GIT_GATE_KEY_FILE")" 2>/dev/null || {
+    echo "first-run-secrets: WARN: cannot create $(dirname "$GIT_GATE_KEY_FILE") — re-run this script as root (sudo) so the git-gate key file is created; docker compose up refuses without it."
+    return 0
+  }
+  _gk_tmp="$(umask 077; mktemp "$GIT_GATE_KEY_FILE.XXXXXX")" || {
+    echo "first-run-secrets: WARN: cannot create a temp file next to $GIT_GATE_KEY_FILE — re-run as root; docker compose up refuses without the git-gate key."
+    return 0
+  }
+  ( umask 077; openssl rand -base64 32 | tr '+/' '-_' | tr -d '=\n' > "$_gk_tmp" ) || {
+    rm -f "$_gk_tmp"
+    echo "first-run-secrets: WARN: failed to generate the git-gate key — check openssl is on PATH; docker compose up refuses without it."
+    return 0
+  }
+  chmod 0600 "$_gk_tmp"
+  [ -s "$_gk_tmp" ] || { rm -f "$_gk_tmp"; echo "first-run-secrets: WARN: generated git-gate key is empty — check openssl version; docker compose up refuses without it."; return 0; }
+  mv -f "$_gk_tmp" "$GIT_GATE_KEY_FILE" || { rm -f "$_gk_tmp"; echo "first-run-secrets: WARN: cannot place the git-gate key at $GIT_GATE_KEY_FILE — re-run as root."; return 0; }
+  # FIX-GATE-KEY-NONROOT-1129: one route for root AND non-root installs: gk_secure
+  # takes the fresh file to owner $GIT_GATE_KEY_OWNER mode 0400 (root chown, an
+  # owner match, passwordless sudo, or a one-shot root container over the file's
+  # directory using an image already on the host). The value is never rewritten.
+  if gk_secure "$GIT_GATE_KEY_FILE"; then
+    echo "first-run-secrets: generated the git-gate key at $GIT_GATE_KEY_FILE (owner $GIT_GATE_KEY_OWNER, mode 0400). Its value is never printed and is NOT in .env."
+  else
+    echo "first-run-secrets: generated the git-gate key at $GIT_GATE_KEY_FILE (mode 0600, owned by the current user). WARN: the git-gate and api containers run as uid 10001 and cannot read this file — fix it with exactly: sudo chown $GIT_GATE_KEY_OWNER '$GIT_GATE_KEY_FILE' && sudo chmod 0400 '$GIT_GATE_KEY_FILE'"
+  fi
+}
+
+INFRA_KEYS="POSTGRES_PASSWORD REDIS_PASSWORD VERSITYGW_ROOT_ACCESS_KEY VERSITYGW_ROOT_SECRET_KEY KEYCLOAK_DB_PASSWORD KEYCLOAK_ADMIN_PASSWORD KEYCLOAK_REALM_ADMIN_PASSWORD SECRET_ENCRYPTION_KEY AUDIT_HMAC_KEY PLATFORM_SERVICE_API_KEY MOD_INGRESS_ASK_TOKEN REGISTRY_PASSWORD QDRANT_USER_API_KEY"
 
 missing_keys=""
 kept_keys=""
@@ -282,6 +424,7 @@ if [ -z "$missing_keys" ]; then
   note_docker_gid
   note_host_ports
   note_sidecar_paths
+  ensure_gate_key
   echo "first-run-secrets: $ENV_FILE already has every infra key — nothing generated."
   echo "first-run-secrets: kept (never rewritten):$kept_keys"
   exit 0
@@ -379,6 +522,7 @@ apply_sizing
 note_docker_gid
 note_host_ports
 note_sidecar_paths
+ensure_gate_key
 
 if [ -z "$kept_keys" ]; then
   echo "first-run-secrets: generated $ENV_FILE (mode 0600). Now run: docker compose up"

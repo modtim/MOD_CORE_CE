@@ -56,6 +56,7 @@ def create_workflow_run(
     trial_node_definition_id: Optional[int] = None,
     trial_data_source: Optional[str] = None,
     idempotency: Optional[tuple] = None,
+    initiated_by_api_key_id: Optional[int] = None,
 ) -> models.WorkflowRun:
     """
     Creates a new workflow run record in the database, ready to be queued.
@@ -136,6 +137,22 @@ def create_workflow_run(
                     setattr(db_run, _attr, _val)
                 except Exception:
                     pass
+    # BUILD-APPKEY-RUN-ENDPOINTS-1130 [V:1.1.2] — stamp WHICH API key started the
+    # run so an App key can later prove ownership of its own runs (run panels,
+    # cancel, output reads). The caller passes the id it read from
+    # `utils.request_principal.run_owner_api_key_id(request)` - which reads ONLY
+    # what auth already recorded (`request.state.auth_api_key_id`, set by
+    # `require_bearer_or_api_key` after the credential verified), never a body
+    # field, a query param or the raw header - so a client cannot claim another
+    # key's run. A bearer/system caller passes None -> NULL. hasattr-guarded like
+    # `purpose` above: safe on a deployment where migrations/20261130a has not
+    # landed yet (the column is additive; a DB without it keeps today's rows).
+    if initiated_by_api_key_id is not None \
+            and hasattr(models.WorkflowRun, "initiated_by_api_key_id"):
+        try:
+            db_run.initiated_by_api_key_id = int(initiated_by_api_key_id)
+        except Exception:  # noqa: BLE001 — a marker must never break a run
+            pass
     db.add(db_run)
     db.flush()  # Get the run ID without committing
     if idempotency is not None:

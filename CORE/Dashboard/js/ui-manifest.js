@@ -105,7 +105,7 @@ export function _loadPaidRows() {
     const load = (spec) => import(spec)
         .then((m) => { m.registerPaidRows(registerPage); m.registerCeGateAliases(registerPageAlias); });
     try {
-        void load('./ui-manifest-paid.js').catch(() => load('../../API/paid_addon/dashboard/ui-manifest-paid.js').catch(() => undefined));
+        // CE: the paid manifest is denied here (CE-NOPAID-4.1d) - no request, no 404 (BUG-UI-MANIFEST-PAID-404-1128)
     } catch (err) {
         // CE: both specs are absent/denied (or a test lifted this fn out of module context) - fail closed.
     }

@@ -55,9 +55,22 @@ APP_SCOPE_ALLOWLIST: tuple = (
     ("GET", "/v1/road/{workflow_id}", "workflow"),
     ("GET", "/v1/road/{workflow_id}/runs", "workflow"),
     ("POST", "/v1/road/workflow-versions/{version_id}/run", "version"),
+    # BUILD-APPKEY-RUN-ENDPOINTS-1130 [V:1.1.2] — an App SEEING a version of an
+    # allowed workflow (owner decision 11-30: workflow 9 version 8 must be
+    # visible AND startable when workflow 9 is in the list). Same `version` kind
+    # as the run row above: the version's workflow must be inside
+    # allowed_workflow_ids, else 403 app_key_scope_denied (unchanged machinery).
+    ("GET", "/v1/road/workflow-versions/{version_id}", "version"),
     ("GET", "/v1/road/workflow-runs/{run_id}", "run"),
     ("GET", "/v1/road/workflow-runs/{run_id}/progress", "run"),
     ("GET", "/v1/road/workflow-runs/{run_id}/node-status", "run"),
+    # BUILD-APPKEY-RUN-ENDPOINTS-1130 [V:1.1.2] — the other run panels an App
+    # waits for. Same `run` kind as the three rows above: the FUNNEL verdict
+    # stays the App's allowed_workflow_ids (403 app_key_scope_denied outside
+    # scope, unchanged), and the per-key "this key started the run" check lives
+    # in the handlers (404, never 403 - existence must not leak).
+    ("GET", "/v1/road/workflow-runs/{run_id}/detailed-log", "run"),
+    ("GET", "/v1/road/workflow-runs/{run_id}/status", "run"),
     ("POST", "/v1/road/workflow-runs/{run_id}/cancel", "run"),
     ("GET", "/v1/runs/{run_id}", "run"),
     ("GET", "/v1/runs/{run_id}/result", "run"),
@@ -65,6 +78,12 @@ APP_SCOPE_ALLOWLIST: tuple = (
     ("POST", "/v1/runs/ephemeral-inputs", "none"),
     ("GET", "/v1/assets/{cog_id}", "cog"),
     ("GET", "/v1/assets/{cog_id}/download", "cog"),
+    # BUILD-APPKEY-RUN-ENDPOINTS-1130 [V:1.1.2] — an App reading the BYTES of
+    # its own run outputs. `none` kind: the funnel only admits the ROUTE (the
+    # blob/cog resource is not an App-list id), and the handler requires the
+    # blob/cog to belong to an output of a run THIS key started (404 otherwise,
+    # same no-existence-leak posture as the tenant-scoped lookup above).
+    ("GET", "/v1/files/content-by-hash/{content_hash:seg}", "none"),
     ("GET", "/v1/assets/{cog_id}/preview-url", "cog"),
     ("GET", "/v1/assets/{cog_id}/stream", "cog"),
     ("GET", "/v1/assets/{cog_id}/thumbnail", "cog"),
@@ -111,6 +130,12 @@ APP_SCOPE_ALLOWLIST: tuple = (
     ("POST", "/v1/monkeys/triggers/{trigger_id}/run", "none"),
     ("GET", "/v1/monkeys/triggers/{trigger_id}/runs", "none"),
     ("DELETE", "/v1/monkeys/triggers/{trigger_id}", "none"),
+    # BUILD-REPORTBACK-PERSON-1129 (design OQ-3 = A) — the SECOND hop of a
+    # delegated job: the manager's App starts the report-back run for the
+    # stack its App is bound to. Path-level kind (no {service} segment in the
+    # path), so the pin is the path stack == the App's own target stack.
+    ("POST", "/v1/stacks/{stack_id}/on-behalf-of/report-back/runs",
+     "app-stack-path"),
 ) + STACK_CALL_RULES
 
 _INT = r"(?P<{name}>\d+)"
@@ -288,10 +313,13 @@ def _request_method(request) -> str:
     return ""
 
 
-def _deny(db, request, api_key, template: Optional[str], reason: str,
-          tenant_id: Optional[int] = None, *,
-          detail: str = "app_key_scope_denied",
-          extra: Optional[dict] = None) -> None:
+def _record_denial(db, request, api_key, template: Optional[str], reason: str,
+                   tenant_id: Optional[int] = None, *,
+                   extra: Optional[dict] = None) -> None:
+    """The audit/log half of a denial (BUILD-APPKEY-RUN-ENDPOINTS-1130: split
+    out of :func:`_deny` so a caller that must answer 404 instead of 403 - an
+    in-scope resource that is not THIS key's - can record the same throttled
+    AUTH_APP_SCOPE_DENIED row without the 403)."""
     route = template or _request_path(request)
     # FIX-DENY-AUDIT-ROLLBACK-500: read every key attribute BEFORE the audit
     # try. A failed audit insert expires the ORM key object; re-reading it
@@ -351,7 +379,48 @@ def _deny(db, request, api_key, template: Optional[str], reason: str,
         "app-key scope denied: key=%s app=%s route=%s reason=%s",
         key_id, key_app_id, route, reason,
     )
+
+
+def _deny(db, request, api_key, template: Optional[str], reason: str,
+          tenant_id: Optional[int] = None, *,
+          detail: str = "app_key_scope_denied",
+          extra: Optional[dict] = None) -> None:
+    """Record the throttled denial, then answer 403 (today's behaviour)."""
+    _record_denial(db, request, api_key, template, reason, tenant_id,
+                   extra=extra)
     raise HTTPException(status_code=403, detail=detail)
+
+
+# =============================================================================
+# BUILD-APPKEY-RUN-ENDPOINTS-1130 [V:1.1.2] — the app-key twin route class.
+#
+# Same shape as the pre-existing `_ProgrammaticRunRoute` in the road router
+# (the POST .../workflow-versions/{id}/run twin): a
+# route that matches ONLY a request carrying an X-API-Key and NO Authorization
+# header, so the ORIGINAL bearer-only route keeps every status code + body
+# byte-for-byte for bearer callers (and for an api-key Bearer token, which
+# carries an Authorization header and therefore never reaches the twin).
+# =============================================================================
+from fastapi.routing import APIRoute as _APIRoute
+from starlette.routing import Match as _Match
+
+
+def _app_key_credential_scope(scope) -> bool:
+    """True when the raw ASGI scope carries an X-API-Key and no Authorization."""
+    headers = {k.decode("latin-1").lower(): v.decode("latin-1")
+               for k, v in scope.get("headers", [])}
+    if headers.get("authorization"):
+        return False
+    return bool(headers.get("x-api-key"))
+
+
+class AppKeyCredentialRoute(_APIRoute):
+    """Route class: matches only an X-API-Key request with no bearer header."""
+    def matches(self, scope):
+        _outcome, _child = super().matches(scope)
+        if _outcome == _Match.FULL and not _app_key_credential_scope(scope):
+            return _Match.NONE, {}
+        return _outcome, _child
 
 
 def _as_id_list(value) -> list:
@@ -397,6 +466,228 @@ def _workflow_in_tenant(db, workflow_id, tenant_id) -> bool:
             .filter(models.Workflow.id == workflow_id,
                     models.Workflow.tenant_id == tenant_id)
             .first()) is not None
+
+
+# =============================================================================
+# BUILD-APPKEY-RUN-ENDPOINTS-1130 [V:1.1.2] — per-KEY ownership of a run.
+#
+# The funnel above answers the App question (allowed_workflow_ids -> 403
+# app_key_scope_denied). These answer the NARROWER question the run panels,
+# cancel and the output reads need: was THIS run started by THIS key? A run
+# of an allowed workflow that another user (or another key) started must look
+# ABSENT, not forbidden - so the callers answer 404 with their existing not-
+# found body, never 403. Denials are audited through the SAME throttled
+# AUTH_APP_SCOPE_DENIED writer as the 403 path (`_record_denial`).
+#
+# The marker is `workflow_runs.initiated_by_api_key_id` (plain int, NO FK,
+# additive migration 20261130a, no backfill). Rows written before that step
+# carry NULL and fall back to the only identity the row already carries:
+# `triggered_by_user_id` == the key's backing service user AND the run's
+# workflow inside the App's allowed_workflow_ids. That fallback is a
+# documented widening INSIDE one App (two keys of one App share its service
+# user), never across Apps or tenants; once the column lands, rows are per-key.
+# =============================================================================
+
+
+def app_key_row_of_request(db, request) -> Optional["models.ApiKey"]:
+    """The APP-bound ApiKey row that authorised this request, else None.
+
+    Same two sources routers/workflows_domains/workflow_by_slug.py:_authorising_key
+    already uses: the contextvar `utils.request_principal.get_api_key()` (visible
+    from an async handler) and the `request.state._api_key_policy_enforced_id`
+    marker the SAME funnel writes for a SYNC handler FastAPI runs in the threadpool.
+    Never a header re-parse, never the body. A non-app key (app_id NULL) returns
+    None - this answers "is this an App key?", which is what decides whether a
+    run panel / output read is the App surface at all.
+    """
+    import models
+    from utils.request_principal import get_api_key
+    row = get_api_key()
+    if row is None:
+        state = getattr(request, "state", None)
+        key_id = getattr(state, "_api_key_policy_enforced_id", None)
+        if key_id is None:
+            return None
+        row = (db.query(models.ApiKey)
+               .filter(models.ApiKey.id == int(key_id),
+                       models.ApiKey.deleted_at.is_(None)).first())
+    if row is None or getattr(row, "app_id", None) is None:
+        return None
+    return row
+
+
+def app_key_for_handler() -> Optional["models.ApiKey"]:
+    """The APP-bound ApiKey the current handler must treat itself as, else None.
+
+    Two sources, in order: the auth contextvar (`utils.request_principal.get_api_key`,
+    visible from an ASYNC handler) and the explicit hand-down an app-key route
+    twin makes (`set_app_run_key` - needed because a SYNC handler FastAPI runs in
+    the threadpool cannot see the contextvar, documented at
+    routers/workflows_domains/workflow_by_slug.py:_authorising_key). A bearer
+    caller has neither -> None -> every caller's verdict stays today's.
+    """
+    from utils.request_principal import get_api_key, get_app_run_key
+    row = get_api_key() or get_app_run_key()
+    if row is None or getattr(row, "app_id", None) is None:
+        return None
+    return row
+
+
+def run_owner_api_key_id(db, request) -> Optional[int]:
+    """The id of the API key that authorised this request (any kind), or None.
+
+    Used to stamp `workflow_runs.initiated_by_api_key_id` when a run is created:
+    read from what auth already resolved (see :func:`app_key_row_of_request`),
+    never from the body or a query param, so a client cannot claim another key's
+    run. A bearer/system caller resolves None -> the column stays NULL.
+    """
+    import models
+    from utils.request_principal import get_api_key
+    row = get_api_key()
+    key_id = getattr(row, "id", None)
+    if key_id is None:
+        key_id = getattr(getattr(request, "state", None),
+                         "_api_key_policy_enforced_id", None)
+    try:
+        return int(key_id) if key_id is not None else None
+    except (TypeError, ValueError):
+        return None
+
+
+def app_key_workflow_allowed(db, request, workflow_id) -> bool:
+    """True when the App key that authorised this request lists `workflow_id`.
+
+    The App's ``allowed_workflow_ids`` IS the execute decision for an App
+    (owner decision 11-30: workflow 9 version 8 must be startable when workflow
+    9 is in the App's list) - the per-user resource grant cannot express it,
+    because the App's backing service user holds no grant on the owner's
+    workflow. Re-read here from the resolved key row + the App row (never a
+    body field), so a handler can admit that verdict for an app key ONLY while
+    the tenant pin and the funnel's own scope check stay in force.
+    """
+    api_key = app_key_row_of_request(db, request)
+    if api_key is None:
+        return False
+    import models
+    app = (db.query(models.App)
+           .filter(models.App.id == api_key.app_id).first())
+    if app is None or app.deleted_at is not None or app.status != "active":
+        return False
+    allowed = set(_as_id_list(app.allowed_workflow_ids))
+    return workflow_id is not None and int(workflow_id) in allowed
+
+
+def enforce_app_key_run_access(db, request, current_user, run_id: int,
+                               template: str) -> None:
+    """Run-panel gate for an APP key: the run must be one THIS key started.
+
+    No-op for every other caller (bearer session, non-app key, service caller
+    without an app) - their behaviour is byte-identical to today's. For an App
+    key the funnel has already admitted the route + the App's
+    ``allowed_workflow_ids`` (403 ``app_key_scope_denied`` outside scope,
+    unchanged HERE); this narrows to the run: the run's workflow must be in the
+    App's list (re-verified HERE from the ROW, so a path param cannot name a
+    foreign run) and the run must be one this key started. A run that fails
+    either answers the route's OWN 404 (never 403 - existence must not leak:
+    IDOR by run id, cross-tenant, another App's key all look identical to a
+    missing run) and records the throttled AUTH_APP_SCOPE_DENIED row.
+    """
+    api_key = app_key_row_of_request(db, request)
+    if api_key is None:
+        return
+    import models
+    run = (db.query(models.WorkflowRun)
+           .filter(models.WorkflowRun.id == int(run_id),
+                   models.WorkflowRun.deleted_at.is_(None)).first())
+    if run is None:
+        _record_denial(db, request, api_key, template, "run_not_found",
+                       getattr(current_user, "tenant_id", None))
+        raise HTTPException(status_code=404, detail="Workflow run not found")
+    app = (db.query(models.App)
+           .filter(models.App.id == api_key.app_id).first())
+    allowed = set(_as_id_list(getattr(app, "allowed_workflow_ids", None))) \
+        if app is not None else set()
+    if (run.workflow_id is None or int(run.workflow_id) not in allowed
+            or not run_started_by_key(db, api_key, int(run_id))):
+        audit_app_key_denial(
+            db, request, api_key, "run_not_started_by_key", template,
+            tenant_id=getattr(current_user, "tenant_id", None),
+            extra={"run_id": int(run_id)})
+        raise HTTPException(status_code=404, detail="Workflow run not found")
+
+
+def output_owned_by_key(db, api_key, tenant_id: int, content_hash: str) -> bool:
+    """True when `content_hash` is an output of a run THIS key started.
+
+    Mirrors crud.files.get_output_run_ids_for_key (the tenant-scoped blob
+    lookup the route already uses) and then applies
+    :func:`run_started_by_key` to every run that wrote the blob. A blob no
+    run in the tenant references has no per-key owner -> False (fail closed).
+    """
+    from crud.files import get_output_run_ids_for_key
+    run_ids = get_output_run_ids_for_key(db, tenant_id, content_hash)
+    return any(run_started_by_key(db, api_key, rid) for rid in run_ids)
+
+
+def cog_owned_by_key(db, api_key, tenant_id: int, cog_id: int) -> bool:
+    """True when the Cog's bytes belong to a run THIS key started.
+
+    Cog -> File row (crud.workflows_domains_workflows.get_file_by_cog_id, the
+    same lookup the run-input path uses) -> the runs that carry that file
+    (crud.files.get_run_ids_for_file) -> :func:`run_started_by_key`. A cog with
+    no File row (a folder, an un-uploaded placeholder) has no run owner -> False.
+    """
+    from crud.workflows_domains_workflows import get_file_by_cog_id
+    from crud.files import get_run_ids_for_file
+    file_record = get_file_by_cog_id(db, cog_id, tenant_id)
+    if file_record is None:
+        return False
+    return any(run_started_by_key(db, api_key, rid)
+               for rid in get_run_ids_for_file(db, file_record.id))
+
+
+def run_started_by_key(db, api_key, run_id: int) -> bool:
+    """True when `run_id`'s row proves THIS api key started it.
+
+    Strict when the marker exists; the legacy NULL fallback (above) otherwise.
+    A missing/deleted run row is False (fail closed).
+    """
+    import models
+    run = (db.query(models.WorkflowRun)
+           .filter(models.WorkflowRun.id == int(run_id),
+                   models.WorkflowRun.deleted_at.is_(None))
+           .first())
+    if run is None:
+        return False
+    marker = getattr(run, "initiated_by_api_key_id", None)
+    if marker is not None:
+        return int(marker) == int(api_key.id)
+    key_user_id = getattr(api_key, "user_id", None)
+    if key_user_id is None or run.triggered_by_user_id is None:
+        return False
+    if int(run.triggered_by_user_id) != int(key_user_id):
+        return False
+    app = (db.query(models.App)
+           .filter(models.App.id == api_key.app_id).first())
+    if app is None:
+        return False
+    allowed = set(_as_id_list(app.allowed_workflow_ids))
+    return run.workflow_id is not None and int(run.workflow_id) in allowed
+
+
+def audit_app_key_denial(db, request, api_key, reason: str,
+                         template: Optional[str] = None,
+                         tenant_id: Optional[int] = None,
+                         extra: Optional[dict] = None) -> None:
+    """Record a throttled AUTH_APP_SCOPE_DENIED row WITHOUT raising.
+
+    For the in-scope-but-not-this-key denials the callers answer 404 with their
+    existing not-found body (existence must never leak), so they cannot use
+    :func:`_deny`, which raises 403. Same audit writer, same 60 s per key+route
+    cooldown, same ids-only payload.
+    """
+    _record_denial(db, request, api_key, template, reason, tenant_id,
+                   extra=extra)
 
 
 def _scope_violation(db, app, kind: str, params: dict, own_app_id,
@@ -459,6 +750,18 @@ def _scope_violation(db, app, kind: str, params: dict, own_app_id,
         folders = _as_id_list(app.allowed_folder_ids)
         if not _cog_in_allowed_folders(db, int(params["cog_id"]), folders):
             return "cog_not_in_allowed_folder"
+        return None
+    if kind == "app-stack-path":
+        # BUILD-REPORTBACK-PERSON-1129 (design OQ-3 = A) — the report-back
+        # second hop: same stack pin as ``app-stack``, but the route path
+        # carries no {service} segment, so the service check does not apply.
+        try:
+            sid = int(params["stack_id"])
+        except (KeyError, TypeError, ValueError):
+            return "stack_not_allowed"
+        if sid != getattr(app, "stack_id", None) or \
+                getattr(app, "target_kind", None) != "stack-service":
+            return "stack_not_allowed"
         return None
     if kind == "app-stack":
         try:

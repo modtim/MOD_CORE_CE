@@ -33,13 +33,13 @@ MOD Core CE is the free, open source edition of MOD Core. Build workflows and ru
 
 - The sample nodes are not the product. The product is the scheduling, isolation, resource-usage reporting and run history around containers you bring.
 - "Linux first" is wrong as a limit: workers also run on Windows through WSL.
-- GPU workers are supported, not preview: AMD, Intel and NVIDIA GPUs work on Linux and under WSL2. The worker detects NVIDIA (CUDA), AMD (ROCm), Intel and NPU accelerators.
+- GPU workers are supported: AMD, Intel and NVIDIA GPUs work on Linux and under WSL2. The worker detects NVIDIA (CUDA), AMD (ROCm), Intel and NPU accelerators.
 
 **FACTS**
 
 | Fact | Value | Source in this repo |
 |---|---|---|
-| Product version | 1.1.0 | `CORE/API/main.py` (`PRODUCT_VERSION`), `CORE/Dashboard/package.json` |
+| Product version | 1.1.2 | `CORE/API/main.py` (`PRODUCT_VERSION`), `CORE/Dashboard/package.json` |
 | Worker GPU vendors | AMD, Intel and NVIDIA GPUs (CUDA, ROCm, Intel) plus NPU; they work on Linux and under WSL2 | `CORE/Worker/internal/capabilities/detect.go` (line 78: WSL2 works with every GPU vendor) |
 | macOS workers | development path; the Metal GPU probe is listed as planned | `CORE/docs-site/docs/macos-worker.md` |
 | Limits in CE | no seat, worker, app, workflow, concurrent-run, storage, checkpoint or API rate limits from the product; defaults are 0 = unlimited; the only fixed ceilings are per-request guards (see below) | `CORE/API/utils/usage_enforcement.py`, `CORE/API/services/platform_settings.py` (`_ce_unlimited`), `CORE/API/services/workflow_checkpoint_quota.py` |
@@ -60,7 +60,7 @@ app, workflow, concurrent-run, storage, checkpoint or API rate limits. What does
 apply is listed under [What still has a ceiling](#what-still-has-a-ceiling).
 MOD sends no telemetry.
 
-**Status:** Current version: v1.1.0. Previous releases: v1.0.2 and v1.0.1 (bug-fix releases, see CHANGELOG.md) and v1.0.0, the first public release (see RELEASE-NOTES.md). It is maintained by Mod Tech Labs
+**Status:** Current version: v1.1.2. Previous releases: v1.1.1, v1.1.0, v1.0.2 and v1.0.1 (bug-fix releases, see CHANGELOG.md) and v1.0.0, the first public release (see RELEASE-NOTES.md). It is maintained by Mod Tech Labs
 on a best-effort basis: community support through Discussions and Issues, no SLA.
 **Good fit:** a lab, studio or team with a few Linux machines. **Not for you if**
 you need managed hosting or several organizations in one install (see
@@ -139,6 +139,9 @@ generated on your machine and lives in the `.env` file in the install folder:
 grep '^KEYCLOAK_REALM_ADMIN_PASSWORD=' .env
 ```
 
+> [!NOTE]
+> Too many wrong passwords locks sign-in for 15 minutes. If you are sure your password is right, wait 15 minutes and try again, or ask your administrator. The login page shows this hint too; Keycloak never says which account is locked, on purpose.
+
 ### Run Your Workflows
 
 1. Open the **Workflow Builder** (port 3001; from the Dashboard it is **The Road - Orchestration** in the sidebar) and start a new workflow.
@@ -171,7 +174,7 @@ placed between them on the same canvas. A longer walk-through is in the
 <b>Bring your own LLM.</b> Use any OpenAI-compatible or Ollama endpoint for the assistant and the node builder.</td>
     <td width="33%" valign="top"><b>COMPUTE</b><br><br>
 <b>Run on your own machines.</b> Workers pull jobs and run containerized nodes on hardware you own.<br><br>
-<b>CPU first, GPU workers supported.</b> Nodes run on CPU out of the box. Workers run on Linux and on Windows through WSL. GPU workers are supported (see [GPU](./docs/operations.md#gpu)).<br><br>
+<b>Runs on GPU and CPU workers.</b> AMD, Intel and NVIDIA GPUs work on Linux and under WSL2; nodes also run on CPU out of the box. Workers run on Linux and on Windows through WSL (see [GPU](./docs/operations.md#gpu)).<br><br>
 <b>Burst to your own cloud (preview).</b> Optionally send jobs to your own cloud account with your own credentials; nothing comes from MOD.<br><br>
 <b>Stacks.</b> Run models on your own hardware and use them from your workflows.</td>
   </tr>
@@ -206,7 +209,7 @@ The full list lives in the [product names](./CORE/docs-site/docs/product-names.m
 
 <table align="center">
   <tr>
-    <td align="center"><img src="docs/images/dashboard-home.png" alt="Dashboard home" width="100%"><br><sub>The City (Dashboard): runs and workers at a glance</sub></td>
+    <td align="center"><img src="docs/images/dashboard-home.png" alt="Dashboard home" width="100%"><br><sub>Dashboard: runs and workers at a glance</sub></td>
     <td align="center"><img src="docs/images/workflow-builder.png" alt="Workflow Builder" width="100%"><br><sub>Toto (Workflows): the visual workflow builder</sub></td>
   </tr>
   <tr>
@@ -248,7 +251,7 @@ telemetry. More in the [architecture page](./docs/architecture.md).
 CE has no quantity caps from the product: no seat, worker, app, workflow, concurrent-run, storage, workflow-checkpoint or API rate limits, and nothing to unlock (defaults are `0`, meaning unlimited). What you can still hit is protection, and an admin can change most of it in the platform settings:
 
 - **Request-size guards:** uploads (100 MiB by default, 512 MiB for files, 1 GiB for cog assets and run inputs, 512 MiB for node builds), workflow ZIP imports (64 MiB, 500 entries), LLM request bodies (2 MiB).
-- **Per-call limits:** one notification call reaches up to 500 recipients; one email message takes up to 25 recipients and 5 attachments (10 MiB in total).
+- **Per-call limits:** (raised in CAPS-RAISE: no notification or email recipient limits remain in CE — these are now platform settings with CE default 0 = unlimited).
 - **Sample nodes:** the built-in sample nodes have their own input guards (for example 20 files for the cloud-upload node). Your own container nodes do not.
 - **Abuse protection:** repeated failed sign-ins lock an account and block an address for a while.
 - **Time limits, not quantity:** API keys, credentials and share links expire (API keys by default within 365 days).

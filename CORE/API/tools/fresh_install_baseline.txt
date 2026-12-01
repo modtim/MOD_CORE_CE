@@ -40,3 +40,5 @@
 20260925_add_tenant_fixture_status
 # reason: additive DDL only, all modelled: column workflows.placement
 20261001_workflow_placement
+# reason: additive DDL only, all modelled: column persistent_stacks.caller_identity_config
+20261126a_persistent_stacks_caller_identity_config

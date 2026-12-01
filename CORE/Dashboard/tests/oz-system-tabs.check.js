@@ -6,7 +6,7 @@
 //   2) each key is in PRODUCT_NAMES, codename 'The City', label
 //      'The City - <tab>', flag OFF returns the literal, flag ON the label;
 //   3) the Workers and Stacks tabs keep their own page keys;
-//   4) only the 7 CE-visible tab buttons (of the 18 on the page) carry a key;
+//   4) only the 7 CE-visible tab buttons (of the 17 on the page) carry a key;
 //      the CE-hidden (paid-only) tabs stay unthemed.
 // Run: r9700-run.sh nodetest Dashboard tests/oz-system-tabs.check.js
 
@@ -62,7 +62,7 @@ test('only the CE-visible tabs carry a system-tab key', () => {
   const ok = new Set(['main-tab-system', 'main-tab-external', 'main-tab-settings', 'settings-subtab-usage',
     'settings-subtab-activity', 'settings-subtab-platform-settings', 'settings-subtab-change-gate']);
   const btns = html.match(/<button id="(?:main-tab|settings-subtab)-[a-z-]+"[\s\S]*?<\/button>/g) || [];
-  assert.strictEqual(btns.length, 18, 'tab buttons on the page: ' + btns.length);
+  assert.strictEqual(btns.length, 17, 'tab buttons on the page: ' + btns.length);
   let keyed = 0;
   for (const b of btns) {
     const id = /<button id="([^"]+)"/.exec(b)[1];

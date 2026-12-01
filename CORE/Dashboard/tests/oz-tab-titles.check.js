@@ -136,13 +136,17 @@ assert.strictEqual(apply(rt, undefined, false), 1);
 assert.strictEqual(rt.title, MAP['compliance-center'].label + SUFFIX);
 
 // (e) paidOnly: hidden in CE, rendered on paid
-assert.strictEqual(MAP.burst.paidOnly, true, 'burst must stay paidOnly');
-const ce = doc('Burst — MOD', 'burst');
-assert.strictEqual(apply(ce, undefined, true), 0, 'paidOnly title must not render in CE');
-assert.strictEqual(ce.title, 'Burst — MOD');
-const paid = doc('Burst — MOD', 'burst');
-assert.strictEqual(apply(paid, undefined, false), 1, 'paidOnly title renders on paid');
-assert.strictEqual(paid.title, MAP.burst.label + SUFFIX);
+// 74435bf5ee (FU3-BURST-02, 2026-11-23) removed the Burst page from the registry,
+// so MAP.burst is undefined. Use dynamic key lookup to prove the paidOnly gate still works.
+const paidKey = Object.keys(MAP).find(k => MAP[k].paidOnly);
+assert.ok(paidKey, 'at least one paidOnly entry must exist in the registry');
+assert.strictEqual(MAP[paidKey].paidOnly, true, `${paidKey} must stay paidOnly`);
+const ce = doc(`${MAP[paidKey].codename} — MOD`, paidKey);
+assert.strictEqual(apply(ce, undefined, true), 0, `paidOnly title must not render in CE`);
+assert.strictEqual(ce.title, `${MAP[paidKey].codename} — MOD`);
+const paid = doc(`${MAP[paidKey].codename} — MOD`, paidKey);
+assert.strictEqual(apply(paid, undefined, false), 1, `paidOnly title renders on paid`);
+assert.strictEqual(paid.title, MAP[paidKey].label + SUFFIX);
 
 // (f) never blank, suffix kept
 const empty = doc(' — MOD', 'stacks');

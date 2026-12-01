@@ -74,6 +74,120 @@ def _err(desc):  # 30.6.6 c6-J2 — responses= entries modelled on schemas.Error
     return {"model": schemas.ErrorResponse, "description": desc}
 
 
+# =============================================================================
+# BUILD-APPKEY-RUN-ENDPOINTS-1130 [V:1.1.2] — the run panels for an APP key.
+#
+# Today the five run-panel routes take `require_active_and_onboarded_user`
+# (bearer-only), so an App key (X-API-Key, no Authorization header) answers
+# 401 "Not authenticated" before services/app_key_scope's scope check ever runs.
+# Same twin-route shape the POST .../workflow-versions/{id}/run route already
+# uses (:1135 `_ProgrammaticRunRoute`): a route that matches ONLY a request
+# carrying an X-API-Key and NO Authorization header, registered BEFORE the
+# bearer route, so every bearer caller keeps the exact status codes + bodies
+# they have today (byte-identical), and an api-key Bearer token (which carries
+# an Authorization header) keeps today's 401 on these five - NOT widened here.
+#
+# The twin runs `require_bearer_or_api_key` (already ALT_AUTH in
+# tests/test_authz_endpoint_coverage.py), which applies the App's route +
+# allowed_workflow_ids scope (403 app_key_scope_denied outside scope, unchanged)
+# and then services.app_key_scope.enforce_app_key_run_access narrows to the run:
+# a run of an allowed workflow that another user or another key started answers
+# the SAME 404 the bearer route answers for a missing run (never 403 -
+# existence must not leak). `include_in_schema=False`: the OpenAPI path pin
+# (tests/_openapi_path_pins.py) count is unchanged.
+#
+# Registered here (right after `router = APIRouter()`) so these come FIRST in
+# the router; the bearer routes below keep their existing order among themselves.
+# =============================================================================
+from services.app_key_scope import (
+    AppKeyCredentialRoute as _AppKeyRunPanelRoute,
+    enforce_app_key_run_access as _enforce_app_key_run_access,
+    run_owner_api_key_id as _app_key_run_owner_id,
+    app_key_row_of_request as _app_key_row_of_request,
+)
+
+_APP_KEY_RUN_PANEL_HANDLERS = {
+    "status": "get_workflow_run_status",
+    "progress": "get_workflow_progress",
+    "node-status": "get_node_execution_status",
+    "detailed-log": "get_workflow_detailed_log",
+    "cancel": "cancel_workflow_run",
+}
+
+
+def _app_key_run_panel(
+        run_id: int,
+        request: Request,
+        db: Session = Depends(get_db),
+        current_user: models.User = Depends(require_bearer_or_api_key),
+):
+    """Dispatch one app-key run-panel call to the bearer route's OWN handler.
+
+    The handler is resolved by name from this module at CALL time (the routes
+    are registered before the handlers exist), so the response body + every
+    non-auth status code is the bearer route's own - no second implementation.
+    The App key is handed down explicitly (`set_app_run_key`, reset after the
+    call) so the bearer handler's OWN `_user_can_view_run` applies the App
+    verdict (the App's allowed_workflow_ids + this key started the run); the
+    twin audits the denial itself (`enforce_app_key_run_access`), which also
+    answers the route's 404 before the handler runs.
+    """
+    import sys
+    from utils.request_principal import (
+        set_app_run_key, reset_app_run_key, get_app_run_key)
+    suffix = (request.url.path or "").rstrip("/").rsplit("/", 1)[-1]
+    handler_name = _APP_KEY_RUN_PANEL_HANDLERS.get(suffix)
+    if handler_name is None:
+        raise HTTPException(status_code=404, detail="Workflow run not found")
+    _ak_row = _app_key_row_of_request(db, request)
+    # REVIEW-APPKEY-RUN-ENDPOINTS-1130 (R-2): this twin exists for APP keys only.
+    # A plain user key (app_id NULL) kept today's 401 on these routes; falling
+    # through to the bearer handler would let a read-only / capability-scoped
+    # user key reach the cancel mutation (the handler only checks `view`).
+    if _ak_row is None:
+        raise HTTPException(status_code=401, detail="Not authenticated")
+    # (R-4) a read-only App key never mutates: cancel is refused for it.
+    if suffix == "cancel" and getattr(_ak_row, "is_read_only", False):
+        raise HTTPException(
+            status_code=403,
+            detail="Read-only API keys cannot perform this action.")
+    _ak_token = set_app_run_key(_ak_row)
+    try:
+        _enforce_app_key_run_access(db, request, current_user, run_id,
+                                    f"/v1/road/workflow-runs/{{run_id}}/{suffix}")
+        handler = getattr(sys.modules[__name__], handler_name)
+        return handler(run_id=run_id, db=db, current_user=current_user)
+    finally:
+        reset_app_run_key(_ak_token)
+
+
+for _ak_suffix, _ak_name in _APP_KEY_RUN_PANEL_HANDLERS.items():
+    router.add_api_route(
+        f"/workflow-runs/{{run_id}}/{_ak_suffix}", _app_key_run_panel,
+        methods=(["POST"] if _ak_suffix == "cancel" else ["GET"]),
+        status_code=status.HTTP_200_OK,
+        route_class_override=_AppKeyRunPanelRoute, include_in_schema=False)
+
+
+# =============================================================================
+# BUILD-APPKEY-RUN-ENDPOINTS-1130 [V:1.1.2] — the App's view of workflow
+# VERSIONS of an allowed workflow.
+#
+# `POST /v1/road/workflow-versions/{version_id}/run` already has an app-key
+# twin (below) and services/app_key_scope already allowlists it with the
+# `version` kind, so the funnel admits it; the 404 "Workflow version not found"
+# an App got came from the HANDLER's per-user `execute` resource grant
+# (`_user_can_access_workflow(..., "execute")`): the App's service user holds no
+# grant on the owner's workflow. The App's `allowed_workflow_ids` IS the
+# execute decision for an App (owner decision: workflow 9 version 8 must be
+# startable when workflow 9 is in the App's list), so the handler admits that
+# verdict for an app key ONLY - re-read from the resolved key row + the App row
+# here (never a body field), and the tenant pin + the funnel's own `version`
+# scope check (the version's workflow inside allowed_workflow_ids) stay in
+# force. A bearer caller's verdict is untouched.
+# =============================================================================
+
+
 @router.post("/{workflow_id:int}/archive", response_model=schemas.Workflow, status_code=status.HTTP_200_OK)
 def archive_workflow(
         workflow_id: int,
@@ -840,7 +954,9 @@ def predict_workflow_cost(
             content={"error": "workflow credits module not installed"},
         )
     from utils.workflow_credits import detect_execution_mode
-    execution_mode = detect_execution_mode(nodes_list)
+    # BATCH-MODE-FALLBACK-1128 — pass db so a node saved without data.batch_mode
+    # quotes from its NodeDefinition's batch_mode, like the orchestrator dispatches.
+    execution_mode = detect_execution_mode(nodes_list, db)
 
     # Build execution order (topological sort)
     from collections import defaultdict, deque
@@ -1174,13 +1290,24 @@ def trigger_workflow_run_programmatic(
         db: Session = Depends(get_db),
         current_user=Depends(_run_principal),
         idempotency_key_header: Optional[str] = Header(None, alias="Idempotency-Key"),
+        request: Request = None,
 ):
     if isinstance(current_user, JSONResponse) or hasattr(current_user, "status_code"):
         return current_user  # FX.106 429 from _run_principal
-    return trigger_workflow_run(
-        version_id=version_id, run_request=run_request,
-        background_tasks=background_tasks, db=db, current_user=current_user,
-        idempotency_key_header=idempotency_key_header)
+    # BUILD-APPKEY-RUN-ENDPOINTS-1130 [V:1.1.2] — hand the resolved App key down
+    # to the bearer handler (reset after the call) so its OWN `_user_can_access_workflow`
+    # applies the App's `allowed_workflow_ids` verdict for `execute` ONLY. A
+    # non-app key / bearer resolves None -> the handler's verdict is today's.
+    from utils.request_principal import (
+        set_app_run_key, reset_app_run_key)
+    _ak_token = set_app_run_key(_app_key_row_of_request(db, request))
+    try:
+        return trigger_workflow_run(
+            version_id=version_id, run_request=run_request,
+            background_tasks=background_tasks, db=db, current_user=current_user,
+            idempotency_key_header=idempotency_key_header, request=request)
+    finally:
+        reset_app_run_key(_ak_token)
 
 
 router.add_api_route(
@@ -1211,6 +1338,7 @@ def trigger_workflow_run(
         db: Session = Depends(get_db),
         current_user: models.User = Depends(require_harbor_credentials),  # Harbor required to run workflows
         idempotency_key_header: Optional[str] = Header(None, alias="Idempotency-Key"),
+        request: Request = None,  # BUILD-APPKEY-RUN-ENDPOINTS-1130: the request whose API key (if any) starts the run
 ):
     """
     Manually triggers a run of a specific workflow version with multiple files.
@@ -1301,6 +1429,18 @@ def trigger_workflow_run(
     # Enforce execute access on the parent workflow — running consumes the
     # tenant's credits and executes someone else's pipeline.
     parent_workflow = crud.get_workflow_by_id(db, workflow_id=db_version.workflow_id, tenant_id=current_user.tenant_id)
+    # BUILD-APPKEY-RUN-ENDPOINTS-1130 [V:1.1.2] — an APP key's execute verdict
+    # is the App's allowed_workflow_ids, not the per-user grant: the App's
+    # backing service user holds no grant on the owner's workflow, which is why
+    # POST /v1/road/workflow-versions/{id}/run answered 404 "Workflow version
+    # not found" for App 2 (workflow 9 version 8). The branch lives in
+    # routers/workflows_domains/_shared.py::_user_can_access_workflow (it reads
+    # the App + key from the request principal auth already resolved - never a
+    # body field), so this call site is UNCHANGED: the tenant-scoped lookup
+    # above still pins the version to the caller's tenant, and the funnel's own
+    # `version` scope check (the version's workflow inside allowed_workflow_ids,
+    # 403 app_key_scope_denied outside) already ran. A bearer / non-app-key
+    # caller's verdict is byte-identical.
     if not _user_can_access_workflow(db, current_user, parent_workflow, "execute"):
         raise HTTPException(status_code=404, detail="Workflow version not found")
 
@@ -2362,6 +2502,15 @@ def trigger_workflow_run(
 
     _idem_args = (current_user.tenant_id, version_id, _idem_key) if _idem_key else None
     try:
+        # BUILD-APPKEY-RUN-ENDPOINTS-1130 [V:1.1.2] — stamp WHICH API key started
+        # the run (workflow_runs.initiated_by_api_key_id) so an App key can later
+        # prove ownership of its own runs. Read from `request.state._api_key_policy_enforced_id`,
+        # which dependencies._enforce_api_key_policy writes into the SHARED scope
+        # dict (a contextvar written in a sync dependency does not reach this
+        # handler - the funnel's own comment at dependencies.py:610 says so). A
+        # bearer caller has no marker -> None -> the column stays NULL.
+        _ak_owner_id = _app_key_run_owner_id(db, request) \
+            if request is not None else None
         db_run = crud.create_workflow_run(
             db=db,
             version=db_version,
@@ -2371,6 +2520,7 @@ def trigger_workflow_run(
             run_name=run_name,
             purpose=_canary_purpose or purpose,
             idempotency=_idem_args,
+            initiated_by_api_key_id=_ak_owner_id,
         )
     except Exception as e:
         # If column doesn't exist yet, try without it (backward compatibility)
@@ -4037,7 +4187,7 @@ def get_node_execution_status(
     db_run = crud.get_workflow_run_by_id(db, run_id=run_id, tenant_id=tenant_filter)
     if not db_run:
         raise HTTPException(status_code=404, detail="Workflow run not found")
-    if not _user_can_view_run(db, current_user, db_run):
+    if not _user_can_read_run(db, current_user, db_run):  # V112-OWN-RUN-LOGS-1130: own-run read
         raise HTTPException(status_code=404, detail="Workflow run not found")
 
     # GG.8b sealed: redact node identity from per-node status (keep status/timing).
@@ -4322,7 +4472,7 @@ def get_workflow_progress(
     db_run = crud.get_workflow_run_by_id(db, run_id=run_id, tenant_id=tenant_filter)
     if not db_run:
         raise HTTPException(status_code=404, detail="Workflow run not found")
-    if not _user_can_view_run(db, current_user, db_run):
+    if not _user_can_read_run(db, current_user, db_run):  # V112-OWN-RUN-LOGS-1130: own-run read
         raise HTTPException(status_code=404, detail="Workflow run not found")
 
     # Get workflow version to know total nodes - use the run's tenant for version lookup
@@ -4341,6 +4491,18 @@ def get_workflow_progress(
 
     total_expected_executions = max(total_nodes, len(tasks))
     completed_executions = sum(1 for t in tasks if t.status in (ApiTaskStatus.COMPLETED, ApiTaskStatus.FAILED))
+    # BUG-RUN-PROGRESS-STALE-1127: nodes completed IN-API (human-approval gate,
+    # agent node with the phase-3 flag off-path, interventions resume) never
+    # get a COMPLETED/FAILED ApiTaskQueue row, so a run the orchestrator
+    # finalized SUCCESS still counted short (2 / 3, 67%) and kept a stale ETA.
+    # A run whose status is terminal-success is BY DEFINITION fully done: the
+    # finalize path (routers/worker_tasks.py:14029) only flips COMPLETED when
+    # no task failed and no NodeRun orphaned. Report total/total and 100% for
+    # those; failed/cancelled runs keep their real counts (the operator must
+    # see which nodes never ran).
+    _run_terminal_success = db_run.status in (models.TaskStatus.COMPLETED, models.TaskStatus.SUCCESS)
+    if _run_terminal_success and total_expected_executions > 0:
+        completed_executions = total_expected_executions
     current_node = None
     total_cost = 0
 
@@ -4525,7 +4687,7 @@ def get_workflow_detailed_log(
     db_run = crud.get_workflow_run_by_id(db, run_id=run_id, tenant_id=tenant_filter)
     if not db_run:
         raise HTTPException(status_code=404, detail="Workflow run not found")
-    if not _user_can_view_run(db, current_user, db_run):
+    if not _user_can_read_run(db, current_user, db_run):  # V112-OWN-RUN-LOGS-1130: own-run read
         raise HTTPException(status_code=404, detail="Workflow run not found")
 
     # GG.8b sealed: redact node names/kinds in the detailed log for sealed buyers.
@@ -4754,15 +4916,35 @@ def get_workflow_run_status(
     db_run = crud.get_workflow_run_by_id(db, run_id=run_id, tenant_id=tenant_filter)
     if not db_run:
         raise HTTPException(status_code=404, detail="Workflow run not found")
-    if not _user_can_view_run(db, current_user, db_run):
+    if not _user_can_read_run(db, current_user, db_run):  # V112-OWN-RUN-LOGS-1130: own-run read
         raise HTTPException(status_code=404, detail="Workflow run not found")
 
-    return {
+    body = {
         "workflow_run_id": run_id,
         "status": db_run.status.value if db_run.status else "unknown",
         "run_id": db_run.orchestrator_run_id,
         "message": f"Workflow run {run_id} is {db_run.status.value}" if db_run.status else "Unknown",
     }
+
+    # BUG-RUN-STATUS-ERRMSG-1128 — a failed run must say WHY. The real reason
+    # lives on the dispatched worker-task row (ApiTaskQueue.error_message);
+    # users and tests could only ever see "Workflow run N is failed" here.
+    # One cheap query (existing helper, ordered by id so "first failed" is
+    # deterministic); absent for non-failed runs. Truncated to 500 chars and
+    # passed through the standard secret redactor so secret refs never leak.
+    if db_run.status and db_run.status.value == "failed":
+        try:
+            for t in workflows_domain_crud.get_all_tasks_for_run_ordered(db, run_id):
+                if t.status == models.ApiTaskStatus.FAILED and t.error_message:
+                    from utils.secret_redaction import SecretRedactionFilter
+                    _red = SecretRedactionFilter().redact_str(t.error_message)
+                    if _red:
+                        body["error_message"] = _red[:500]
+                        break
+        except Exception:  # noqa: BLE001 — additive field must never break status
+            pass
+
+    return body
 
 @router.get("/analytics/quality-metrics")
 def get_quality_metrics_aggregation(

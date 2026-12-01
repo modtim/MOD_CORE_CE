@@ -10,7 +10,9 @@ const sidebars: SidebarsConfig = {
     {
       type: 'category',
       label: 'Front Porch',
-      items: ['how-mod-works', 'getting-started', 'first-workflow', 'bind-a-model-to-the-wizard', 'lan-access'],
+      // V112-ROLE-VIEWS (owner 11-30, [V:1.1.2]): the three first-login views
+      // page ships in CE too (shared UI wording, no paid feature widened).
+      items: ['how-mod-works', 'getting-started', 'ui-views', 'first-workflow', 'bind-a-model-to-the-wizard', 'lan-access'],
     },
 
     {
@@ -54,6 +56,7 @@ const sidebars: SidebarsConfig = {
       items: [
           'runbooks/api-restart-and-drain',
           'runbooks/worker-enrol-and-retire',
+          'runbooks/stack-call-caller-identity',
           'runbooks/stack-deploy-and-recover',
           'runbooks/certificate-renewal',
           'runbooks/ce-backup-and-restore',

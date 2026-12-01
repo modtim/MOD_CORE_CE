@@ -43,6 +43,35 @@ type NodeDefinitionUI = Partial<NodeDefinition> & {
   cost_basis?: string | null;
 };
 
+// V112-NODE-LIBRARY-INPUT-GROUP (owner Tim 11-30, [V:1.1.2]: "I don't see the
+// input area in the node library at all"). The palette groups by NodeDefinition
+// .type (node-library.tsx:335 `node.type || "General"`), and the CE keep-list
+// (open-core/node-seed-keeplist.yaml `keep.inputs` + the single
+// "Return Assets Export") ships rows typed "Input" and "Export". Both groups
+// therefore EXIST in the payload (proven against candidate 8: GET /v1/nodes/
+// returns 7 type=Input + 1 type=Export rows, tenant_id=1, user_id=null,
+// ce_included=true, node_role=user, status=active) — but the group list is
+// sorted plain-alphabetically and every group mounts COLLAPSED in browse mode
+// (`defaultOpen={!!searchTerm}`), so with ~80 rows across ~10 groups the
+// "Input"/"Export" headers sit mid-list, folded to a single grey line each,
+// below the fold of the sidebar. A first-time user cannot find the entry
+// points at all, and the wizard's day-1 build (Image Input -> Return Assets
+// Export) is unreachable from the palette without knowing to search.
+//
+// Fix (client-side, CE + paid alike — shared code, per the shared-code rule):
+// the two entry-point groups sort FIRST (Input, then Export) and stay OPEN by
+// default in browse mode; every other group keeps the existing alphabetical
+// order and the existing collapsed-by-default browse state, so the sidebar
+// does not grow.
+const PALETTE_GROUP_ORDER = ["Input", "Export"];
+const isEntryPointGroup = (groupName: string) => PALETTE_GROUP_ORDER.includes(groupName);
+const groupRank = (a: string, b: string) => {
+    const ia = PALETTE_GROUP_ORDER.indexOf(a);
+    const ib = PALETTE_GROUP_ORDER.indexOf(b);
+    if (ia !== ib) return (ia < 0 ? PALETTE_GROUP_ORDER.length : ia) - (ib < 0 ? PALETTE_GROUP_ORDER.length : ib);
+    return a.localeCompare(b);
+};
+
 const getNodeIcon = (node: NodeDefinitionUI) => {
   switch (node.nodeType) {
     case "input":
@@ -956,10 +985,13 @@ export default function NodeLibrary({
         </Collapsible>
         {Object.keys(filteredGroupedNodes).length > 0 ? (
           <div className="flex flex-col gap-2">
-              {Object.entries(filteredGroupedNodes).sort(([a], [b]) => a.localeCompare(b)).map(([groupName, nodes]) => (
+              {Object.entries(filteredGroupedNodes).sort(([a], [b]) => groupRank(a, b)).map(([groupName, nodes]) => (
                 // defaultOpen only applies on mount, so the key remounts every
                 // group when a search starts or clears: matches show expanded.
-                <Collapsible key={`${groupName}:${searchTerm ? 'search' : 'browse'}`} defaultOpen={!!searchTerm}>
+                // V112: the Input/Export entry-point groups stay open in browse
+                // mode too (owner Tim 11-30 could not find them); every other
+                // group keeps the collapsed-by-default browse state.
+                <Collapsible key={`${groupName}:${searchTerm ? 'search' : 'browse'}`} defaultOpen={isEntryPointGroup(groupName) || !!searchTerm}>
                     <CollapsibleTrigger className="flex items-center justify-between w-full text-sm font-semibold text-gray-600 hover:text-gray-900 [&[data-state=open]>svg]:rotate-90">
                         <span>{groupName}</span>
                         <ChevronRight className="h-4 w-4 transition-transform duration-200" />

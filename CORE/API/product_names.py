@@ -86,6 +86,11 @@ PRODUCT_NAMES: dict[str, dict[str, str]] = {
         "label": "Field - Capture",
         "subtitle": "Capture what your devices see",
     },
+    "topology": {
+        "codename": "Rainbow",
+        "label": "Rainbow - Topology",
+        "subtitle": "See how your machines connect",
+    },
     "marketplace": {
         "codename": "Kansas",
         "label": "Kansas - Marketplace",
@@ -97,8 +102,8 @@ PRODUCT_NAMES: dict[str, dict[str, str]] = {
         "subtitle": "Fire on events and schedules",
     },
     "dashboard-shell": {
-        "codename": "The City",
-        "label": "The City - Dashboard",
+        "codename": "Dashboard",
+        "label": "Dashboard",
         "subtitle": "See everything, in one place",
     },
     "vector_store": {
@@ -279,9 +284,9 @@ PRODUCT_NAMES: dict[str, dict[str, str]] = {
         "paidOnly": True,
     },
     "analytics": {
-        "codename": "The City",
-        "label": "The City - Analytics",
-        "subtitle": "See how the city is running",
+        "codename": "Analytics",
+        "label": "Analytics",
+        "subtitle": "See how everything is running",
     },
     "auditor-access": {
         "codename": "Lion",
@@ -389,6 +394,7 @@ PRODUCT_NAMES: dict[str, dict[str, str]] = {
     "settings-tab-ai-configuration": {"codename": "Gearworks", "label": "Gearworks - AI Configuration", "subtitle": "Choose how the AI assistant works"},
     "settings-tab-knowledge-base": {"codename": "Gearworks", "label": "Gearworks - Knowledge Base", "subtitle": "Documents the assistant can read"},
     "settings-tab-stack-tls": {"codename": "Gearworks", "label": "Gearworks - Stack TLS", "subtitle": "Certificates for your stacks"},
+    "settings-tab-view": {"codename": "Gearworks", "label": "Gearworks - View", "subtitle": "Pick which pages you see: User, DevOps or SysAdmin"},
     "help-tab-cards": {"codename": "Signpost", "label": "Signpost - Cards", "subtitle": "Browse help topics as cards"},
     "help-tab-mind-map": {"codename": "Signpost", "label": "Signpost - Mind Map", "subtitle": "See how the platform fits together"},
     "help-tab-ai-in-platform": {"codename": "Signpost", "label": "Signpost - AI in this Platform", "subtitle": "Where AI is used on this platform"},

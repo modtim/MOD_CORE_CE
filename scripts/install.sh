@@ -8,6 +8,10 @@
 # keeps it on this computer only. Explicit choices always win; no address = localhost
 # Exit codes: 0 success; 1 = fatal error; 2 = usage error.
 # (idempotent): it rewrites ONLY the managed block of .env; secrets are kept.
+# Optional env: MOD_SKIP_DOCKER_POOL_CHECK=1 skips the read-only Docker address-pool
+#   preflight below (the step is WARNING-only and never changes this exit code; set
+#   it when you have already run scripts/check-docker-pools.sh yourself, or when a
+#   harness wants the install's output without the pool block).
 set -eu
 umask 077
 [ -n "${BASH_VERSION:-}" ] || { echo "install.sh: needs bash. Run it as: bash scripts/install.sh (if bash is missing: sudo apt install bash / apk add bash), then run again." >&2; exit 2; }
@@ -483,6 +487,29 @@ free_port_check() {
   return 1
 }
 free_port_check || exit 1
+# FEAT-DOCKER-POOL-PREFLIGHT-1129 (owner Tim 11-29): Docker's own address pools
+# can hand a new network a subnet inside the host's LAN (the dev host's SSH died
+# when a new network took a /20 block inside 192.168.0.0/16 that contained the
+# admin's SSH client address).
+# This is a WARNING step only: it NEVER blocks the install. The check is read-only
+# (it never starts, stops or reconfigures docker); its output is kept and printed
+# only when it actually found an overlap (rc 1). rc 0 = nothing to say; any other
+# rc (missing script, docker not answering) is silent, so a healthy install never
+# pays for it and nothing new can fail the install.
+# MOD_SKIP_DOCKER_POOL_CHECK=1 (see the header) skips this step entirely: the check
+# is read-only and its absence changes nothing else, so a caller that already ran
+# scripts/check-docker-pools.sh (or a test harness pinning install.sh's output) can
+# opt out without changing the install's behaviour or exit code.
+if [ "${MOD_SKIP_DOCKER_POOL_CHECK:-0}" != 1 ] && [ -f ./scripts/check-docker-pools.sh ]; then
+  # set -e safe: a plain assignment of a failing command substitution would abort
+  # the install here, which is exactly what this step must never do.
+  if pool_out="$(./scripts/check-docker-pools.sh 2>/dev/null)"; then pool_rc=0; else pool_rc=$?; fi
+  if [ "$pool_rc" = 1 ]; then
+    echo "install.sh: WARNING: Docker's address pools overlap this computer's LAN ranges. A new network can capture a LAN range in its bridge, which is how a LAN service or an SSH session suddenly stops answering. Details:" >&2
+    printf '%s\n' "$pool_out" >&2
+    echo "install.sh: to fix it: list your LAN ranges in MOD_LAN_RANGES, then run scripts/check-docker-pools.sh --suggest and merge the printed default-address-pools into your daemon.json (restart Docker at a quiet moment). The CE stack's own networks are already pinned from MOD's own pool; this is about plain docker compose networks." >&2
+  fi
+fi
 # FIX-INSTALL-RERUN-UPGRADE-GUARDS (fix 2): the read-only PostgreSQL major-version
 # guard runs BEFORE compose up can touch the data volume. A refusal (rc 1), an
 # undecidable state (rc 3) or any other non-zero rc stops install here with nothing

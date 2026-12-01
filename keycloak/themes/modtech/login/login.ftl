@@ -113,6 +113,17 @@
             </#if>
         </form>
 
+        <#-- CE-only (V112-LOGIN-LOCKOUT-MESSAGE-1130): static, always-visible
+             lockout hint. Keycloak answers with a generic error on purpose
+             (anti user-enumeration) so we must NOT name which account is
+             locked; the hint tells the person what a lockout looks like.
+             "15 minutes" mirrors realm maxFailureWaitSeconds=900 and
+             failureFactor=5 - pinned by
+             open-core/test_ce_login_lockout_hint_matches_realm.py. -->
+        <div class="modtech-lockout-hint" role="note">
+            <span>Too many wrong passwords locks sign-in for 15 minutes. If you are sure your password is right, wait 15 minutes and try again, or ask your administrator.</span>
+        </div>
+
         <#-- Inline script for the home-realm-discovery handshake.
              v1: small enough to inline. If this grows, split to a
              theme-resource JS file under resources/js/. -->

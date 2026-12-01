@@ -25,6 +25,16 @@ let currentRunDetailLog = null;
 let autoRefreshInterval = null;
 let logPollInterval = null;
 
+// UI-LOGS-PRIORITY-404-1128 — workflow ids whose GET /road/{id}/priority-class
+// returned 404 (the workflow row is soft-deleted; run history still lists its
+// runs, and the runs payload carries no deleted/archived flag — schemas.
+// WorkflowRun has none). Without this, every page render re-asks each dead
+// id and prints one red 404 console line per render. Remembering the ids here
+// means each dead workflow is asked at most once per session; live ids keep
+// their normal per-render lookup (a restored workflow re-answers later only
+// after a fresh 404-miss — see FINDINGS).
+const priorityClass404Ids = new Set();
+
 // BUG.B28b — free-text search over workflow runs (id="runs-search"). The value
 // feeds the `q` param on GET /road/runs (workflow name, who ran it, status,
 // or run id). Null-guarded: the Logs page can unmount the panel mid-load (BUG.4).
@@ -379,12 +389,20 @@ async function loadWorkflowRuns(silent = false) {
         const priorityByWorkflow = {};
         try {
             const wfIds = [...new Set(pageRuns.map(r => r.workflow_id)
-                .filter(id => id != null))];
+                .filter(id => id != null && !priorityClass404Ids.has(id)))];
             await Promise.all(wfIds.map(id => (async () => {
                 try {
                     const d = await apiCall(`/road/${id}/priority-class`);
                     if (d && d.priority_class) priorityByWorkflow[id] = d.priority_class;
-                } catch (e) { /* unknown: no chip */ }
+                } catch (e) {
+                    // UI-LOGS-PRIORITY-404-1128: a 404 means the workflow
+                    // row is deleted — remember it so the next page render
+                    // never re-asks (the red console line repeats per render
+                    // otherwise). Other failures stay unknown (retry next
+                    // render; never cache a transient error as dead).
+                    if (e && e.status === 404) priorityClass404Ids.add(id);
+                    /* unknown: no chip */
+                }
             })()));
         } catch (e) { /* whole batch failed: no chips */ }
 
@@ -1566,8 +1584,8 @@ async function loadContainerLogs(taskId, targetElementId) {
             // minutes" caveat, users thought slow image-pull / GPU warm-up
             // was a hung run.
             el.textContent =
-                "Waiting for the first log line — the worker streams output to Redis once the container starts writing.\n" +
-                "Container startup (image pull, GPU warm-up) can take several minutes before the first log line appears. This is normal.";
+                "Waiting for the first log line. It appears once the container starts writing output.\n" +
+                "Image pull and GPU warm-up can take several minutes before the first log line appears. This is normal.";
         }
     } catch (err) {
         el.textContent = `Error loading logs: ${err.message}`;

@@ -321,7 +321,7 @@ def delete_document(
     doc = get_owned_document(db, tenant_id, doc_id)
 
     try:
-        user_vector_store.delete_by_document(tenant_id, doc.id)
+        user_vector_store.delete_by_document(tenant_id, str(doc.id))
     except user_vector_store.VectorStoreUnavailable as e:
         logger.error("KB delete: vector store unavailable for doc %s: %s", doc.id, e)
         raise UnavailableError("Vector store unavailable; document not deleted")
@@ -345,7 +345,7 @@ def reindex_document(
     doc = get_owned_document(db, tenant_id, doc_id)
 
     try:
-        user_vector_store.delete_by_document(tenant_id, doc.id)
+        user_vector_store.delete_by_document(tenant_id, str(doc.id))
     except user_vector_store.VectorStoreUnavailable as e:
         logger.error("KB reindex: vector store unavailable for doc %s: %s", doc.id, e)
         raise UnavailableError("Vector store unavailable; reindex not started")

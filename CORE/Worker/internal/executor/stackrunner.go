@@ -413,11 +413,19 @@ func (e *Executor) runStackOp(ctx context.Context, task *transport.Task, creds *
 			cb.OnLogBatch([]string{fmt.Sprintf(
 				"created missing external network(s): %s", strings.Join(created, ", "))})
 		}
+		// The stack's networks now exist — give the API container the `api` alias
+		// on the ones this stack's posture allows, so the injected
+		// MOD_API_URL=http://api:80 actually resolves (see stackapiattach.go).
+		// Best-effort: a remote worker has no API container here and must still
+		// deploy. healAPIContainerAlias below re-adds it after a recreate.
+		if attached := e.attachAPIContainer(ctx, cb, project, p.ComposeSpec); len(attached) > 0 && cb.OnLogBatch != nil {
+			cb.OnLogBatch(attached)
+		}
 		// Clear anything an interrupted download left in the shared model cache.
 		// Without this a killed deploy poisons that model permanently: the next
 		// container starts, publishes its port, and blocks on the stale lock for
 		// ever with nothing in its log. See sweepStaleDownloads.
-		if swept := e.sweepStaleDownloads(p.ComposeSpec); len(swept) > 0 && cb.OnLogBatch != nil {
+	 if swept := e.sweepStaleDownloads(p.ComposeSpec); len(swept) > 0 && cb.OnLogBatch != nil {
 			cb.OnLogBatch([]string{fmt.Sprintf(
 				"cleared %d stale download artefact(s) from the model cache", len(swept))})
 		}
@@ -517,6 +525,13 @@ func (e *Executor) runStackOp(ctx context.Context, task *transport.Task, creds *
 		}
 		// Compose can report success with a container missing one of its
 		// declared networks (see stacknetheal.go) — verify and repair.
+		// The API container's `api` alias needs the same repair: an API RECREATE
+		// (compose up of the platform, a rebuild) drops its network membership, so
+		// the alias the deploy leg added is gone and every stack->MOD call is dead
+		// again. Best-effort, logged only (see stackapiattach.go).
+		if healedAPI := e.healAPIContainerAlias(ctx, cb, project, spec); len(healedAPI) > 0 {
+			out += "\n" + strings.Join(healedAPI, "\n")
+		}
 		if healed := e.healStackNetworks(ctx, cb, project, spec); len(healed) > 0 {
 			out += "\n" + strings.Join(healed, "\n")
 		}
@@ -832,6 +847,12 @@ func (e *Executor) runStackOp(ctx context.Context, task *transport.Task, creds *
 		if created := e.ensureExternalNetworks(ctx, p.ComposeSpec); len(created) > 0 && cb.OnLogBatch != nil {
 			cb.OnLogBatch([]string{fmt.Sprintf(
 				"created missing external network(s): %s", strings.Join(created, ", "))})
+		}
+		// Same API DNS repair as deploy: the migrate target is a DIFFERENT host,
+		// which is exactly the host that may have its own API container to alias
+		// (or none at all, which the helper logs and skips).
+		if attached := e.attachAPIContainer(ctx, cb, project, p.ComposeSpec); len(attached) > 0 && cb.OnLogBatch != nil {
+			cb.OnLogBatch(attached)
 		}
 		out, err := e.migrateStack(ctx, p.MigrateFromProject, project, p.MigrateVolumes, p.SnapshotBucket, composePath, p.MigrateFreeze, migrateExtraEnv, migrateSecrets)
 		if err != nil {

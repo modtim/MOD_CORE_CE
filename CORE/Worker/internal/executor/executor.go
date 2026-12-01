@@ -139,9 +139,15 @@ type Executor struct {
 	// FX.91 p5: the posture the worker actually observed on the internal-only
 	// posture network (see netpol.go). Guards NetpolStatus, which the heartbeat
 	// reports; netpolPostureWarned keeps the egress-gap WARN to once per process.
-	netpolMu            sync.RWMutex
-	netpolPosture       *NetpolPosture
-	netpolPostureWarned bool
+	// V112-EXPORT-NODE-API-REACH-1130: this process has confirmed the manager
+	// API container attached to the internal-only user network with alias `api`
+	// (netpol.go attachAPIContainerToUserNetwork). A worker restart re-checks —
+	// that is exactly what an API recreate needs.
+	 apiAliasMu          sync.Mutex
+	 apiAliasConfirmed   bool
+	 netpolMu            sync.RWMutex
+	 netpolPosture       *NetpolPosture
+	 netpolPostureWarned bool
 
 	// 25.5 self-cleanup (internal/cleanup): the latest full report (for the
 	// heartbeat `cleanup` summary) and the live active-task-ID provider.
@@ -511,7 +517,7 @@ func (e *Executor) PauseContainer(ctx context.Context, containerID string) error
 		e.pausedContainers.Delete(containerID)
 		return err
 	}
-	e.log.Info("paused container (NOAH yield)", "container", containerID)
+	e.log.Info("paused container (Field yield)", "container", containerID)
 	return nil
 }
 
@@ -525,7 +531,7 @@ func (e *Executor) UnpauseContainer(ctx context.Context, containerID string) err
 	if err != nil {
 		return err
 	}
-	e.log.Info("resumed container (NOAH)", "container", containerID)
+	e.log.Info("resumed container (Field)", "container", containerID)
 	return nil
 }
 
@@ -3906,6 +3912,24 @@ func (e *Executor) runContainerWithCredsInternal(ctx context.Context, taskID int
 	if containerNetwork == e.userNetwork || containerNetwork == e.egressNetwork {
 		if netErr := requireUserNetwork(e.docker, containerNetwork); netErr != nil {
 			return "", -1, false, netErr
+		}
+	}
+	// V112-EXPORT-NODE-API-REACH-1130: a node landing on the internal-only
+	// default-deny home must still be able to dial the platform API (MOD_API_URL
+	// = http://api:80) from INSIDE its own container — the Return Assets Export
+	// node does exactly that, and the network carried zero containers, so the
+	// export exited 1 on ConnectionError host=api. Attach the API container to
+	// THAT network with alias `api` (netpol.go: the egress user network and the
+	// main net are never touched; the net stays Internal:true, zero outbound),
+	// idempotent + healed per process like stackapiattach.go's stack leg.
+	// Best-effort: a failure is a log line, never a task refusal.
+	if containerNetwork == e.userNetwork && e.apiUserNetworkAttachNeeded() {
+		attached, confirmed := e.attachAPIContainerToUserNetwork(ctx)
+		if len(attached) > 0 {
+			e.logAPIAliasLines(attached)
+		}
+		if confirmed {
+			e.apiUserNetworkAttachDone()
 		}
 	}
 	env = append(env, netSel.EnvAdditions...)

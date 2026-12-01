@@ -60,6 +60,7 @@ const STUBS = [
     "function _psEgressBadge(s){return '';}",
     "function _psBackupBadge(s){return '';}",
     "function _psHealthBadge(s){return '';}",
+    "function _psStatusHealthBadge(s){return '';}",
     "function _psIdentityLine(s){return '—';}",
     // FIX-DASH-STACK-PORT-WARNINGS added a status-reason line
     // inside the row; use the real one when present so this sandbox never

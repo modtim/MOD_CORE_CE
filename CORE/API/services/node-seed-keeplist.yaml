@@ -30,8 +30,15 @@ keep:
     - Mesh Input
     - Resource Input
     - Script Input
+    - Comic Image Input   # V112 (owner 11-30: all input/export nodes in CE)
+    - Nerf Input
+    - Texture Set
+    - RAG Input           # V112-CE-RAG-NODES-1130 (owner 11-30 'yes': RAG in CE)
   export:            # every workflow needs a way to return results
     - Return Assets Export
+    - Unity Export        # V112 (owner 11-30)
+    - Unreal Export
+    - RAG Export          # V112-CE-RAG-NODES-1130 (seeded by seed_ce_rag_export_node.py)
   converters:        # node_role='system'; orchestrator auto-inserts to bridge formats
     - Image Converter
     - Audio Converter
@@ -46,6 +53,8 @@ keep:
   llm:
     - Text LLM
     - Stack Model Call
+  stacks:
+    - Stack Service Call   # BUILD-STACK-CALL-NODE-1129 — through-MOD stack call node (no container, no URL)
   video:
     - FFmpeg (CPU)
   image_ops:
@@ -55,5 +64,70 @@ keep:
     - Image Metadata
     - Image Strip Metadata
     - Image Watermark
+  # CUT-A7 (11-29) — the built CE utility nodes. Every name below is a spec
+  # in CORE/API/node_definitions_domains/<module>.py, its container is CE-kept
+  # in open-core/manifest.yaml AND is a member of the VETTABLE array in
+  # CORE/scripts/vet-container.sh, and the module carries NO paid logic
+  # (the paid-logic grep over each module returns no real gate).
+  # The domain registrars insert these rows with the column default
+  # node_role='user' (models.py:2701), so they are palette-visible;
+  # services/starter_package.curate_ce_keeplist_nodes curates them and the
+  # starter package grants the entitlements.
+  utility_text:      # text-utils container (TEXT_OP specs)
+    - Regex Match
+    - Regex Extract
+    - Regex Replace
+    - JSON Parse
+    - JSON Validate
+    - JSON Get
+    - JSON to XML
+    - XML to JSON
+  utility_datetime:  # datetime-utils container
+    - Datetime Parse
+    - Datetime Format
+    - Datetime Convert Timezone
+    - Datetime Add/Subtract Duration
+    - Datetime Diff
+  utility_crypto:    # crypto-utils container
+    - Crypto Hash
+    - Crypto Legacy Checksum
+    - Crypto HMAC Sign
+    - Crypto HMAC Verify
+    - Crypto AES Encrypt
+    - Crypto AES Decrypt
+    - Crypto Encode
+    - Crypto Decode
+  utility_geo:       # geo-utils container
+    - Geo Distance
+    - Geohash Encode
+    - Geohash Decode
+    - Geo Bbox / Centroid
+    - Geo Point In Polygon
+    - Geo JSON Validate
+    - Geo Coord Format
+  doc_converters:    # doc-converters container (licence-checked first: no paid logic)
+    - Markdown to HTML
+    - HTML to Markdown
+    - HTML to PDF
+    - DOCX to Markdown
+    - DOCX to Text
+    - Text to DOCX
+    - Markdown to DOCX
+  ocr:               # ocr container
+    - Image OCR
+    - Image OCR hOCR
+    - Image OCR Word Boxes
+  pdf_ops:           # pdf-processor container
+    - PDF Extract
+    - PDF Merge
+    - PDF OCR
+    - PDF Form Fill
+  spreadsheet:       # spreadsheet container
+    - Spreadsheet Read
+    - Spreadsheet Write
+    - Spreadsheet Formula
+  media_ai:          # tts + translation containers (tts licence-checked first: no paid logic)
+    - Text to Speech
+    - Translate Text
   system:
     - system-web-search   # keyless DuckDuckGo -> JSON artifact; no managed-AI dep

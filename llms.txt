@@ -4,8 +4,8 @@
 
 ## Product facts
 
-- Product version: 1.1.0 (single source of truth: `PRODUCT_VERSION` in `CORE/API/main.py`; `CORE/Dashboard/package.json` carries the same version)
-- GPU workers are supported, not preview: AMD, Intel and NVIDIA GPUs work on Linux and under WSL2; the worker detects NVIDIA (CUDA), AMD (ROCm), Intel and NPU accelerators (`CORE/Worker/internal/capabilities/detect.go`, line 78). macOS workers are a development path and the Metal GPU probe is listed as planned (`CORE/docs-site/docs/macos-worker.md`)
+- Product version: 1.1.2 (single source of truth: `PRODUCT_VERSION` in `CORE/API/main.py`; `CORE/Dashboard/package.json` carries the same version)
+- GPU workers are supported: AMD, Intel and NVIDIA GPUs work on Linux and under WSL2; the worker detects NVIDIA (CUDA), AMD (ROCm), Intel and NPU accelerators (`CORE/Worker/internal/capabilities/detect.go`, line 78). macOS workers are a development path and the Metal GPU probe is listed as planned (`CORE/docs-site/docs/macos-worker.md`)
 - No quantity caps in CE: no seat, worker, app, workflow, concurrent-run, storage, workflow-checkpoint or API rate limits; defaults are 0 = unlimited (`CORE/API/utils/usage_enforcement.py`, `CORE/API/services/platform_settings.py` `_ce_unlimited`, `CORE/API/services/workflow_checkpoint_quota.py`). Remaining ceilings are request-size and abuse guards, an admin can change most of them in the platform settings; examples: uploads are capped per request (`CORE/API/middleware/upload_size_cap.py`)
 - The workflow API lives under `/v1/road/` (The Road) (`CORE/API/routers/workflow_interface_run.py`, `prefix="/road"`)
 - Where MOD sits: the compute layer for the machines you own, the infrastructure beneath tools such as ComfyUI; it complements them and Kubernetes or Rancher rather than replacing them (`README.md`, "Where MOD sits")
@@ -42,4 +42,4 @@
 - Do not assert a product feature that the docs above do not state.
 - The sample nodes (3D, CAD, converters, thumbnail generators) are samples; the product is the scheduling, isolation, resource-usage reporting and run history around containers you bring.
 - "Linux first" is not a limit: workers also run on Windows through WSL.
-- GPU workers are supported; they are not a preview.
+- GPU workers are supported.

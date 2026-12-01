@@ -45,10 +45,20 @@ function revealGate(src, needle) {
 // Each tab id now has TWO remove() calls (the checkUserRole reveal + the panel-init
 // paid leg); the reveal is the 12-space-indented one inside checkUserRole, the init
 // paid leg is indented 16, so the leading newline + indent pins the needle to the reveal.
+// F24-CE-APPS-UI-VISIBLE (11-16, Tim: "Apps and Webhooks stay in CE") moved the Apps
+// reveal INTO the init branch too (12-space indented), so the apps needle is pinned to
+// the LAST occurrence (the checkUserRole reveal sits after the init branch in the file).
 const CLOUD_REVEAL = "\n            document.getElementById('main-tab-burst-accounts')?.classList.remove('hidden');";
 const APPS_REVEAL = "\n            document.getElementById('main-tab-apps')?.classList.remove('hidden');";
 const cloudGate = revealGate(analyticsSrc, CLOUD_REVEAL);
-const appsGate = revealGate(analyticsSrc, APPS_REVEAL);
+function revealGateLast(src, needle) {
+    const at = src.lastIndexOf(needle);
+    if (at < 0) throw new Error(`needle '${needle}' not found`);
+    const cond = src.lastIndexOf('if (', at);
+    const open = src.indexOf('{', cond);
+    return src.slice(cond, open + blockAt(src, open).length);
+}
+const appsGate = revealGateLast(analyticsSrc, APPS_REVEAL);
 
 // --- stub DOM -----------------------------------------------------------------
 function makeDom() {
@@ -101,9 +111,13 @@ check('paid + super admin: burst-accounts tab revealed',
     runGate(cloudGate, true, false, true).visible('main-tab-burst-accounts'));
 check('paid + tenant user: burst-accounts tab still hidden (role gate intact)',
     !runGate(cloudGate, true, false, false).visible('main-tab-burst-accounts'));
-check('CE + super admin: apps tab stays hidden',
-    !runGate(appsGate, false, false, true).visible('main-tab-apps'));
-check('CE + platform admin: apps tab stays hidden',
+// Tim B3 item 6 (11-06) hid Apps on CE; F24-CE-APPS-UI-VISIBLE (11-16, Tim: "Apps and
+// Webhooks stay in CE") SUPERSEDES that - the Apps reveal is now role-gated (isSuperAdmin
+// only, no edition gate) and the init leg fetches in every edition. The assertions below
+// match the CURRENT shipped shape.
+check('CE + super admin: apps tab REVEALED (F24-CE-APPS-UI-VISIBLE: Apps stay in CE)',
+    runGate(appsGate, false, false, true).visible('main-tab-apps'));
+check('CE + platform admin: apps tab still hidden (role gate isSuperAdmin only)',
     !runGate(appsGate, false, true, false).visible('main-tab-apps'));
 check('paid + super admin: apps tab revealed',
     runGate(appsGate, true, false, true).visible('main-tab-apps'));
@@ -166,24 +180,28 @@ check('unknown edition (isPaidEdition rejects): burst-accounts panel still initi
     baUnknown.fetched === 1 && baUnknown.dom.visible('main-panel-burst-accounts'));
 check('paid tab activation: burst-accounts panel initialized (unchanged)',
     runInitBa(true, resolvedEdition(true)).fetched === 1);
+// F24-CE-APPS-UI-VISIBLE: the apps init leg is no longer edition-gated - it fetches
+// in EVERY edition (the _appsPanelLoaded guard stays).
 const appsCe = runInitApps(false, resolvedEdition(false));
-check('CE tab activation: apps markup never fetched', appsCe.fetched === 0);
-check('CE tab activation: apps panel hidden', !appsCe.dom.visible('main-panel-apps'));
+check('CE tab activation: apps markup IS fetched (Apps stay in CE, F24)', appsCe.fetched === 1);
+check('CE tab activation: apps panel visible', appsCe.dom.visible('main-panel-apps'));
 const appsUnknown = runInitApps(false, rejectedEdition());
-check('unknown edition (isPaidEdition rejects): apps markup never fetched',
-    appsUnknown.fetched === 0 && !appsUnknown.dom.visible('main-panel-apps'));
-check('paid tab activation: apps markup fetched',
+check('unknown edition (isPaidEdition rejects): apps markup still fetched (no edition gate left)',
+    appsUnknown.fetched === 1 && appsUnknown.dom.visible('main-panel-apps'));
+check('paid tab activation: apps markup fetched (unchanged)',
     runInitApps(true, resolvedEdition(true)).fetched === 1);
 check('apps init sets _appsPanelLoaded before the async leg (no re-fetch per tab switch)',
-    /_appsPanelLoaded = true;\s*isPaidEdition\(\)\.catch\(\(\) => false\)/.test(analyticsSrc));
+    /_appsPanelLoaded = true;\s*document\.getElementById\('main-tab-apps'\)/.test(analyticsSrc));
 
 // --- 3. deep-link fallback (?tab=burst-accounts / ?tab=apps on CE) -------------
 // owner 11-11 answer B: burst-accounts is NO LONGER in the CE fallback clause (its
 // deep link opens on CE); the tenantAdminOnly role gate below still falls back.
 check('deep-link gate: burst-accounts NOT in the _ceEditionAn fallback clause (CE opens it)',
     !/_ceEditionAn\s*&&\s*\([^)]*burst-accounts[^)]*\)/.test(analyticsSrc));
-check('deep-link gate: apps in the _ceEditionAn fallback clause',
-    /_ceEditionAn\s*&&\s*\([^)]*apps[^)]*\)/.test(analyticsSrc));
+// F24-CE-APPS-UI-VISIBLE: apps left the CE fallback clause too (Apps stay in CE);
+// only the mesh family stays in it. The role gate below still falls back for non-roots.
+check('deep-link gate: apps NOT in the _ceEditionAn fallback clause (CE opens it, F24)',
+    !/_ceEditionAn\s*&&\s*\([^)]*apps[^)]*\)/.test(analyticsSrc));
 check('deep-link role gate intact: apps still falls back for non-superadmins',
     /wanted === 'apps' && !isSuperAdmin/.test(analyticsSrc));
 
@@ -192,8 +210,8 @@ check('deep-link role gate intact: apps still falls back for non-superadmins',
 // gate remains, so the shipped statement must read `if (isPlatformAdmin || isSuperAdmin)`.
 check('burst-accounts reveal statement is role-gated (NO edition gate) in the shipped source',
     /if \(isPlatformAdmin \|\| isSuperAdmin\)\s*\{\s*document\.getElementById\('main-tab-burst-accounts'\)/.test(analyticsSrc));
-check('apps reveal statement is edition-gated in the shipped source',
-    /if \(isSuperAdmin && !_ceEditionAn\)\s*\{\s*document\.getElementById\('main-tab-apps'\)/.test(analyticsSrc));
+check('apps reveal statement is role-gated (NO edition gate) in the shipped source (F24)',
+    /if \(isSuperAdmin\)\s*\{\s*document\.getElementById\('main-tab-apps'\)/.test(analyticsSrc));
 
 if (failures) { console.error(`\n${failures} check(s) FAILED`); process.exit(1); }
 console.log('\nall checks passed');

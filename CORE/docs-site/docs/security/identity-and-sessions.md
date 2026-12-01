@@ -217,7 +217,7 @@ carry no human `auth_time` and are unaffected.
 
 Keycloak brute-force protection is enabled in the shipped realm
 (`bruteForceProtected: true`, `failureFactor: 5`, `maxFailureWaitSeconds: 900`).
-The API rate limiter is a convenience layer: if its Redis store is unavailable it lets requests through rather than blocking sign-in. Keycloak lockout counts failures per user, not per address.
+The API rate limiter is a convenience layer: if its cache store is unavailable it lets requests through rather than blocking sign-in. Keycloak lockout counts failures per user, not per address.
 
 ## How to re-apply
 

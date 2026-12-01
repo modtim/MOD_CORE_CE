@@ -2,6 +2,7 @@
 // In Dashboard/js/main.js
 
 import { checkApiOnboarding, exchangeCodeForToken, REDIRECT_URI, getRegistrationUrl } from './auth.js';
+import { consumeSessionExpiredNotice, SESSION_EXPIRED_MESSAGE } from './session-expired.js';
 import { attachEventListeners, showPage } from './ui.js';
 import { initOnboardingChecklist } from './onboarding-checklist.js';
 // FU10-SHOW-PRODUCT-VERSION-IN-DASHBOARD (lane dell, 11-23): the release number
@@ -64,6 +65,12 @@ document.addEventListener("DOMContentLoaded", async function () {
         const loggedOut = params.get('logged_out');
         const continueTo = params.get('continue_to');
         const kcActionStatus = params.get('kc_action_status');
+        // FIX-EXPIRED-SESSION-SIGNIN-1130: auth.js sends an expired session here.
+        if (params.get('session_expired')) {
+            params.delete('session_expired');
+            const q = params.toString();
+            window.history.replaceState({}, document.title, window.location.pathname + (q ? '?' + q : ''));
+        }
 
         // Post-logout "continue to signup" handoff from the onboarding page's
         // Sign up escape hatch. At this point Keycloak has dropped the SSO
@@ -175,7 +182,22 @@ document.addEventListener("DOMContentLoaded", async function () {
         } else {
             hideLoadingScreen();
             showPage(document.getElementById("login-page"));
+            showSessionExpiredNotice();
         }
+    }
+
+    // One-line notice above the sign-in buttons after an expired session.
+    function showSessionExpiredNotice() {
+        if (!consumeSessionExpiredNotice(localStorage)) return;
+        const page = document.getElementById('login-page');
+        const btn = page && page.querySelector('#login-button');
+        if (!btn || document.getElementById('login-session-expired-notice')) return;
+        const note = document.createElement('p');
+        note.id = 'login-session-expired-notice';
+        note.setAttribute('role', 'alert');
+        note.className = 'mb-4 text-sm font-medium text-amber-700 bg-amber-50 border border-amber-200 rounded-md px-3 py-2';
+        note.textContent = SESSION_EXPIRED_MESSAGE;
+        btn.parentElement.insertBefore(note, btn.parentElement.firstChild);
     }
 
     function showLoggedOutPage() {

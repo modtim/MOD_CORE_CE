@@ -1070,7 +1070,12 @@ function BuildQueueRowInner({ entry, accessToken, apiUrl, onFinished, onDismiss,
               <div className="text-slate-400 italic">Loading logs…</div>
             )}
             {!logsLoading && logLines.length === 0 && (
-              <div className="text-slate-400 italic space-y-1">
+              /* BUG-LOGS-PLACEHOLDER-VISIBLE-1128 — the empty-log state (both
+                 the waiting placeholder and the "produced no output" message
+                 after a fast run completes) must stay readable for as long as
+                 the log is empty: normal contrast, not the faint italic hint
+                 users could barely see on the dark panel. */
+              <div className="text-slate-100 space-y-1">
                 {(stage === "done" || stage === "failed") ? (
                   "Container produced no stdout/stderr output."
                 ) : (
@@ -1079,10 +1084,10 @@ function BuildQueueRowInner({ entry, accessToken, apiUrl, onFinished, onDismiss,
                      hung run. */
                   <>
                     <div>
-                      Waiting for the first log line — the worker streams output to Redis every 500ms once the container starts writing.
+                      Waiting for the first log line. It appears once the container starts writing output.
                     </div>
                     <div>
-                      Container startup (image pull, GPU warm-up) can take several minutes before the first log line appears. This is normal.
+                      Image pull and GPU warm-up can take several minutes before the first log line appears. This is normal.
                     </div>
                   </>
                 )}

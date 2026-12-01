@@ -62,6 +62,18 @@ non-root `mod` user. The accelerator images are `linux/amd64` only.
 
    (Use your `CE_IMAGE_REGISTRY` / `CE_IMAGE_TAG` values if you changed them.)
 
+## When the wizard finds a node you do not have
+
+The wizard never builds anything on its own. If a workflow you are assembling
+needs a node that is not in your palette, the wizard stops and lists the names
+it could not fill, and it hands each one to you as a build request: what you
+described, the base images it thinks fit, and the model you bound to the wizard.
+You then build it the same way as any other node, the steps on this page:
+open **Gearworks - Settings > Gearworks - AI Configuration**, bind a model to
+the Node Wizard if you have not already, describe the node you need, and click
+build. The builder images do the work, and the finished node joins the palette
+on the machine that built it.
+
 ## Where your built nodes live (the default)
 
 **On the machine that built them.** When the wizard finishes, the new node is a

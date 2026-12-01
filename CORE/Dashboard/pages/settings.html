@@ -76,6 +76,18 @@
                     </svg>
                     Storage
                 </button>
+                <!-- V112-ROLE-VIEWS (owner 11-30, [V:1.1.2]) — the View tab.
+                     ALWAYS visible to every user (js/ui-view.js never hides
+                     id 'view'): this is where a user picks USER / DEVOPS /
+                     SYSADMIN. A view is a display preference only; the switch
+                     takes effect immediately, no re-login. Saved per user on
+                     the existing user_settings row (key ui_view_v1). -->
+                <button id="main-tab-view" role="tab" aria-selected="false" aria-controls="main-panel-view" class="main-tab flex-1 px-6 py-4 text-sm font-medium border-b-2 border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="inline-block mr-2">
+                        <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7-10-7-10-7z"/><circle cx="12" cy="12" r="3"/>
+                    </svg>
+                    <span data-theme-key="settings-tab-view">View</span>
+                </button>
             </nav>
         </div>
 
@@ -2023,6 +2035,27 @@
                  only. Read-only: shows where MinIO writes its data + current
                  filesystem usage. To change the path, the operator SSHes to
                  the host and re-runs `start-main-server.sh`. -->
+            <!-- V112-ROLE-VIEWS: the View panel (wired by js/ui-view.js
+                 initViewPanel(); settings.js calls it when this panel opens). -->
+            <div id="main-panel-view" role="tabpanel" aria-labelledby="main-tab-view" class="main-panel hidden">
+                <div class="flex items-center justify-between mb-6">
+                    <div>
+                        <h2 class="text-xl font-semibold text-gray-700">View</h2>
+                        <p class="text-gray-600 mt-1">Choose how much of the dashboard you see. A view is a display preference only — in every view you still see everything your permissions allow.</p>
+                    </div>
+                    <div class="text-right">
+                        <p class="text-sm text-gray-700">Current view: <strong id="view-current-label">User</strong></p>
+                    </div>
+                </div>
+                <div class="flex flex-wrap gap-3 mb-4">
+                    <button type="button" id="view-choice-user" data-view-choice="user" class="view-choice px-5 py-3 rounded-lg border border-gray-300 bg-white hover:bg-slate-100">User</button>
+                    <button type="button" id="view-choice-devops" data-view-choice="devops" class="view-choice px-5 py-3 rounded-lg border border-gray-300 bg-white hover:bg-slate-100">DevOps</button>
+                    <button type="button" id="view-choice-sysadmin" data-view-choice="sysadmin" class="view-choice px-5 py-3 rounded-lg border border-gray-300 bg-white hover:bg-slate-100">SysAdmin</button>
+                </div>
+                <p id="view-scope-note" class="text-xs text-gray-500"></p>
+                <p class="text-xs text-gray-500 mt-2">USER (the default for everyone): Home, Files, Registry, Orchestration, Marketplace, Logs, Help and a short Settings list. DEVOPS adds System, Drift Events and the rest of Settings. SYSADMIN shows every page. Pick SysAdmin on purpose — it is never the default.</p>
+            </div>
+
             <div id="main-panel-storage" role="tabpanel" aria-labelledby="main-tab-storage" class="main-panel hidden">
                 <h2 class="text-xl font-semibold text-gray-700 mb-2">Storage</h2>
                 <p class="text-gray-600 mb-6">Where the object store writes tenant files. Configured at boot.</p>

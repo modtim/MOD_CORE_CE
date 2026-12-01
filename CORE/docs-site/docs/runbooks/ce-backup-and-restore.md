@@ -31,6 +31,7 @@ container stdout logs (see [Container log rotation](/runbooks/container-log-rota
 | Keycloak database | volume `keycloak_db_data`, mounted by service `keycloak-db` at `/var/lib/postgresql/data` | `pg_dump -Fc` against `keycloak-db` |
 | Stored files and artifacts | host dir `${VERSITYGW_CIPHER_PATH:-/var/lib/mod/versitygw-ciphertext}/<tenant slug>` (the slug is `CE_TENANT_SLUG`, default `t1`), bound into `versitygw` at `/ciphertext-raw`; the store's `/data` is a gocryptfs mount inside the container | `sudo cp -a` the dir (it is root-owned `0700` after first start — the copy needs `sudo`) — it is a plain host directory, not a volume |
 | versitygw IAM store | volume `versitygw-iam`, mounted by `versitygw` at `/iam` | volume tar, same way |
+| Knowledge Base vectors | volume `qdrant-user-data`, mounted by `qdrant-user` at `/qdrant/storage` | volume tar, same way (stop `qdrant-user` first for a consistent copy, then start it again). The Knowledge Base can also be rebuilt by re-uploading the documents |
 | OpenBao secret state | volume `openbao-data`, mounted by `openbao` at `/openbao/data` (single-node `raft` storage; the state dir is `/openbao/data/raft`) | volume tar — but the authoritative copy is the **raft snapshot** `vault-raft.snapshot`, written by `backup.sh` with `bao operator raft snapshot save`; prefer it over the raw volume tar |
 | OpenBao unseal key + init marker | volume `openbao-init-state`, mounted rw by `openbao-init` at `/state`, read-only by `api` and `mod-worker` at `/run/openbao` | volume tar |
 | OpenBao break-glass pair | volume `openbao-breakglass` (its entry in the compose top-level `volumes:` block), mounted only into `openbao-init` at `/breakglass`; holds the break-glass AppRole pair that the policy-upgrade branch of `first-run-openbao-init.sh` uses | volume tar, moved into the **secrets** archive with `openbao-init-state` |
@@ -132,7 +133,7 @@ the `docker run` steps fail, because Docker tries to pull it.
 # install directory is called. If you ran compose with -p <name> or set
 # COMPOSE_PROJECT_NAME in .env, use that name.
 PREFIX=mod-core-ce
-for vol in versitygw-iam openbao-data openbao-init-state openbao-breakglass openbao-audit mod_worker_outbox mod_worker_stacks; do
+for vol in versitygw-iam qdrant-user-data openbao-data openbao-init-state openbao-breakglass openbao-audit mod_worker_outbox mod_worker_stacks; do
   docker run --rm -v "${PREFIX}_${vol}":/data -v "<backup-dir>/data":/backup alpine \
     tar czf "/backup/${vol}.tar.gz" -C /data .
 done
@@ -306,7 +307,7 @@ data was created with and remove the other.
 4. The volume tars you made go into volumes that do not exist yet on this box —
    `docker run -v <name>:/data` creates a missing named volume, so the loops
    below both create and fill each one. Do this before any service that
-   mounts them has started, in this order: `versitygw-iam`, `openbao-data`,
+   mounts them has started, in this order: `versitygw-iam`, `qdrant-user-data`, `openbao-data`,
    `openbao-audit`, `openbao-init-state`, `openbao-breakglass`,
    `mod_worker_outbox`, `mod_worker_stacks`, then the profile volumes if you archived them. The stored files are not a volume:
    unpack the ciphertext dir into the host path the compose binds, and put the
@@ -337,7 +338,7 @@ data was created with and remove the other.
 
    ```bash
    PREFIX=mod-core-ce   # the compose project name, not the directory name
-   for vol in versitygw-iam openbao-data openbao-audit mod_worker_outbox mod_worker_stacks; do
+   for vol in versitygw-iam qdrant-user-data openbao-data openbao-audit mod_worker_outbox mod_worker_stacks; do
      docker run --rm -v "${PREFIX}_${vol}":/data -v "<backup-dir>/data":/backup:ro alpine \
        tar xzf "/backup/${vol}.tar.gz" -C /data
    done

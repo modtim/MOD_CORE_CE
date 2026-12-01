@@ -43,13 +43,46 @@ def _user_can_access_workflow(db, current_user, db_workflow, capability: str = "
     requested capability via the resource-permission system. No platform-admin
     bypass (ISO/DoD tenant isolation): a platform admin needs a real grant in the
     tenant, same as any user.
+
+    BUILD-APPKEY-RUN-ENDPOINTS-1130 [V:1.1.2] adds ONE capability-BOUNDED app-
+    key branch: an APP key may access the workflow ONLY for `view` (the App
+    seeing the workflow + its versions) and `execute` (starting a run of it) —
+    the App's `allowed_workflow_ids` IS that verdict (owner decision 11-30:
+    workflow 9 version 8 must be startable when workflow 9 is in the list), and
+    the per-user grant cannot express it because an App's backing service user
+    holds no grant on the owner's workflow. Every OTHER capability (edit /
+    delete / can_process / ...) falls through to the per-user grant below,
+    unchanged, so an App can never edit or delete the owner's workflow.
+
+    The key is read from `utils.request_principal.get_app_run_key()` — an
+    app-key route twin hands the resolved ApiKey row down EXPLICITLY
+    (`set_app_run_key`, reset after the call), because `get_api_key()` is
+    invisible from a SYNC route body (FastAPI runs it in a threadpool worker;
+    routers/workflows_domains/workflow_by_slug.py:_authorising_key documents the
+    same thing). A bearer caller never sets it -> None -> verdict byte-identical
+    to today's.
     """
+    from services.app_key_scope import (
+        app_key_for_handler as _ak_for_handler,
+        _as_id_list as _ak_as_id_list,
+    )
+    # REVIEW-APPKEY-RUN-ENDPOINTS-1130 (R-1): restore the None guard this edit
+    # dropped (a missing workflow answered False -> 404, never an AttributeError).
     if db_workflow is None:
         return False
-    # Ownership is resolved as an OWNER grant via authorize() (Gate 09/10), NOT a
-    # created_by shortcut — so a scoped credential owned by the creator can still
-    # be capped. grant_owner_permissions writes the grant at creation; existing
-    # workflows are covered by backfill_workflow_owner_grants.
+    from resource_permissions import _api_key_scope_allows as _ak_scope_allows
+    _ak = _ak_for_handler()
+    # (R-3) the App branch honours the key's own read-only / capability_scope
+    # limits (a read-only App key must not start runs), same rule authorize() applies.
+    if _ak is not None and capability in ("view", "execute") \
+            and _ak_scope_allows(_ak, models.ResourceType.WORKFLOW, capability):
+        _app = (db.query(models.App)
+                .filter(models.App.id == getattr(_ak, "app_id", None)).first())
+        _allowed = set(_ak_as_id_list(getattr(_app, "allowed_workflow_ids", None))) \
+            if (_app is not None and _app.deleted_at is None
+                and _app.status == "active") else set()
+        if db_workflow.id is not None and int(db_workflow.id) in _allowed:
+            return True
     from resource_permissions import authorize
     return authorize(
         db, current_user, models.ResourceType.WORKFLOW, capability, db_workflow.id
@@ -81,10 +114,63 @@ def _user_can_view_workflow(db, current_user, workflow_id) -> bool:
 
 def _user_can_view_run(db, current_user, db_run) -> bool:
     """True if `current_user` may see `db_run` — its workflow is in their view
-    scope (owned/granted), or they are a platform admin."""
+    scope (owned/granted), or they are a platform admin.
+
+    BUILD-APPKEY-RUN-ENDPOINTS-1130 [V:1.1.2] adds ONE app-key branch: an APP
+    key may see the run when the run's workflow is in the App's
+    `allowed_workflow_ids` AND that KEY started the run
+    (`services.app_key_scope.run_started_by_key`). The per-user grant cannot
+    express this — an App's backing service user holds no grant on the owner's
+    workflow, which is why the run panels answered 404 for App 2. The key comes
+    from `services.app_key_scope.app_key_for_handler()`: the auth contextvar
+    where the handler can see it, else the explicit hand-down an app-key route
+    twin makes (`set_app_run_key`, because a SYNC handler FastAPI runs in the
+    threadpool cannot see the contextvar — documented at
+    routers/workflows_domains/workflow_by_slug.py:_authorising_key). A bearer
+    session and a non-app key resolve None, so their verdict is byte-identical
+    to today's. Routes that take a bearer-only auth dependency never reach here
+    with an app key (they answer 401 first), so the branch is confined to the
+    app-key twins + the routes that already accept app keys.
+    """
     if db_run is None:
         return False
+    from services.app_key_scope import (
+        app_key_for_handler as _ak_for_handler,
+        run_started_by_key as _run_started_by_key,
+        _as_id_list as _ak_as_id_list,
+    )
+    _ak = _ak_for_handler()
+    if _ak is not None:
+        if db_run.deleted_at is not None:
+            return False
+        _app = (db.query(models.App)
+                .filter(models.App.id == getattr(_ak, "app_id", None)).first())
+        _allowed = set(_ak_as_id_list(getattr(_app, "allowed_workflow_ids", None))) \
+            if _app is not None else set()
+        if (db_run.workflow_id is not None
+                and int(db_run.workflow_id) in _allowed
+                and _run_started_by_key(db, _ak, db_run.id)):
+            return True
     return _user_can_view_workflow(db, current_user, db_run.workflow_id)
+
+def _user_can_read_run(db, current_user, db_run) -> bool:
+    """True if `current_user` may READ a run's status/progress/node-status/logs.
+
+    V112-OWN-RUN-LOGS-1130 (owner Tim 11-30: a person must be able to read their
+    OWN run logs for the ability to provide bug reports): the existing view gate
+    PLUS the owner rule that a person can always read a run THEY STARTED
+    (resource_permissions.is_own_run — the run's triggered_by_user_id is the
+    caller, same tenant), even holding no `view` right on the workflow. NOT a
+    widening of `_user_can_view_run`: run detail, runs lists, provenance, proof
+    bundles, debug and every other surface keep the strict view gate; a run that
+    is neither theirs nor viewable stays a 404.
+    """
+    if db_run is None:
+        return False
+    if _user_can_view_run(db, current_user, db_run):
+        return True
+    from resource_permissions import is_own_run
+    return is_own_run(db, current_user, db_run)
 
 def _format_duration(seconds: float) -> str:
     if seconds < 60:
@@ -431,6 +517,7 @@ __all__ = [
     '_run_view_scope',
     '_user_can_view_workflow',
     '_user_can_view_run',
+    '_user_can_read_run',
     '_format_duration',
     '_node_output_rows',
     '_clear_node_pause',

@@ -413,7 +413,7 @@ async function loadNoahFleet() {
         container.id = 'noah-fleet-card';
         container.className = 'mt-4 p-3 border rounded-md bg-card';
         container.innerHTML = `
-            <div class="font-semibold text-sm mb-2">NOAH idle-harvest fleet</div>
+            <div class="font-semibold text-sm mb-2">Field idle-harvest fleet</div>
             <div id="noah-fleet-body" class="text-xs text-muted-foreground italic">Loading…</div>`;
         anchor.parentNode?.insertBefore(container, anchor.nextSibling);
     }
@@ -433,12 +433,12 @@ async function loadNoahFleet() {
         const workers = data.workers || [];
         if (!data.platform_enabled && !workers.length) {
             body.classList.remove('italic');
-            body.textContent = 'NOAH is disabled platform-wide and no worker overrides it on.';
+            body.textContent = 'Field is disabled platform-wide and no worker overrides it on.';
             return;
         }
         if (!workers.length) {
             body.classList.remove('italic');
-            body.textContent = 'No NOAH-enabled workers.';
+            body.textContent = 'No Field-enabled workers.';
             return;
         }
         const rows = workers.map(w => {
@@ -460,7 +460,7 @@ async function loadNoahFleet() {
         body.innerHTML = `
             <div class="mb-2 flex flex-wrap gap-2">
                 <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200">Platform: ${data.platform_enabled ? 'enabled' : 'disabled'}</span>
-                <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-100 text-blue-800 border border-blue-200">NOAH workers: ${Number(totals.noah_workers || 0)}</span>
+                <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-100 text-blue-800 border border-blue-200">Field workers: ${Number(totals.noah_workers || 0)}</span>
                 <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-green-100 text-green-800 border border-green-200">Available now: ${Number(totals.available_now || 0)}</span>
                 <span class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-amber-100 text-amber-800 border border-amber-200">Harvested: ${Number(totals.harvested_total || 0)}</span>
             </div>
@@ -474,7 +474,7 @@ async function loadNoahFleet() {
                 <tbody>${rows}</tbody>
             </table></div>`;
     } catch (e) {
-        console.warn('NOAH fleet load failed:', e);
+        console.warn('Field fleet load failed:', e);
     }
 }
 
@@ -3619,7 +3619,7 @@ function renderNoahSettingsForm(workerName) {
     return `
     <div class="mt-4 rounded-lg border border-gray-200 dark:border-gray-700 p-3">
       <div class="flex items-center justify-between mb-2">
-        <h4 class="text-sm font-semibold">NOAH idle-harvest</h4>
+        <h4 class="text-sm font-semibold">Field idle-harvest</h4>
         <span id="noah-eff" class="text-xs text-gray-400">—</span>
       </div>
       <div class="grid grid-cols-2 gap-2 text-sm">

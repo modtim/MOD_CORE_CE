@@ -686,8 +686,18 @@ def refresh_access_token(refresh_token: str, client_id: str = "dashboard-client"
 # the verifier (utils/device_pkce_store) keyed by device_code, and sends it on
 # the token poll. The client only ever sends device_code + client_id.
 
-def device_authorization_start(client_id: Optional[str] = None) -> dict:
-    """Begin the device grant: returns device_code/user_code/verification_uri(_complete)."""
+def device_authorization_start(client_id: Optional[str] = None,
+                               code_challenge: Optional[str] = None,
+                               code_challenge_method: Optional[str] = None) -> dict:
+    """Begin the device grant: returns device_code/user_code/verification_uri(_complete).
+
+    PKCE-ROUTER-WIRE-1127: the shared router now forwards the client's
+    code_challenge/code_challenge_method to BOTH handler variants. This
+    server-held (CE/Team) variant ACCEPTS AND IGNORES them: the verifier
+    stays server-side (utils/device_pkce_store), so a CE client that sends
+    none behaves exactly as before, and one that sends them still works
+    with the server's own pair. Behaviour unchanged.
+    """
     cfg = get_oidc_config()
     endpoint = cfg.get("device_authorization_endpoint")
     if not endpoint:
@@ -721,9 +731,15 @@ def device_authorization_start(client_id: Optional[str] = None) -> dict:
     return payload
 
 
-def device_token_poll(device_code: str, client_id: Optional[str] = None) -> dict:
+def device_token_poll(device_code: str, client_id: Optional[str] = None,
+                      code_verifier: Optional[str] = None) -> dict:
     """Poll the device grant. Returns {"status": "complete", **tokens} on success,
-    {"status": "pending"|"slow_down"} while waiting, or raises on a terminal error."""
+    {"status": "pending"|"slow_down"} while waiting, or raises on a terminal error.
+
+    PKCE-ROUTER-WIRE-1127: the shared router forwards the client's code_verifier
+    to both handler variants; this server-held (CE/Team) variant IGNORES it -
+    the verifier stored at start (utils/device_pkce_store) is the one sent.
+    """
     cfg = get_oidc_config()
     internal = to_internal_url(cfg["token_endpoint"])
     effective_client_id = client_id or KEYCLOAK_AUDIENCE
@@ -1010,13 +1026,18 @@ class KeycloakAdmin:
 
         # Redirect URIs: the universal custom scheme (works for any instance,
         # incl. air-gapped on-prem) + the App-Link https callback (SaaS) + dev.
+        # CE (LEAK-CE-KEYCLOAK-DOMAIN-1128): no hard-coded app domain here — the
+        # App-Link https URI is built ONLY when MOBILE_APP_DOMAIN / APP_DOMAIN is
+        # set; with neither set we keep the custom-scheme + dev URIs and invent no
+        # host (the private SaaS copy keeps its own default; see CORE/API).
         proto = os.getenv("PROTOCOL", "https")
-        app_domain = os.getenv("MOBILE_APP_DOMAIN") or os.getenv("APP_DOMAIN") or "example.com"
+        app_domain = os.getenv("MOBILE_APP_DOMAIN") or os.getenv("APP_DOMAIN")
         redirect_uris = [
             "com.example.mod://auth/callback",
-            f"{proto}://{app_domain}/auth/callback",
             "http://localhost:3000/auth/callback",
         ]
+        if app_domain:
+            redirect_uris.insert(1, f"{proto}://{app_domain}/auth/callback")
 
         config = {
             "clientId": client_id,
@@ -1126,7 +1147,7 @@ class KeycloakAdmin:
         """
         client_id = os.getenv("CLI_OAUTH_CLIENT_ID", "mod-cli")
         # KEYCLOAK-CLI-DEVICE-CLIENT-FIX: the CREATE default is ENABLED (owner
-        # owner 11-25: "seed it"); MOD_SEED_CLI_CLIENT_ENABLED=false lets an
+        # Tim 11-25: "seed it"); MOD_SEED_CLI_CLIENT_ENABLED=false lets an
         # operator create the client DISABLED (nothing new exposed on upgrade).
         # NOTE: `enabled` is deliberately NOT in `config` below — the update
         # path merges config over the existing row, so putting it there would

@@ -203,13 +203,47 @@ def get_cache_hit_output_metadata(db: Session, content_hash: str, tenant_id: int
     return hit_name, hit_ext, hit_size
 
 
-def get_existing_cache_output_row(db: Session, content_hash: str, node_run_id):
-    """`_maybe_cache_short_circuit` — dedup check before inserting the
-    synthetic `WorkflowNodeOutput` row for a cache hit (same content_hash +
-    node_run_id already recorded)."""
+def get_existing_cache_output_row(db: Session, content_hash: str, node_run_id,
+                                  output_index=None):
+    """Dedup check before inserting a `WorkflowNodeOutput` row (cache-hit
+    replay in `_maybe_cache_short_circuit` + idempotency in
+    `_record_task_outputs`). OUTPUT-CACHE-FIXES-1128: when an index is given
+    the dedupe is on (content_hash, node_run_id, output_index) — two outputs
+    of ONE task with identical bytes are two rows, not one collapsed row.
+    Without an index the old (content_hash, node_run_id) check is kept."""
     from models import WorkflowNodeOutput
 
-    return db.query(WorkflowNodeOutput).filter(
+    q = db.query(WorkflowNodeOutput).filter(
         WorkflowNodeOutput.content_hash == content_hash,
         WorkflowNodeOutput.node_run_id == node_run_id,
-    ).first()
+    )
+    if output_index is not None:
+        q = q.filter(WorkflowNodeOutput.output_index == output_index)
+    return q.first()
+
+
+def get_cache_hit_output_rows(db: Session, content_hash: str, tenant_id: int):
+    """OUTPUT-CACHE-FIXES-1128 — every recorded output of the ORIGINAL run
+    that produced this cached primary hash (newest such run), ordered by
+    output_index. A cache hit replays ALL of them (index + name), not just
+    the primary: a node that emitted media + a sidecar used to report one
+    output on hits. [] when the original run left no rows (older cache rows
+    — the caller falls back to the single primary hash)."""
+    from models import WorkflowNodeOutput
+
+    anchor = (
+        db.query(WorkflowNodeOutput)
+        .filter(WorkflowNodeOutput.content_hash == content_hash,
+                WorkflowNodeOutput.tenant_id == tenant_id)
+        .order_by(WorkflowNodeOutput.id.desc())
+        .first()
+    )
+    if anchor is None:
+        return []
+    return (
+        db.query(WorkflowNodeOutput)
+        .filter(WorkflowNodeOutput.node_run_id == anchor.node_run_id,
+                WorkflowNodeOutput.tenant_id == tenant_id)
+        .order_by(WorkflowNodeOutput.output_index, WorkflowNodeOutput.id)
+        .all()
+    )

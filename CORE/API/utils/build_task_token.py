@@ -1030,3 +1030,436 @@ def verify_trigger_call_token(
     if claims.get("body_sha256") != hashlib.sha256(body or b"").hexdigest():
         return None
     return claims
+
+
+# ---------------------------------------------------------------------------
+# MOD -> stack on-behalf-of (OBO) delegation token (STACK-CALL-CALLER-IDENTITY
+# design 1b, slice 3). NEW type `mod-stack-obo-v1`: minted ONLY when the stack
+# opted in (the stack's TOP-LEVEL `caller_identity_config.on_behalf_of.enabled`
+# AND a NON-EMPTY `allowed_workflow_ids` — owner decision Q-2 = A: empty or absent
+# means refused) and the caller is a user or an API key, NEVER `service`
+# (no delegation chains). `service` is a CLAIM on the token, not a config key
+# (design 5: the routes write on_behalf_of as a SIBLING of identity_claim/git_broker;
+# FIX-OBO-RUN-NEVER-STARTS-1129 confirmed the same: NOT a per-service map under
+# `caller_identity_config[service]`). Same RS256 manager key and the same kid funnel
+# (`_verify_key_for`) as every other token here. `aud` is
+# `stack-obo:<stack_id>` — a different audience STRING than `stack:<id>`, so
+# neither this type nor `mod-trigger-call-v1` can pass for the other even at a
+# lazy verifier. TTL 120 s hard-clamped in the mint. The token is never
+# logged; only the stack id and jti are safe to log. NOT wired into
+# `require_bearer_or_api_key` or any dependency: no MOD route accepts it in
+# this slice (the endpoint lands in slice 4).
+# ---------------------------------------------------------------------------
+OBO_TOKEN_TYPE = "mod-stack-obo-v1"
+STACK_OBO_TOKEN_MAX_TTL_SECONDS = 120  # hard cap: one in-flight delegation
+OBO_SCOPE_RUN_START = "run:start"  # the only scope in v1
+OBO_ISSUER = "mod-stack-call"
+
+
+def _obo_opt_in_ok(on_behalf_of: Optional[Dict[str, Any]]) -> bool:
+    """Q-2 = A: opt-in per stack AND a mandatory NON-EMPTY allowed_workflow_ids.
+
+    ``on_behalf_of`` is the stack's TOP-LEVEL config map
+    (``persistent_stacks.caller_identity_config["on_behalf_of"]`` — a SIBLING
+    of ``identity_claim``/``git_broker``, written by
+    ``routers/persistent_stacks/identity_tenancy.py``; ``service`` is a CLAIM
+    on the token, not a config key — design 5, 11-29; FIX-OBO-RUN-NEVER-STARTS-1129
+    confirmed the same: NOT a per-service map under
+    ``caller_identity_config[service]``). Anything else — absent,
+    ``enabled`` not exactly true, missing/empty/non-list ids — is refused.
+    The allowlist itself is NOT embedded in the token (design 1b): it is
+    re-read from the DB at use time; this only proves the stack opted in."""
+    if not isinstance(on_behalf_of, dict):
+        return False
+    if on_behalf_of.get("enabled") is not True:
+        return False
+    ids = on_behalf_of.get("allowed_workflow_ids")
+    return isinstance(ids, list) and len(ids) > 0
+
+
+def mint_stack_obo_token(
+    *,
+    stack_id: int,
+    tenant_id: int,
+    sub: str,
+    sub_kind: str,
+    service: str,
+    method: str,
+    path: str,
+    body: bytes = b"",
+    on_behalf_of: Optional[Dict[str, Any]] = None,
+    ttl_seconds: int = STACK_OBO_TOKEN_MAX_TTL_SECONDS,
+    key_id: Optional[int] = None,
+) -> str:
+    """Mint a signed, call-scoped OBO delegation token (RS256, typ
+    ``mod-stack-obo-v1``). Raises ValueError on a refused mint: ``sub_kind``
+    outside {user, api_key} (never a delegation chain from a service
+    principal) or a stack that did not opt in (Q-2 = A). Never logs the
+    token; callers may log ``stack_id`` and ``jti`` only.
+
+    FIX-OBO-MINT-REVIEW-1129 (F-1): ``key_id`` is the caller's API-key row id.
+    It is emitted as a claim for ``sub_kind == "api_key"`` ONLY (never for a
+    ``user`` subject — no key backs it) so the use-time api-key expiry
+    re-check in ``routers/stack_obo.py`` can resolve the key by id; without it
+    every api-key delegation 403s dead on arrival. Key id only — never key
+    material."""
+    if sub_kind not in ("user", "api_key"):
+        raise ValueError("OBO sub_kind must be 'user' or 'api_key' "
+                         f"(got {sub_kind!r}: no delegation chains)")
+    if not _obo_opt_in_ok(on_behalf_of):
+        raise ValueError("OBO mint refused: on_behalf_of not enabled or "
+                         "allowed_workflow_ids empty/absent (Q-2 = A)")
+    now = int(time.time())
+    ttl = max(1, min(int(ttl_seconds), STACK_OBO_TOKEN_MAX_TTL_SECONDS))
+    body_sha256 = hashlib.sha256(body or b"").hexdigest()
+    claims: Dict[str, Any] = {
+        "typ": OBO_TOKEN_TYPE,
+        "iss": OBO_ISSUER,
+        "aud": f"stack-obo:{int(stack_id)}",
+        "sub": str(sub),
+        "sub_kind": sub_kind,
+        "tenant_id": int(tenant_id),
+        "stack_id": int(stack_id),
+        "service": str(service),
+        "scope": OBO_SCOPE_RUN_START,
+        "iat": now,
+        "nbf": now,
+        "exp": now + ttl,
+        "jti": uuid.uuid4().hex,
+        "call_ref": hashlib.sha256(
+            (str(method) + str(path) + body_sha256).encode()
+        ).hexdigest(),
+    }
+    if sub_kind == "api_key" and key_id is not None:
+        # F-1 (FIX-OBO-MINT-REVIEW-1129): the use-time expiry re-check needs the
+        # key row id; a user subject never carries one.
+        claims["key_id"] = int(key_id)
+    return jwt.encode(
+        claims,
+        _private_key(),
+        algorithm=_ALGORITHM,
+        headers={"kid": _kid(_public_key())},
+    )
+
+
+def verify_stack_obo_token(
+    token: str,
+    expected_stack_id: int,
+    db=None,
+) -> Optional[Dict[str, Any]]:
+    """Verify an OBO token presented FOR stack ``expected_stack_id``.
+
+    Checks signature via the kid funnel, ``typ == mod-stack-obo-v1``,
+    ``aud == stack-obo:<expected_stack_id>`` pinned, ``scope`` contains
+    ``run:start``, ``exp``/``nbf`` (jose), ``tenant_id`` present and
+    ``sub_kind in {user, api_key}`` — a ``service`` subject is refused
+    (no delegation chains). Returns the claims or None; never raises, and
+    it is NOT wired into any auth dependency: no MOD route accepts this
+    type in slice 3."""
+    if not token:
+        return None
+    key = _verify_key_for(token, db=db)
+    if key is None:
+        return None
+    try:
+        claims = jwt.decode(
+            token, key,
+            algorithms=[_ALGORITHM],
+            audience=f"stack-obo:{int(expected_stack_id)}",
+        )
+    except JWTError:
+        return None
+    except (RuntimeError, ValueError, TypeError):
+        return None
+    if claims.get("typ") != OBO_TOKEN_TYPE:
+        return None
+    if claims.get("tenant_id") is None:
+        return None
+    if claims.get("sub_kind") not in ("user", "api_key"):
+        return None
+    scope = claims.get("scope")
+    if not isinstance(scope, str) or OBO_SCOPE_RUN_START not in scope.split():
+        return None
+    return claims
+
+
+# ---------------------------------------------------------------------------
+# OBO REFRESH (BUILD-OBO-REFRESH-ROUTE-1129, owner chose the token option C
+# on 11-29; design = results-1110/DESIGN-STACK-CALL-OBO-MINT-1129.md sections
+# 4 and 6, open questions OQ-1..OQ-5 at their RECOMMENDED defaults).
+#
+# A stack whose caller's delegation token has EXPIRED (the 120 s window lapsed
+# while the human was away) asks MOD to refresh it. The refresh is NOT a
+# longer token: it mints a fresh, ordinary mod-stack-obo-v1 token (same typ,
+# same aud pin, same 120 s TTL cap) from the old one, and the CHAIN is what
+# bounds the whole delegation:
+#
+#   OQ-1 = A (recommended): the grace is a CALLER argument of the verifier,
+#          not a new module default — the ONLY caller is the refresh route,
+#          which passes the admin-tunable setting. A hard cap
+#          (STACK_OBO_REFRESH_MAX_GRACE_SECONDS) clamps it here so no caller
+#          can widen the grace past 15 min, and `verify_stack_obo_token`
+#          (the run route's verifier) is UNCHANGED and still refuses an
+#          expired token outright — the grace exists ONLY on this path.
+#   OQ-2 = A (recommended): the refresh requires the SAME two-factor pair as
+#          the run route (stack identity bearer + the old OBO token in the
+#          X-MOD-On-Behalf-Of header).
+#   OQ-3 = A (recommended): window/count limits are registry settings
+#          (stacks.obo.refresh_max_total_seconds / refresh_max_count), admin-
+#          tunable, never env — enforced by the ROUTE (they are policy, not
+#          token shape), while the verifier keeps only the hard grace cap.
+#   OQ-4 = A (recommended): one ledger row per refresh in
+#          stack_obo_refreshes, UNIQUE(stack_id, old_jti) = the replay gate.
+#   OQ-5 = A (recommended): the refresh token carries `origin_iat` — the
+#          ORIGINAL token's iat, copied forward — so the total window is
+#          measured from the delegation's birth, never from the newest iat
+#          (which would let a chain stretch forever).
+#
+# The refresh token is the SAME type the run route already accepts, so a
+# refreshed token needs no new route or new verifier on the run side. The
+# token is never logged; stack id and jti only.
+# ---------------------------------------------------------------------------
+STACK_OBO_REFRESH_MAX_GRACE_SECONDS = 900  # hard cap: 15 min past `exp`
+
+
+def verify_stack_obo_token_for_refresh(
+    token: str,
+    expected_stack_id: int,
+    grace_seconds: int = STACK_OBO_REFRESH_MAX_GRACE_SECONDS,
+    db=None,
+) -> Optional[Dict[str, Any]]:
+    """Verify an OBO token presented FOR A REFRESH (never for a run).
+
+    Same checks as ``verify_stack_obo_token`` — signature via the kid funnel,
+    ``typ == mod-stack-obo-v1``, ``aud == stack-obo:<expected_stack_id>``
+    pinned, ``tenant_id`` present, ``sub_kind in {user, api_key}`` (a
+    ``service`` subject is refused: no delegation chains), ``scope`` contains
+    ``run:start``, ``nbf`` — plus ``iat`` present (the chain arithmetic needs
+    it). The ONLY difference: ``exp`` may be in the PAST by at most
+    ``grace_seconds``, CLAMPED to STACK_OBO_REFRESH_MAX_GRACE_SECONDS (900 s,
+    a hard cap: a caller cannot widen the grace, and a non-int/negative grace
+    falls back to the cap). A token expired BEYOND the grace is refused, and
+    ``verify_stack_obo_token`` (the run route) still refuses ANY expired
+    token — the grace lives only here.
+
+    Returns the claims (with ``exp``/``iat`` intact) or None on any mismatch;
+    never raises. NOT wired into any auth dependency."""
+    if not token:
+        return None
+    try:
+        grace = int(grace_seconds)
+    except (TypeError, ValueError):
+        grace = STACK_OBO_REFRESH_MAX_GRACE_SECONDS
+    if grace < 0:
+        grace = STACK_OBO_REFRESH_MAX_GRACE_SECONDS
+    grace = min(grace, STACK_OBO_REFRESH_MAX_GRACE_SECONDS)
+    key = _verify_key_for(token, db=db)
+    if key is None:
+        return None
+    try:
+        claims = jwt.decode(
+            token, key,
+            algorithms=[_ALGORITHM],
+            audience=f"stack-obo:{int(expected_stack_id)}",
+            # `exp` is checked HERE (below, against the grace); jose must not
+            # reject it first. `nbf` stays enforced by jose.
+            options={"verify_exp": False, "verify_nbf": True},
+        )
+    except JWTError:
+        return None
+    except (RuntimeError, ValueError, TypeError):
+        return None
+    if claims.get("typ") != OBO_TOKEN_TYPE:
+        return None
+    if claims.get("tenant_id") is None:
+        return None
+    if claims.get("sub_kind") not in ("user", "api_key"):
+        return None
+    scope = claims.get("scope")
+    if not isinstance(scope, str) or OBO_SCOPE_RUN_START not in scope.split():
+        return None
+    try:
+        exp = int(claims.get("exp"))
+        iat = int(claims.get("iat"))
+    except (TypeError, ValueError):
+        return None
+    if exp < int(time.time()) - grace:
+        return None
+    return claims
+
+
+def mint_stack_obo_refresh_token(
+    *,
+    stack_id: int,
+    tenant_id: int,
+    sub: str,
+    sub_kind: str,
+    service: str,
+    method: str,
+    path: str,
+    body: bytes = b"",
+    on_behalf_of: Optional[Dict[str, Any]] = None,
+    origin_iat: int,
+    ttl_seconds: int = STACK_OBO_TOKEN_MAX_TTL_SECONDS,
+    key_id: Optional[int] = None,
+) -> str:
+    """Mint a refreshed OBO token (identical type/TTL to a plain one) that
+    carries ``origin_iat`` — the ORIGINAL delegation token's ``iat`` copied
+    forward (OQ-5 = A). Raises ValueError on the same refusals as
+    ``mint_stack_obo_token`` (bad ``sub_kind``, stack not opted in) plus a
+    non-int ``origin_iat``. TTL clamped to 1..120 s, never longer. Never
+    logs the token; callers may log ``stack_id`` and ``jti`` only.
+
+    FIX-OBO-REFRESH-REVIEW-1129 (I-3): mirrors f250e54f52 (FIX-OBO-MINT-REVIEW-1129
+    F-1) — ``key_id`` (the caller's API-key ROW id) is copied forward for an
+    ``api_key`` subject ONLY, so a refreshed delegation passes the run route's
+    use-time api-key expiry re-check instead of 403ing dead on arrival. A
+    ``user`` subject never carries one; key id only, never key material."""
+    if sub_kind not in ("user", "api_key"):
+        raise ValueError("OBO sub_kind must be 'user' or 'api_key' "
+                         f"(got {sub_kind!r}: no delegation chains)")
+    if not _obo_opt_in_ok(on_behalf_of):
+        raise ValueError("OBO mint refused: on_behalf_of not enabled or "
+                         "allowed_workflow_ids empty/absent (Q-2 = A)")
+    try:
+        origin = int(origin_iat)
+    except (TypeError, ValueError):
+        raise ValueError("OBO refresh mint refused: origin_iat must be an int")
+    now = int(time.time())
+    ttl = max(1, min(int(ttl_seconds), STACK_OBO_TOKEN_MAX_TTL_SECONDS))
+    body_sha256 = hashlib.sha256(body or b"").hexdigest()
+    claims: Dict[str, Any] = {
+        "typ": OBO_TOKEN_TYPE,
+        "iss": OBO_ISSUER,
+        "aud": f"stack-obo:{int(stack_id)}",
+        "sub": str(sub),
+        "sub_kind": sub_kind,
+        "tenant_id": int(tenant_id),
+        "stack_id": int(stack_id),
+        "service": str(service),
+        "scope": OBO_SCOPE_RUN_START,
+        "iat": now,
+        "nbf": now,
+        "exp": now + ttl,
+        "jti": uuid.uuid4().hex,
+        "call_ref": hashlib.sha256(
+            (str(method) + str(path) + body_sha256).encode()
+        ).hexdigest(),
+        "origin_iat": origin,
+    }
+    if sub_kind == "api_key" and key_id is not None:
+        # I-3 (FIX-OBO-REFRESH-REVIEW-1129): copy the key ROW ID forward for an
+        # api_key subject (mirrors mint_stack_obo_token / f250e54f52). Never
+        # added for a `user` subject — no key backs it.
+        claims["key_id"] = int(key_id)
+    return jwt.encode(
+        claims,
+        _private_key(),
+        algorithm=_ALGORITHM,
+        headers={"kid": _kid(_public_key())},
+    )
+
+
+# ---------------------------------------------------------------------------
+# MOD -> git broker token (GIT-BROKER-TOKEN-1128, brokered git credentials
+# option B2, owner Tim 11-28). A stack's worker asks the broker route for a
+# git credential; MOD answers with THIS type: RS256, typ ``mod-stack-git-v1``,
+# TTL hard-clamped to <= 120 s, aud pinned ``stack-git:<stack_id>:<alias>``,
+# op pinned to fetch|push, jti burned per-phase in ``stack_git_token_uses``
+# (git protocol v2 makes one clone THREE HTTP calls, so the jti is replay-
+# BOUNDED by counters, not single-use). The REAL upstream credential (a
+# tenant vault secret) never reaches the worker: the smart-HTTP proxy routes
+# (briefs 3-4) attach it server-side. NOT wired into ``require_bearer_or_api_key``
+# or any dependency: the proxy routes take it as the Basic-auth password
+# through their own dedicated dependency, and the shared funnel refuses this
+# typ (a git token as Bearer 401s) — same rule as the OBO verifier above.
+# The token is never logged; stack id, alias and jti only.
+# ---------------------------------------------------------------------------
+GIT_TOKEN_TYPE = "mod-stack-git-v1"
+STACK_GIT_TOKEN_MAX_TTL_SECONDS = 120  # hard cap: one git operation, 2 min
+GIT_TOKEN_ISSUER = "mod-stack-git"
+
+
+def mint_stack_git_token(
+    *,
+    stack_id: int,
+    tenant_id: int,
+    alias: str,
+    op: str,
+    ttl_seconds: int = STACK_GIT_TOKEN_MAX_TTL_SECONDS,
+) -> str:
+    """Mint a signed, short-lived git broker token (RS256, typ
+    ``mod-stack-git-v1``). Raises ValueError on a refused mint: ``op``
+    outside {fetch, push} or an empty alias. TTL clamped to 1..120 s,
+    never longer. Never logs the token; callers may log ``stack_id``,
+    ``alias`` and ``jti`` only."""
+    if op not in ("fetch", "push"):
+        raise ValueError("git token op must be 'fetch' or 'push' "
+                         f"(got {op!r})")
+    if not alias:
+        raise ValueError("git token alias must be non-empty")
+    now = int(time.time())
+    ttl = max(1, min(int(ttl_seconds), STACK_GIT_TOKEN_MAX_TTL_SECONDS))
+    claims: Dict[str, Any] = {
+        "typ": GIT_TOKEN_TYPE,
+        "iss": GIT_TOKEN_ISSUER,
+        "aud": f"stack-git:{int(stack_id)}:{alias}",
+        "stack_id": int(stack_id),
+        "tenant_id": int(tenant_id),
+        "alias": str(alias),
+        "op": op,
+        "iat": now,
+        "nbf": now,
+        "exp": now + ttl,
+        "jti": uuid.uuid4().hex,
+    }
+    return jwt.encode(
+        claims,
+        _private_key(),
+        algorithm=_ALGORITHM,
+        headers={"kid": _kid(_public_key())},
+    )
+
+
+def verify_stack_git_token(
+    token: str,
+    expected_stack_id: int,
+    expected_alias: str,
+    db=None,
+) -> Optional[Dict[str, Any]]:
+    """Verify a git broker token presented FOR stack ``expected_stack_id``
+    under repo ``expected_alias``. Checks signature via the kid funnel,
+    ``typ == mod-stack-git-v1``, ``aud == stack-git:<expected_stack_id>:<expected_alias>``
+    pinned, ``op in {fetch, push}``, ``exp``/``nbf`` (jose). Returns the
+    claims or None on ANY mismatch (a mod-stack-identity-v1 or mod-stack-obo-v1
+    token in its place -> None); never raises. NOT wired into any auth
+    dependency: the proxy routes take it as the Basic-auth password through
+    their own dedicated dependency."""
+    if not token:
+        return None
+    key = _verify_key_for(token, db=db)
+    if key is None:
+        return None
+    try:
+        claims = jwt.decode(
+            token, key,
+            algorithms=[_ALGORITHM],
+            audience=f"stack-git:{int(expected_stack_id)}:{expected_alias}",
+        )
+    except JWTError:
+        return None
+    except (RuntimeError, ValueError, TypeError):
+        return None
+    if claims.get("typ") != GIT_TOKEN_TYPE:
+        return None
+    if claims.get("iss") != GIT_TOKEN_ISSUER:
+        # FIX-GIT-BROKER-REVIEW-A2-1128 (L-1): typ alone is a self-declared
+        # label — a token minted by any other issuer that copies typ (or a
+        # future issuer reusing the keypair) must not be accepted. The
+        # signature, audience and typ are not enough: pin the issuer too.
+        return None
+    if claims.get("op") not in ("fetch", "push"):
+        return None
+    if claims.get("stack_id") is None or claims.get("tenant_id") is None:
+        return None
+    return claims

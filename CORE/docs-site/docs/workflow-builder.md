@@ -43,7 +43,7 @@ Select multiple files on an input node. Each file is processed independently thr
 - Per-run progress bar with rolling ETA based on the scheduler's
   prediction model (refines as upstream nodes finish).
 - Click any running node to open its live log tail (streamed from
-  Redis as the worker writes).
+  the worker as it writes output).
 - Failed nodes show the error message inline; retry / skip / cancel
   options are in the node's right-click menu.
 - Long-running batches show per-file status in the Wizard Queue

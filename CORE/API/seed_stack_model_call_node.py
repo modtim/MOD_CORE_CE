@@ -55,8 +55,8 @@ STACK_MODEL_CALL_NODE = {
         "message telling you to lower the caps, it does not silently drop any "
         "image. Accepted image formats: png, jpg/jpeg, webp, gif (extension "
         "AND magic bytes must agree, entrypoint.py:34-45). Zero images = text-"
-        "only call. Outputs output.txt (the reply) and response.json (model + "
-        "usage metadata)."
+        "only call. Outputs response.txt (the reply), result.json (model + "
+        "usage metadata), and, with JSON_SCHEMA, response.json (the parsed reply)."
     ),
     "type": "LLM",
     "executable_path": platform_image("stack-model-call:latest"),

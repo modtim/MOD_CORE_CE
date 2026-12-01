@@ -179,8 +179,13 @@ const SHIPPED = ['marketplace', 'security', 'compliance-center', 'billing',
     const ccCe = await hubScenario(CE, 'compliance-center');
     check('T5a CE #compliance-center still panelled (sibling unchanged)', !!ccCe.panel);
     check('T5b CE #compliance-center still never initialises the hub', ccCe.hubInits.length === 0);
+    // The "documented exception" (no panel for #marketplace) was superseded by the
+    // store-nav rework (11-16): _CE_STORE_NAV_PAGES hides the NAV ENTRIES, while the
+    // deep-link fallback gate (_CE_PAID_HUB_PAGES, which carries 'marketplace') still
+    // ships the Not-available panel for a direct #marketplace hash.
     const mpCe = await hubScenario(CE, 'marketplace');
-    check('T5c CE #marketplace keeps its documented exception (no panel)', mpCe.panel === null);
+    check('T5c CE #marketplace ships the Not-available panel (store-nav rework: nav hidden, panel kept)',
+        !!mpCe.panel && mpCe.panel.includes('Not available in MOD Community Edition'));
 
     const total = 7 + 6 + 4 + 3 + 3;
     console.log(`\n  ce-operator-proposals-deeplink: ${total - failures}/${total} passed`);

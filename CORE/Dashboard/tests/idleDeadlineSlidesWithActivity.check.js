@@ -25,7 +25,10 @@
 //   node --test CORE/Dashboard/tests/idleDeadlineSlidesWithActivity.check.js
 import assert from 'node:assert';
 import test from 'node:test';
-import { startIdleWarning, deadlineFromSession } from '../js/idle-warning.js';
+// FIX-DASHBOARD-SHARED-COPY-HELPER (fa82e042f0) added `window.modCopyText = modCopyText;`
+// at utils.js top level (idle-warning.js imports utils.js). A STATIC ESM import evaluates
+// utils.js BEFORE the fake globals below exist, so the stub `window` is set first and the
+// module is loaded with a dynamic import (top-level await) instead.
 
 const MIN = 60_000;
 const T0 = 1_700_000_000_000; // fixed epoch: every expectation is absolute (ms)
@@ -70,6 +73,7 @@ class El {
 globalThis.document = { body: new El('body'), createElement: (t) => new El(t), getElementById: (id) => null, listeners: {},
     addEventListener: (type, fn) => { globalThis.document.listeners[type] = fn; } };
 globalThis.window = { atob: (s) => atob(s) };
+const { startIdleWarning, deadlineFromSession } = await import('../js/idle-warning.js');
 function findDialog() { return document.body.children.find((c) => c.attrs.id === 'idle-warning-modal'); }
 function simulateActivity() { for (const fn of Object.values(globalThis.document.listeners)) fn({ key: 'm' }); }
 

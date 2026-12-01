@@ -16,7 +16,7 @@
             <!-- Brand logo. Single navy PNG; inverts to white in dark mode via
                  `.dark .db-wordmark` (style.css), the existing wordmark
                  mechanism. The dotted-O tile is the favicon. -->
-            <img src="./branding/logos/mod-logo-navy.png"
+            <img src="../branding/logos/mod-logo-navy.png"
                  alt="MOD" class="h-16 w-auto db-wordmark" />
             <!-- FU10-SHOW-PRODUCT-VERSION-IN-DASHBOARD (lane dell, 11-23): the
                  release number must be visible inside the running app (Owner Tim:
@@ -28,7 +28,7 @@
                  to package.json "version" so they cannot drift. Edition-neutral on
                  purpose: the same shell ships in paid builds, and the edition badge
                  already comes from the existing edition logic (js/license-widget.js). -->
-            <span id="shell-product-version" class="ml-3 text-xs font-mono text-gray-400">v1.1.0</span>
+            <span id="shell-product-version" class="ml-3 text-xs font-mono text-gray-400">v1.1.2</span>
         </div>
         <div class="flex-1 overflow-y-auto">
             <nav id="sidebar-nav" class="px-4 py-6">
@@ -149,10 +149,6 @@
                      inventory / #support-tickets hashes still resolve via ui.js
                      pageFileMap -> #help + tab. help-nav-link below is the one
                      entry. -->
-                <a href="#workers" id="workers-nav-link" class="nav-link mt-2 items-center px-4 py-3 text-gray-700 rounded-lg hover:bg-slate-200 transition-colors duration-200" style="display:none">
-                    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg>
-                    <span class="ml-3" data-theme-key="workers">Workers</span>
-                </a>
                 <!-- Consolidated Billing entry — wraps the billing tabs as tabs. Clicking
                      lands on the Plans tab (admin-plans) by default;
                      in-page tab bar handles sub-navigation. Old
@@ -209,6 +205,15 @@
                     <span class="ml-3" data-theme-key="settings">Settings</span>
                 </a>
             </nav>
+        </div>
+         <!-- V112-ROLE-VIEWS (owner 11-30, [V:1.1.2]) — the sidebar footer
+             chip: which VIEW is active, so people know why items are missing.
+             A view is a per-user DISPLAY preference (USER default for every
+             user; DEVOPS and SYSADMIN must be picked on purpose in Settings
+             -> View). js/ui-view.js paints the label; it never reveals
+             anything the permission gates hide. -->
+         <div class="p-4 border-t">
+            <p id="shell-view-chip" class="text-xs text-gray-500 cursor-pointer hover:text-primary" data-view="user" role="button" tabindex="0" title="Change view (Settings > View)">View: User</p>
         </div>
          <div class="p-4 border-t">
             <button id="logout-button" class="w-full flex items-center justify-center px-4 py-3 text-gray-700 rounded-lg bg-slate-100 hover:bg-red-100 hover:text-red-600 transition-colors duration-200">

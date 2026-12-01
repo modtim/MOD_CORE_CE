@@ -18,7 +18,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/docker/docker/client"
 	"github.com/modtim/MOD_CORE_CE/CORE/Worker/internal/transport"
 )
 
@@ -30,10 +29,7 @@ func benchStats(label string, d []time.Duration) {
 }
 
 func TestRealDockerVolumePrepBench(t *testing.T) {
-	cli, err := client.NewClientWithOpts(client.FromEnv, client.WithAPIVersionNegotiation())
-	if err != nil {
-		t.Fatal(err)
-	}
+	cli := dockerOrSkip(t)
 	e := &Executor{docker: cli, workerName: "vpbench", instanceID: "vpbench", network: "bridge",
 		log: slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))}
 	ctx := context.Background()

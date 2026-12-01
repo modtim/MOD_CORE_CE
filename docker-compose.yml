@@ -59,6 +59,38 @@ networks:
   modtex-network:
     name: mod_modtex-network
     driver: bridge
+  # GIT-BROKER (C12, owner Tim 11-28: git runs in a SEPARATE CONTAINER): internal-only
+  # network for the git-gate sidecar. `internal: true` = no external egress: only the
+  # api and git-gate attach, so nothing else (nodes/workers/api-background) can reach
+  # the gate or run git. The api keeps modtex-network above for its own egress.
+  # No ipam subnet pinned: an internal bridge needs no LAN slot; if a future internal
+  # bridge shadows the LAN, pin a /24 in the private-use range clear of the api's own
+  # configurable LAN subnet (pick one the install does not already use).
+  git-gate-net:
+    name: mod_git-gate-net
+    driver: bridge
+    internal: true
+  # USER VECTOR STORE (Qdrant, owner Tim 11-30 option A): internal-only network for the
+  # qdrant-user store behind the Knowledge Base / assistant search. `internal: true` = no
+  # external egress; only the api and qdrant-user attach, so nodes/workers cannot reach the
+  # user vectors (API-mediated access). Same shape as the private tree's vectorstore-net.
+  vectorstore-net:
+    name: mod_vectorstore-net
+    driver: bridge
+    internal: true
+
+# GIT-BROKER (C12 + FIX-GIT-GATE-REVIEW-B): the gate and the API share ONE per-install
+# key file so every git-gate endpoint except /healthz needs the X-Gate-Key header.
+# Generated per install (owned by uid 10001, mode 0400 — both the gate and the
+# api run as uid 10001 and read it through this bind; a root:root 0600 file is
+# unreadable to both) at /var/lib/mod/git-gate-key by scripts/first-run-secrets.sh — see the result file: the
+# generator line belongs there (outside this brief's EDITS); compose `up` refuses until
+# the file exists. Mounted read-only into BOTH the gate (its default key path
+# /run/secrets/git_gate_key) and the api (which sends the header); never an env var,
+# never a value in the compose.
+secrets:
+  git_gate_key:
+    file: /var/lib/mod/git-gate-key
 
 volumes:
   postgres_data:          # Community Edition app database
@@ -69,6 +101,7 @@ volumes:
   # created by Docker itself and can never sit on an encrypted host filesystem,
   # so versitygw's /data is now a gocryptfs mount inside the versitygw-enc container over a
   # per-tenant host ciphertext dir (see the versitygw service below). Nothing reads the old volume.
+  qdrant-user-data:       # Qdrant user vector store (Knowledge Base / assistant search vectors); NOT encrypted at rest yet (see tasks.md [V:1.1.3] line)
   versitygw-iam:          # versitygw internal IAM store (minted accounts)
   mod_worker_bin:         # persistent worker binary (CE v1: updates by image pull; binary self-update off)
   mod_worker_outbox:      # task results held while the manager is unreachable
@@ -98,7 +131,7 @@ services:
   # ===========================================================================
   postgres-app:
     logging: *default-logging
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/postgres-app:${CE_IMAGE_TAG:-head-f2f7ba132e13}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/postgres-app:${CE_IMAGE_TAG:-head-94b13c329e60}
     container_name: my_postgres_db
     environment:
       # POSTGRES_PASSWORD is generated per install by scripts/first-run-secrets.sh.
@@ -158,7 +191,7 @@ services:
   # ===========================================================================
   redis:
     logging: *default-logging
-    image: ${CE_ENC_IMAGE_REGISTRY:-${CE_IMAGE_REGISTRY:-ghcr.io/modtim}}/valkey-enc:${CE_ENC_IMAGE_TAG:-${CE_IMAGE_TAG:-head-f2f7ba132e13}}
+    image: ${CE_ENC_IMAGE_REGISTRY:-${CE_IMAGE_REGISTRY:-ghcr.io/modtim}}/valkey-enc:${CE_ENC_IMAGE_TAG:-${CE_IMAGE_TAG:-head-94b13c329e60}}
     container_name: my_redis
     # The entrypoint waits for Valkey's final save and then unmounts: give a big dataset time.
     stop_grace_period: 30s
@@ -203,6 +236,36 @@ services:
       start_period: 60s
 
   # ===========================================================================
+  # Qdrant (user vector store) — the vector database behind the Knowledge Base tab and
+  # the assistant's document search. Without it uploads and queries answer 503 "Vector
+  # store unavailable". Reached ONLY by the api over the internal vectorstore-net: NO
+  # host port is published. Auth is required (QDRANT__SERVICE__API_KEY, generated per
+  # install by scripts/first-run-secrets.sh as QDRANT_USER_API_KEY; fail closed when
+  # unset). Digest-pinned like every third-party image here: v1.9.4, the SAME pin as the
+  # helm chart's qdrant (the server version the API's qdrant-client 1.9.2 is wire-compat tested against).
+  # ===========================================================================
+  qdrant-user:
+    logging: *default-logging
+    image: qdrant/qdrant:v1.9.4@sha256:88b78844b09fdea0fece38b897dd684a8c62afe7a2e565f1b08fb42e61e18324
+    container_name: mod_qdrant_user
+    restart: unless-stopped
+    mem_limit: 1g
+    volumes:
+      - qdrant-user-data:/qdrant/storage
+    environment:
+      - QDRANT__SERVICE__GRPC_PORT=6334
+      - QDRANT__SERVICE__API_KEY=${QDRANT_USER_API_KEY:?run scripts/first-run-secrets.sh}
+    healthcheck:
+      # the qdrant image ships bash but no curl: TCP-open probe on the REST port.
+      test: ["CMD-SHELL", "bash -c 'exec 3<>/dev/tcp/127.0.0.1/6333' || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    networks:
+      - vectorstore-net
+
+  # ===========================================================================
   # Mailpit — local SMTP relay + web inbox (MIT) for the invitation / email
   # demo: Settings -> Integrations -> Email (SMTP) -> "local" preset (host `mailpit`, port 1025,
   # encryption none). SMTP 1025 is reachable on modtex-network only; the web
@@ -239,7 +302,7 @@ services:
   # ===========================================================================
   versitygw:
     logging: *default-logging
-    image: ${CE_ENC_IMAGE_REGISTRY:-${CE_IMAGE_REGISTRY:-ghcr.io/modtim}}/versitygw-enc:${CE_ENC_IMAGE_TAG:-${CE_IMAGE_TAG:-head-f2f7ba132e13}}
+    image: ${CE_ENC_IMAGE_REGISTRY:-${CE_IMAGE_REGISTRY:-ghcr.io/modtim}}/versitygw-enc:${CE_ENC_IMAGE_TAG:-${CE_IMAGE_TAG:-head-94b13c329e60}}
     container_name: my_versitygw
     # The entrypoint waits for versitygw to finish in-flight writes and then unmounts.
     stop_grace_period: 30s
@@ -685,7 +748,7 @@ services:
     # <ref>@<digest>` works once they are published. To build from source
     # instead, add `-f docker-compose.dev-build.yml` (holds this service's
     # `build:` block).
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/api:${CE_IMAGE_TAG:-head-f2f7ba132e13}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/api:${CE_IMAGE_TAG:-head-94b13c329e60}
     container_name: my_fastapi_app
     entrypoint: ["/app/entrypoint.sh"]
     # rail 1.5g (1536 MB) ~= 1.1x the 1-worker expectation (1501 MB across 3
@@ -754,6 +817,9 @@ services:
       - OMP_NUM_THREADS=${OMP_NUM_THREADS:-2}
       # --- Valkey ---
       - REDIS_URL=redis://:${REDIS_PASSWORD:?run scripts/first-run-secrets.sh}@redis:6379/2
+      # --- User vector store (Qdrant): Knowledge Base / assistant search ---
+      - QDRANT_USER_URL=http://qdrant-user:6333
+      - QDRANT_USER_API_KEY=${QDRANT_USER_API_KEY:?run scripts/first-run-secrets.sh}
       # --- Object storage (versitygw) ---
       - STORAGE_BACKEND=versitygw
       - MINIO_INTERNAL_URL=http://versitygw:7070
@@ -858,8 +924,8 @@ services:
       # images: ghcr.io/modtim/build-task and ghcr.io/modtim/containerizer. Built nodes stay
       # LOCAL on the embedded worker (MOD_WORKER_PREFER_LOCAL_IMAGES=1 on mod-worker) unless
       # you enable the optional `registry` profile below and set LOCAL_REGISTRY.
-      - BUILD_TASK_IMAGE=${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/build-task:${CE_IMAGE_TAG:-head-f2f7ba132e13}
-      - CONTAINERIZER_IMAGE=${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/containerizer:${CE_IMAGE_TAG:-head-f2f7ba132e13}
+      - BUILD_TASK_IMAGE=${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/build-task:${CE_IMAGE_TAG:-head-94b13c329e60}
+      - CONTAINERIZER_IMAGE=${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/containerizer:${CE_IMAGE_TAG:-head-94b13c329e60}
       # CE-only: default memory/CPU/time safety caps on build steps (forwarded to the build
       # stages by build_dag/submit.py). Unset (the default) = the previous limits.
       - CE_BUILD_CAPS=1
@@ -896,6 +962,8 @@ services:
         condition: service_healthy
       versitygw:
         condition: service_healthy
+      qdrant-user:
+        condition: service_healthy
       openbao-init:
         condition: service_completed_successfully
       # the API must not serve against a sealed vault: the sidecar now carries a
@@ -928,8 +996,20 @@ services:
     # (AI Configuration stack binding -> Node Wizard / assistant / adapters).
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    # GIT-BROKER (C12): the api is the ONLY platform member of git-gate-net besides
+    # git-gate — it is how the API reaches the sidecar (stacks.git.gate_url
+    # http://git-gate:8099). modtex-network above keeps the API's own egress.
     networks:
       - modtex-network
+      - git-gate-net
+      # USER VECTOR STORE: the api is the ONLY member of vectorstore-net besides qdrant-user.
+      - vectorstore-net
+    # GIT-BROKER (FIX-GIT-GATE-REVIEW-B): the gate's key file, read-only, so the API
+    # can send X-Gate-Key on every git-gate call except /healthz. Never an env var,
+    # never logged; a missing file fails the push closed (503 quarantine_unavailable).
+    secrets:
+      - source: git_gate_key
+        target: /run/secrets/git_gate_key
     restart: unless-stopped
 
   # ===========================================================================
@@ -980,7 +1060,7 @@ services:
   # ===========================================================================
   mod-migrate:
     logging: *default-logging
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/api:${CE_IMAGE_TAG:-head-f2f7ba132e13}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/api:${CE_IMAGE_TAG:-head-94b13c329e60}
     container_name: my_ce_migrate
     entrypoint:
       - /bin/sh
@@ -1172,7 +1252,7 @@ services:
   # ===========================================================================
   ce-node-repair:
     logging: *default-logging
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/api:${CE_IMAGE_TAG:-head-f2f7ba132e13}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/api:${CE_IMAGE_TAG:-head-94b13c329e60}
     container_name: my_ce_node_repair
     entrypoint:
       - /bin/sh
@@ -1239,7 +1319,7 @@ services:
     logging: *default-logging
     # CE users pull this published image — never a local build (owner 10-14).
     # To build from source instead, add `-f docker-compose.dev-build.yml`.
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/mod-worker:${CE_IMAGE_TAG:-head-f2f7ba132e13}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/mod-worker:${CE_IMAGE_TAG:-head-94b13c329e60}
     container_name: my_mod_worker
     hostname: mod-worker
     # config.go's validate() hard-requires VAULT_ADDR + VAULT_APPROLE_ROLE_ID +
@@ -1343,13 +1423,13 @@ services:
     restart: always
 
   # ===========================================================================
-  # The City (Dashboard) — runs, analytics, account settings (vanilla JS over nginx).
+  # Dashboard — runs, analytics, account settings (vanilla JS over nginx).
   # ===========================================================================
   mod-dashboard:
     logging: *default-logging
     # CE users pull this published image — never a local build (owner 10-14).
     # To build from source instead, add `-f docker-compose.dev-build.yml`.
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/mod-dashboard:${CE_IMAGE_TAG:-head-f2f7ba132e13}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/mod-dashboard:${CE_IMAGE_TAG:-head-94b13c329e60}
     container_name: mod_dashboard
     # nginx serving static + injected config — measured 3 MB idle;
     # 0.1g is a generous rail. Raise CE_DASH_MEM only if the bundle grows.
@@ -1382,7 +1462,7 @@ services:
     # CE restore 11-08: mod-docs was absent in CE (c403b4092 per-request upstream).
     # Dashboard nginx tolerates absence (no mod-docs container = mind map skips).
     # This service restores it as a published-image CE slot.
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/mod-docs:${CE_IMAGE_TAG:-head-f2f7ba132e13}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/mod-docs:${CE_IMAGE_TAG:-head-94b13c329e60}
     container_name: mod_docs
     mem_limit: ${CE_DOCS_MEM:-0.5g}
     ports:
@@ -1400,6 +1480,55 @@ services:
       start_period: 30s
 
   # ===========================================================================
+  # git-gate — the ONLY container in which MOD runs git (C12, owner Tim 11-28:
+  # "git runs in a SEPARATE CONTAINER"). The API never starts git and the API
+  # image has no git at all: it frames packs and POSTs them to this sidecar
+  # (stacks.git.gate_url, default http://git-gate:8099) over the internal-only
+  # git-gate-net above. The gate holds ONLY git + a stdlib HTTP service + a
+  # scratch tmpfs: no database, no vault, no MOD secrets, no env of any kind,
+  # no outbound network (internal net + the gate's protocol.allow=never; the
+  # image deletes every git network helper). It knows no policy — it reports
+  # facts; the API judges them (services/stack_git_quarantine.py).
+  #   * no ports: reachable ONLY by container name on git-gate-net;
+  #   * no environment: the gate reads no env (gate.py builds its own env);
+  #   * no volumes: /scratch and /tmp are tmpfs;
+  #   * no depends_on: it needs nothing; the api reaches it when both are up;
+  #   * the key file (secrets block above, generated per install by
+  #     scripts/first-run-secrets.sh) is its default path /run/secrets/git_gate_key:
+  #     every endpoint except /healthz needs the X-Gate-Key header
+  #     (FIX-GIT-GATE-REVIEW-B). A missing key file fails compose up, not a gate
+  #     that answers unauthenticated.
+  # Published image (CE_IMAGE_REGISTRY/CE_IMAGE_TAG); built for CI/release from
+  # CORE/DockerContainers/git-gate via docker-compose.dev-build.yml.
+  git-gate:
+    logging: *default-logging
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/git-gate:${CE_IMAGE_TAG:-head-94b13c329e60}
+    container_name: mod_git_gate
+    read_only: true
+    user: "10001:10001"
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    pids_limit: 256
+    mem_limit: 1g
+    cpus: 1.0
+    tmpfs:
+      - "/scratch:size=1g,mode=0700,uid=10001,gid=10001,noexec,nosuid"
+      - "/tmp:size=16m,mode=1777,noexec,nosuid"
+    secrets:
+      - source: git_gate_key
+        target: /run/secrets/git_gate_key
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8099/healthz', timeout=3).status == 200 else 1)"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    networks:
+      git-gate-net:
+        aliases: [git-gate]
+
+  # ===========================================================================
   # mcp-gateway — hosted MCP endpoint fronting the 6 fleet MCP servers
   # (automations, node-wizard, project-wizard, stack-wizard, workflow-runner,
   # workflow-wizard). Published image only (new CE image, release row E-4).
@@ -1408,7 +1537,7 @@ services:
   # ===========================================================================
   mcp-gateway:
     logging: *default-logging
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/mcp-gateway:${CE_IMAGE_TAG:-head-f2f7ba132e13}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/mcp-gateway:${CE_IMAGE_TAG:-head-94b13c329e60}
     container_name: my_mcp_gateway
     ports:
       - "${CE_BIND_ADDR:-127.0.0.1}:8790:8000"
@@ -1431,7 +1560,7 @@ services:
     logging: *default-logging
     # CE users pull this published image — never a local build (owner 10-14).
     # To build from source instead, add `-f docker-compose.dev-build.yml`.
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/workflow-builder:${CE_IMAGE_TAG:-head-f2f7ba132e13}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/workflow-builder:${CE_IMAGE_TAG:-head-94b13c329e60}
     container_name: workflow_builder
     # Next.js server — measured 44 MB idle; 0.3g is the rail for
     # the node runtime during a build. Raise CE_WB_MEM on a bigger box.
@@ -1470,7 +1599,7 @@ services:
   buildkitd-net:
     logging: *default-logging
     profiles: ["builder"]
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/buildkit-fw:${CE_IMAGE_TAG:-head-f2f7ba132e13}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/buildkit-fw:${CE_IMAGE_TAG:-head-94b13c329e60}
     container_name: mod_buildkitd_net
     environment:
       # CIDRs the build may reach IN ADDITION to the public internet (default none),
@@ -1617,14 +1746,14 @@ services:
   video-converter-h264:
     logging: *default-logging
     profiles: ["h264"]
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/video-converter-h264:${CE_IMAGE_TAG:-head-f2f7ba132e13}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/video-converter-h264:${CE_IMAGE_TAG:-head-94b13c329e60}
     entrypoint: ["true"]
     restart: "no"
 
   ffmpeg-cpu-h264:
     logging: *default-logging
     profiles: ["h264"]
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/ffmpeg_cpu-h264:${CE_IMAGE_TAG:-head-f2f7ba132e13}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/ffmpeg_cpu-h264:${CE_IMAGE_TAG:-head-94b13c329e60}
     entrypoint: ["true"]
     restart: "no"
 
@@ -1652,7 +1781,7 @@ services:
     profiles: ["registry"]
     # Reuses the api image (python + bcrypt) to write the htpasswd file, so the
     # profile adds exactly one third-party image (registry:2).
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/api:${CE_IMAGE_TAG:-head-f2f7ba132e13}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/api:${CE_IMAGE_TAG:-head-94b13c329e60}
     container_name: mod_registry_init
     user: "0:0"
     entrypoint:

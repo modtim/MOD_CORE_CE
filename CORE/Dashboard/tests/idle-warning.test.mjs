@@ -18,7 +18,13 @@
 //   node --test CORE/Dashboard/tests/idle-warning.test.js
 import assert from 'node:assert';
 import test from 'node:test';
-import { startIdleWarning, deadlineFromSession } from '../js/idle-warning.js';
+// Pre-stub `window` so utils.js's top-level `window.modCopyText` does not throw.
+globalThis.window = globalThis.window || {};
+// Top-level await imports utils.js AFTER the stub is set (unlike static import
+// declarations which are hoisted before the module body).
+const m = await import('../js/idle-warning.js');
+const startIdleWarning = m.startIdleWarning;
+const deadlineFromSession = m.deadlineFromSession;
 
 const MIN = 60_000;
 

@@ -618,6 +618,26 @@ class NodeRun(BaseModel):
     workflow_node: Optional[WorkflowNodeSummary] = None
     node_id: Optional[str] = None  # Convenience field: graph_node_id from workflow_node
 
+    @field_validator('outputs', mode='before')
+    @classmethod
+    def _coerce_outputs(cls, v):
+        """Tolerate legacy/in-process shapes of NodeRun.outputs (never 500).
+
+        Container nodes store a list of output dicts (unchanged, non-dict
+        garbage entries skipped). In-process nodes (Stack Service Call) store a
+        DICT payload: a bare output entry (has content_hash) becomes a
+        one-entry list, any other dict becomes [] (their artifact lives in
+        workflow_node_outputs; same rule as node_runs_service._preview_entries).
+        None stays None; any other type becomes [].
+        """
+        if v is None:
+            return None
+        if isinstance(v, list):
+            return [o for o in v if isinstance(o, dict)]
+        if isinstance(v, dict):
+            return [v] if v.get('content_hash') else []
+        return []
+
     @field_serializer('status')
     def serialize_status(self, status: TaskStatus, _info):
         # Normalize for frontend: completed→success, failed→failure
@@ -879,6 +899,10 @@ class WorkflowRun(BaseModel):
     # one-line outcome summarised from the run's node_runs / error_message.
     triggered_by: Optional[str] = None
     triggered_by_user_id: Optional[int] = None
+    # STACK-CALL-CALLER-IDENTITY slice 4 — WHICH stack asked for this run
+    # (workflow_runs.initiated_by_stack_id/_service, slice 3 migration),
+    # null when the run was not started through the OBO endpoint.
+    initiated_by_stack: Optional[Dict[str, Any]] = None
     trigger_type: Optional[str] = None
     outcome: Optional[str] = None
     # BUG.B27b — with hundreds of users a username alone does not identify who
