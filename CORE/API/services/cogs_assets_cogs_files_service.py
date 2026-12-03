@@ -49,8 +49,9 @@ from __future__ import annotations
 
 import logging
 import os
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 
+from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
 import crud
@@ -114,6 +115,115 @@ class NameCollisionError(ConflictError):
 # =============================================================================
 # update_cog
 # =============================================================================
+
+
+# ---------------------------------------------------------------------------
+# 12-01.DOROTHY-INDEXING-FOLLOWUPS-113 — the shared webhook notify helpers.
+#
+# An app that keeps its own index of the files a user may read only stays
+# correct if EVERY create / new-version / folder-delete tells it which FILE cog
+# ids changed. These helpers are the single hook every upload path calls, so
+# the event shape cannot drift per route. All of them are fire-and-forget:
+# a notification failure must never fail an upload that already committed.
+# ---------------------------------------------------------------------------
+
+# Scan bound for the descendant walk below (rows are SPLIT into 500-row POSTs
+# by dispatch_access_event, never dropped; past this bound the folder row says
+# `truncated: true`). This bounds the WORK of one walk — it is NOT a quantity
+# cap on what a subscriber learns: every file id up to the bound is delivered.
+_WEBHOOK_DESCENDANT_LIMIT = 5000
+
+
+def _descendant_file_cog_ids(db: Session, *, parent_id: int, tenant_id: int,
+                             limit: int = _WEBHOOK_DESCENDANT_LIMIT):
+    """Live FILE cog ids under `parent_id` (any depth), tenant-pinned.
+
+    Returns (ids, truncated). The walk goes DOWNWARD from the folder only,
+    pinned to `tenant_id` on every query so it can never cross a tenant boundary, and
+    `seen` makes a pre-existing parent cycle terminate instead of looping.
+    Stops at `limit` ids and reports `truncated=True` rather than refusing.
+    """
+    ids: List[int] = []
+    seen = {int(parent_id)}
+    frontier = [int(parent_id)]
+    truncated = False
+    while frontier and not truncated:
+        # r5-lock-ok: read-only descendant walk, tenant-pinned by construction
+        children = (db.query(models.Cog.id, models.Cog.cog_type)
+                    .filter(models.Cog.parent_id.in_(frontier),
+                            models.Cog.tenant_id == int(tenant_id),
+                            models.Cog.deleted_at.is_(None))
+                    .order_by(models.Cog.id)
+                    .all())
+        nxt: List[int] = []
+        for cid, ctype in children:
+            if cid in seen:
+                continue
+            seen.add(cid)
+            # Recurse exactly the way crud.soft_delete_cogs_recursive does:
+            # only MASTER_FOLDER / ASSET_FOLDER children are descended into,
+            # so the set reported matches the set that actually goes away.
+            if ctype in (models.CogType.MASTER_FOLDER,
+                         models.CogType.ASSET_FOLDER):
+                nxt.append(cid)
+            if ctype == models.CogType.FILE:
+                if len(ids) >= limit:
+                    truncated = True
+                    break
+                ids.append(cid)
+        frontier = nxt
+    if frontier and len(ids) >= limit:
+        truncated = True
+    return ids, truncated
+
+
+def notify_file_created(tenant_id: int, cog_id: int, *, content_hash=None,
+                        parent_id=None) -> None:
+    """Fire `file.created` for a newly registered FILE cog. Post-commit,
+    background, ids only (never the name). Never raises."""
+    try:
+        from services import outbound_webhooks as _owb
+
+        row = {"resource_type": "cog", "resource_id": int(cog_id),
+               "target_user_id": None, "cog_type": "file", "is_file": True}
+        if content_hash:
+            row["content_hash"] = content_hash
+        if parent_id:
+            row["parent_id"] = int(parent_id)
+        _owb.dispatch_access_event_background(
+            int(tenant_id), _owb.EVENT_FILE_CREATED, [row])
+    except Exception:  # noqa: BLE001 — notification must not break the upload
+        logger.debug("file.created notification failed for cog=%s", cog_id)
+
+
+def notify_file_updated(tenant_id: int, cog_id: int, *, content_hash=None,
+                        version_number=None, reason=None) -> None:
+    """Fire `file.updated` when a NEW version / new content was written to an
+    existing FILE cog. Post-commit, background, ids only. Never raises.
+
+    12-01.QUARANTINE-RELEASE-EVENT-113: `reason` is an ADDITIVE row field.
+    It is set ONLY when the update is not a content write — today that means
+    a malware-quarantine RELEASE, which fires `reason: "quarantine_released"`
+    so a subscriber that skipped the file on the 423 knows to retry it. A
+    content write never carries a reason (the bytes are the message), and the
+    field never carries the release's free-text admin reason string, only the
+    machine-readable event kind.
+    """
+    try:
+        from services import outbound_webhooks as _owb
+
+        row = {"resource_type": "cog", "resource_id": int(cog_id),
+               "target_user_id": None, "cog_type": "file", "is_file": True}
+        if content_hash:
+            row["content_hash"] = content_hash
+        if version_number is not None:
+            row["version_number"] = int(version_number)
+        if reason:
+            row["reason"] = str(reason)
+        _owb.dispatch_access_event_background(
+            int(tenant_id), _owb.EVENT_FILE_UPDATED, [row])
+    except Exception:  # noqa: BLE001 — notification must not break the upload
+        logger.debug("file.updated notification failed for cog=%s", cog_id)
 
 
 def update_cog(
@@ -296,6 +406,17 @@ def delete_cog(db: Session, *, cog_id: int, db_cog: "models.Cog", current_user):
     # is a soft-delete-only path; physical storage cleanup is a separate,
     # admin-controlled, retention-aware process.
 
+    # 12-01.DOROTHY-INDEXING-FOLLOWUPS-113 ask 3: capture the affected FILE cog
+    # ids BEFORE the recursive soft-delete runs — after it, every descendant
+    # already carries a tombstone and the walk (which reads live rows) would
+    # find nothing. Read-only, so it cannot change what gets deleted.
+    _is_folder_cog = db_cog.cog_type in [models.CogType.MASTER_FOLDER,
+                                         models.CogType.ASSET_FOLDER]
+    _descendant_ids, _descendant_truncated = [], False
+    if _is_folder_cog:
+        _descendant_ids, _descendant_truncated = _descendant_file_cog_ids(
+            db, parent_id=cog_id, tenant_id=current_user.tenant_id)
+
     if db_cog.cog_type in [models.CogType.MASTER_FOLDER, models.CogType.ASSET_FOLDER]:
         crud.soft_delete_cogs_recursive(db, parent_id=cog_id, owner_id=current_user.id)
 
@@ -367,6 +488,45 @@ def delete_cog(db: Session, *, cog_id: int, db_cog: "models.Cog", current_user):
     deleted_name = db_cog.name
     is_file = db_cog.cog_type == models.CogType.FILE
     crud.delete_cog(db=db, db_cog=db_cog)
+
+    # 12-01.DOROTHY-3 — file change event on the outbound webhooks. A delete
+    # (soft) removes the file from every reader's view, including the grantees it was
+    # shared with, so an app's index must drop it. Ids only (never the name):
+    # a subscriber that is not allowed to see the file must not learn its name
+    # from the webhook body. Post-commit (crud.delete_cog commits), background.
+    #
+    # 12-01.DOROTHY-INDEXING-FOLLOWUPS-113 ask 3: a FOLDER delete previously told an
+    # app only "folder N is gone, it held K files", which is not actionable — the
+    # app's index keys on FILE ids, so it would keep serving deleted children. The
+    # batch now ALSO carries one row per affected FILE cog under the deleted folder
+    # (descendants, tenant-pinned, scan bounded at _WEBHOOK_DESCENDANT_LIMIT; past
+    # the bound the rows still go out in 500-row slices and the folder row says
+    # `truncated: true` — a bound on the SCAN, never a refusal, and never a cap on
+    # what the app learns about the files that WERE listed).
+    try:
+        from services import outbound_webhooks as _owb
+
+        _rows = [{"resource_type": "cog", "resource_id": cog_id,
+                  "target_user_id": None,
+                  "cog_type": (db_cog.cog_type.value if db_cog.cog_type else None),
+                  "is_file": is_file,
+                  "file_count": len(files_to_delete or [])}]
+        if _is_folder_cog:
+            _rows[0]["descendant_file_count"] = len(_descendant_ids)
+            _rows[0]["truncated"] = bool(_descendant_truncated)
+            _rows.extend(
+                {"resource_type": "cog", "resource_id": fid,
+                 "target_user_id": None, "cog_type": "file", "is_file": True,
+                 "deleted_parent_id": cog_id}
+                for fid in _descendant_ids)
+
+        _owb.dispatch_access_event_background(
+            current_user.tenant_id,
+            _owb.EVENT_FILE_DELETED,
+            _rows,
+        )
+    except Exception:  # noqa: BLE001 — notification must not break the delete
+        pass
 
     # remove-minio-versitygw Gate 3 (D4) — emit the ObjectRemoved file_event
     # API-side. Only for FILE cogs (folders are virtual, no storage object).
@@ -461,6 +621,37 @@ def restore_cog(db: Session, *, cog_id: int, current_user, http_request=None):
 
     db.commit()
     db.refresh(db_cog)
+
+    # 12-01.DOROTHY-3: the mirror of the delete event — the file is back in
+    # readers' views (its grants were soft-revoked with it), so an app's index
+    # must pick it up again. Post-commit, background, ids only.
+    #
+    # 12-01.DOROTHY-INDEXING-FOLLOWUPS-113 ask 3 asked whether the restore row
+    # has the folder shape the delete row now has. It does NOT, and emitting
+    # descendant ids here would be a LIE: `restore_cog` clears `deleted_at` on
+    # the restored cog and on File rows attached to it ONLY — there is no
+    # recursive restore anywhere in the tree (no `soft_restore_cogs_recursive`
+    # counterpart to `soft_delete_cogs_recursive`), so a folder's children stay
+    # deleted. Listing them would tell an app files are readable when they are
+    # not, which is worse than the gap. So the restore batch stays one row, and
+    # the docs page says plainly that a folder restore does not bring its
+    # children back (restore each child by id, or re-upload).
+    try:
+        from services import outbound_webhooks as _owb
+
+        _owb.dispatch_access_event_background(
+            current_user.tenant_id,
+            _owb.EVENT_FILE_RESTORED,
+            [{"resource_type": "cog", "resource_id": cog_id,
+              "target_user_id": None,
+              "cog_type": (db_cog.cog_type.value if db_cog.cog_type else None),
+              "is_file": db_cog.cog_type == models.CogType.FILE,
+              "file_count": len(restored_files or []),
+              "recursive": False}],
+        )
+    except Exception:  # noqa: BLE001 — notification must not break the restore
+        pass
+
     return db_cog
 
 
@@ -600,6 +791,24 @@ def create_cog_from_existing_hash(
         )
     except Exception:
         logger.exception("file_event emission failed for from-hash cog=%s", target_cog.id)
+
+    # 12-01.DOROTHY-INDEXING-FOLLOWUPS-113 ask 2: a from-hash upload is a NEW
+    # file in the tenant's tree, so an app's index must pick it up. Post-commit
+    # (the commit above), background, ids only. A `replace=true` upload soft-
+    # deletes the old cog first (crud.delete_cog -> its own file.deleted event),
+    # so the pair the app sees is delete-then-create, never a silent swap.
+    try:
+        from services import outbound_webhooks as _owb
+
+        _owb.dispatch_access_event_background(
+            current_user.tenant_id,
+            _owb.EVENT_FILE_CREATED,
+            [{"resource_type": "cog", "resource_id": target_cog.id,
+              "target_user_id": None, "cog_type": "file", "is_file": True,
+              "content_hash": content_hash}],
+        )
+    except Exception:  # noqa: BLE001 — notification must not break the upload
+        pass
 
     return target_cog
 
@@ -930,6 +1139,12 @@ def register_uploaded_file_record(
     )
     db.add(db_file)
     db.commit()
+
+    # 12-01.DOROTHY-INDEXING-FOLLOWUPS-113 ask 2: a registered upload is a NEW
+    # file in the tree — tell subscribed endpoints its cog id (post-commit,
+    # background, ids only, never the name).
+    notify_file_created(tenant_id, target_cog.id, content_hash=content_hash,
+                        parent_id=parent_id)
 
     try:
         from utils.paid_import import optional_paid
@@ -1271,7 +1486,98 @@ def _watermark_download(db: Session, *, cog, current_user, http_request,
     }
 
 
-def download_file(db: Session, *, cog_id: int, use_presigned: bool, current_user, minio_client, http_request=None) -> Dict[str, Any]:
+def _served_content_id(db: Session, tenant_id: int, storage_path: str):
+    """ContentBlob id (the SHA256 the object key is built from) of the object
+    that is actually being served, or None. Tenant-pinned, one row."""
+    try:
+        # r5-lock-ok: read-only ContentBlob id lookup, tenant-pinned
+        row = (db.query(models.ContentBlob.id)
+               .filter(models.ContentBlob.tenant_id == tenant_id,
+                       models.ContentBlob.storage_path == storage_path)
+               .first())
+        return row[0] if row else None
+    except Exception:  # noqa: BLE001 — a validator is best-effort
+        return None
+
+
+def _header_safe(value) -> str:
+    """A header value that cannot break the response: no CR/LF/control chars,
+    ASCII only (other characters become '?'; HTTP clients disagree on the
+    charset of obs-text bytes, so none are sent)."""
+    text = "".join(ch for ch in str(value) if ch >= " " and ch != "\x7f")
+    return text.encode("ascii", "replace").decode("ascii")
+
+
+def delivery_marking_headers(db: Session, *, tenant_id, cog_id: int, result):
+    """The delivery marking/stamp header block shared by every download route.
+
+    Returns (headers, result). GY.V1b X-MOD-Watermark, GY.V2 R-133
+    X-MOD-Classification / X-MOD-Handling, and the FX.79 p3b X-MOD-Marking stamp
+    (the presigned-URL shape also gets the stamp's manifest fields in the body,
+    since a presigned object cannot carry headers). Every paid module is
+    optional: with none present the block is a no-op. A stamp never breaks a
+    download. Header values are sanitised (no CR/LF, latin-1 safe).
+    """
+    headers: Dict[str, str] = {}
+    if result.get("watermark_id"):
+        headers["X-MOD-Watermark"] = _header_safe(result["watermark_id"])
+    _mark = result.get("marking") or result.get("label")
+    if _mark:
+        headers["X-MOD-Classification"] = _header_safe(_mark)
+    if result.get("handling"):
+        headers["X-MOD-Handling"] = _header_safe(result["handling"])
+    try:
+        from utils.paid_import import optional_paid
+        _mk = optional_paid("services.marking_stamps")
+        if _mk is not None:
+            _stamp = _mk.export_stamp(db, tenant_id, "asset", cog_id)
+            headers.update({k: _header_safe(v)
+                            for k, v in _mk.stamp_headers(_stamp).items()})
+            if _stamp and isinstance(result, dict):
+                result = {**result, **_mk.manifest_fields(_stamp)}
+    except Exception:  # noqa: BLE001 — a stamp must never break a download
+        pass
+    return headers, result
+
+
+def enforce_us_person_delivery(db: Session, *, tenant_id: int, user_id: int,
+                               cog_id: int) -> None:
+    """The user /stream route's FX.79 p4 gate, for any other delivery route.
+
+    An ITAR-class mark restricts delivery to confirmed US persons: refused with
+    403 + X-Error-Code (denial audited inside the gate, no read row written).
+    On success the marked access is recorded (no-op for an unmarked cog).
+    CE has no markings module -> no gate, no audit stamp.
+    """
+    from utils.paid_import import optional_paid
+    _dm = optional_paid("services.data_markings")
+    if _dm is None:
+        return
+    try:
+        _dm.assert_us_person_access(
+            db, tenant_id, "asset", cog_id, user_id=user_id, action="stream")
+    except _dm.DataMarkingBlockedError as exc:
+        raise HTTPException(
+            status_code=403,
+            detail={"detail": exc.message, "code": exc.code,
+                    "labels": (exc.details or {}).get("labels"),
+                    "action": "asset_stream"},
+            headers={"X-Error-Code": exc.code})
+    _dm.record_marked_access(
+        db, tenant_id=tenant_id, user_id=user_id,
+        resource_type="asset", resource_id=cog_id, action="stream")
+
+
+def download_file(db: Session, *, cog_id: int, use_presigned: bool, current_user, minio_client, http_request=None,
+                  stream_object: bool = False) -> Dict[str, Any]:
+    """Run every download gate; hand back a presigned URL or watermarked bytes.
+
+    `stream_object=True` (app-key content route): same gates, audit and egress
+    hooks, but NO presigned URL is minted (it would point at the storage
+    endpoint, unreachable from a published app). The result then carries
+    `stream_object` = {bucket, object_path} and the caller pumps the object's
+    bytes itself. The watermark branch is unchanged (it already returns bytes).
+    """
     from utils.usage_enforcement import check_overage_cap
 
     check_overage_cap(db=db, tenant_id=current_user.tenant_id, raise_on_cap=True)
@@ -1439,17 +1745,19 @@ def download_file(db: Session, *, cog_id: int, use_presigned: bool, current_user
     try:
         from datetime import timedelta
 
-        presigned_url = minio_client.presigned_client.presigned_get_object(
-            bucket_name=minio_bucket,
-            object_name=object_path,
-            expires=timedelta(seconds=900),
-            response_headers={
-                "response-content-disposition": f'attachment; filename="{file_name}"',
-                "response-content-type": file_mime,
-            },
-        )
-
-        logging.info(f"Generated presigned URL for file {cog_id}: {presigned_url[:100]}...")
+        if stream_object:
+            presigned_url = None
+        else:
+            presigned_url = minio_client.presigned_client.presigned_get_object(
+                bucket_name=minio_bucket,
+                object_name=object_path,
+                expires=timedelta(seconds=900),
+                response_headers={
+                    "response-content-disposition": f'attachment; filename="{file_name}"',
+                    "response-content-type": file_mime,
+                },
+            )
+            logging.info(f"Generated presigned URL for file {cog_id}: {presigned_url[:100]}...")
 
         # GY.V1a (GSEC R-111): the presign delivery path must write its own
         # audit row (expiry + object key + trusted client IP). Best-effort —
@@ -1473,12 +1781,12 @@ def download_file(db: Session, *, cog_id: int, use_presigned: bool, current_user
 
         record_delivery(
             db,
-            delivery_path="presign",
+            delivery_path="stream" if stream_object else "presign",
             actor_user_id=current_user.id,
             tenant_id=current_user.tenant_id,
             resource_id=cog_id,
             object_key=object_path,
-            expiry_seconds=900,
+            expiry_seconds=None if stream_object else 900,
             request=http_request,
             metadata={"file_name": file_name, "size_bytes": file_size},
             watermark_id=wm_id,
@@ -1495,15 +1803,29 @@ def download_file(db: Session, *, cog_id: int, use_presigned: bool, current_user
         except ImportError:
             check_and_record = None
         if check_and_record is not None:
+            # F-14: a stream through the API is NOT presign egress.
             check_and_record(db, current_user.tenant_id, file_size,
-                             kind="file_download")
+                             kind="file_download",
+                             via_mod_proxy=bool(stream_object))
 
-        result = {
-            "download_url": presigned_url,
-            "filename": file_name,
-            "size_bytes": file_size,
-            "expires_in_seconds": 900,
-        }
+        if stream_object:
+            result = {
+                "stream_object": {"bucket": minio_bucket,
+                                  "object_path": object_path,
+                                  "content_id": _served_content_id(
+                                      db, current_user.tenant_id,
+                                      storage_path)},
+                "filename": file_name,
+                "size_bytes": file_size,
+                "content_type": file_mime,
+            }
+        else:
+            result = {
+                "download_url": presigned_url,
+                "filename": file_name,
+                "size_bytes": file_size,
+                "expires_in_seconds": 900,
+            }
         if wm_id:
             result["watermark_id"] = wm_id
         # GY.V2 R-133: delivery marking for the response headers.
@@ -1524,6 +1846,10 @@ def download_file(db: Session, *, cog_id: int, use_presigned: bool, current_user
         except Exception:
             pass
         return result
+    except HTTPException:
+        # F-13: the egress cap's 402 (and any other deliberate HTTP verdict)
+        # must reach the caller, not be flattened into a 500 below.
+        raise
     except Exception as e:
         logging.error(f"Error downloading file {cog_id}: {e}")
         raise ExternalStorageError("Error downloading file")

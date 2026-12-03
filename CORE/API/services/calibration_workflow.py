@@ -36,7 +36,7 @@ from typing import List, Optional
 from sqlalchemy.orm import Session
 
 from utils.minio_client import get_tenant_bucket_name
-from utils.registries import platform_registry
+from utils.registries import platform_image
 
 logger = logging.getLogger(__name__)
 
@@ -60,10 +60,9 @@ GENERATOR_NODE_KIND = "calibration_input_generator"
 
 
 def generator_image() -> str:
-    registry = platform_registry()
     return os.getenv(
         "CALIBRATION_GENERATOR_IMAGE",
-        f"{registry}/modtim/calibrationinputgenerator:latest",
+        platform_image("calibrationinputgenerator:latest"),
     )
 
 
@@ -394,7 +393,6 @@ def stressor_image(kind: str, accel_family: str = "cuda") -> str:
     wrong is not a cosmetic problem — running a CUDA-built stressor on an AMD
     box produces a container that starts, finds no device, quietly degrades to
     CPU, and reports a contention run in which nothing was contended."""
-    registry = platform_registry()
     family = (accel_family or "cuda").lower()
 
     if kind in ACCEL_AGNOSTIC_STRESSORS or kind == "npu":
@@ -404,7 +402,7 @@ def stressor_image(kind: str, accel_family: str = "cuda") -> str:
     else:
         suffix = ""
 
-    return f"{registry}/modtim/stressor-{kind}{suffix}:latest"
+    return platform_image(f"stressor-{kind}{suffix}:latest")
 
 
 def worker_accel_family(db: Session, worker_name: str) -> str:

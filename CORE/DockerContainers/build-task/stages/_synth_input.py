@@ -333,7 +333,44 @@ _OUTPUT_TYPE_EXTENSIONS: dict[str, set[str]] = {
     "text":   {"txt", "md", "log"},
     "json":   {"json"},
     "csv":    {"csv"},
+    # Specific file kinds (12-02.NB-OUTPUT-TYPE-GATE). A node declared to
+    # output "png" used to fall into the permissive gate (unmapped type) and
+    # a stub output.pdf was reported as verified. Each specific kind now
+    # requires its own extension AND magic bytes.
+    "png":    {"png"},
+    "jpg":    {"jpg", "jpeg"},
+    "jpeg":   {"jpg", "jpeg"},
+    "gif":    {"gif"},
+    "webp":   {"webp"},
+    "bmp":    {"bmp"},
+    "tif":    {"tif", "tiff"},
+    "tiff":   {"tif", "tiff"},
+    "mp4":    {"mp4", "m4v"},
+    "mov":    {"mov"},
+    "webm":   {"webm"},
+    "mkv":    {"mkv"},
+    "wav":    {"wav"},
+    "mp3":    {"mp3"},
+    "flac":   {"flac"},
+    "ogg":    {"ogg"},
+    "txt":    {"txt", "md", "log"},
+    "markdown": {"md"},
 }
+
+# Kinds that are spoken several ways in specs and the wizard UI.
+_OUTPUT_TYPE_ALIASES: dict[str, str] = {
+    "image/png": "png", "image/jpeg": "jpg", "image/jpg": "jpg",
+    "image/gif": "gif", "image/webp": "webp", "image/tiff": "tiff",
+    "image/bmp": "bmp", "application/pdf": "pdf", "video/mp4": "mp4",
+    "audio/mpeg": "mp3", "audio/wav": "wav", "audio/x-wav": "wav",
+    "text/plain": "text", "application/json": "json", "text/csv": "csv",
+    "text/markdown": "markdown",
+}
+
+
+def _normalise_output_type(expected: Optional[str]) -> str:
+    norm = (expected or "").strip().lower().lstrip(".")
+    return _OUTPUT_TYPE_ALIASES.get(norm, norm)
 
 # Magic-byte signatures for binary output types. Cheap (no PIL/ffprobe);
 # enough to catch "wrote a fake foo.png that's actually an error log".
@@ -364,6 +401,41 @@ _MAGIC_PREFIXES: dict[str, tuple[bytes, ...]] = {
 }
 
 
+# Specific kinds: exact signatures (a "png" must be a PNG, not any image).
+_PNG_SIG = b"\x89PNG\r\n\x1a\n"
+_SPECIFIC_MAGIC: dict[str, tuple[bytes, ...]] = {
+    "png":  (_PNG_SIG,),
+    "jpg":  (b"\xff\xd8\xff",),
+    "jpeg": (b"\xff\xd8\xff",),
+    "gif":  (b"GIF87a", b"GIF89a"),
+    "bmp":  (b"BM",),
+    "tif":  (b"II*\x00", b"MM\x00*"),
+    "tiff": (b"II*\x00", b"MM\x00*"),
+    "webm": (b"\x1aE\xdf\xa3",),
+    "mkv":  (b"\x1aE\xdf\xa3",),
+    "mp3":  (b"ID3", b"\xff\xfb", b"\xff\xf3", b"\xff\xf2"),
+    "flac": (b"fLaC",),
+    "ogg":  (b"OggS",),
+}
+
+
+def _head_matches(norm: str, head: bytes) -> bool:
+    """True when ``head`` (first 16 bytes) looks like the declared kind."""
+    if norm == "webp":
+        return head[:4] == b"RIFF" and head[8:12] == b"WEBP"
+    if norm == "wav":
+        return head[:4] == b"RIFF" and head[8:12] == b"WAVE"
+    if norm in ("mp4", "mov"):
+        return head[4:8] == b"ftyp"
+    prefixes = _SPECIFIC_MAGIC.get(norm) or _MAGIC_PREFIXES.get(norm) or ()
+    return any(head.startswith(prefix) for prefix in prefixes)
+
+
+def _has_signature(norm: str) -> bool:
+    return (norm in ("webp", "wav", "mp4", "mov")
+            or norm in _SPECIFIC_MAGIC or norm in _MAGIC_PREFIXES)
+
+
 def output_matches_declared_type(
     out_dir: str,
     out_files: list[dict],
@@ -388,7 +460,7 @@ def output_matches_declared_type(
     if not out_files:
         return False, "no output files produced"
 
-    norm = (expected_output_type or "").strip().lower()
+    norm = _normalise_output_type(expected_output_type)
     if norm in ("", "other", "any", "none"):
         return has_real_output(out_files), f"permissive gate (output_type={norm or 'unset'})"
 
@@ -410,8 +482,7 @@ def output_matches_declared_type(
         )
 
     # Layer 2: magic bytes (only when we have signatures for this type)
-    magic_prefixes = _MAGIC_PREFIXES.get(norm)
-    if not magic_prefixes:
+    if not _has_signature(norm):
         return True, f"{len(ext_candidates)} file(s) match output_type={norm} by extension"
 
     for f in ext_candidates:
@@ -421,7 +492,7 @@ def output_matches_declared_type(
                 head = fh.read(16)
         except OSError:
             continue
-        if any(head.startswith(prefix) for prefix in magic_prefixes):
+        if _head_matches(norm, head):
             return True, f"{f['name']} magic-byte match for output_type={norm}"
 
     return False, (

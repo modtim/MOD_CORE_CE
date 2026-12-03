@@ -3,7 +3,9 @@ package executor
 import (
 	"os"
 	"path/filepath"
+	"sync"
 
+	"github.com/modtim/MOD_CORE_CE/CORE/Worker/internal/transport"
 	"github.com/modtim/MOD_CORE_CE/CORE/Worker/internal/sockproxy"
 )
 
@@ -31,9 +33,87 @@ const dockerProxyModeTunableKey = "worker.docker_proxy_mode"
 // Whatever socket is mounted always lands on
 // sockproxy.DockerSocketDefault inside the task container, so the
 // docker CLI needs no --socket-url flag.
+// APP-HANDOFF-RUNTIME-113 [V:1.1.3] — the app-authored node's socket.
+//
+// An APP-AUTHORED node (the API stamped MOD_APP_AUTHORED_NODE into container_env
+// — a platform-reserved key a tenant cannot forge) NEVER gets the raw daemon
+// socket, whatever worker.docker_proxy_mode says: its bind is the policy proxy
+// in ENFORCE mode, so privileged=true / host-network / host-bind / cap-add
+// requests from customer-authored code answer 403 instead of reaching the
+// daemon. That is the "socket proxy enforce" half of the app hand-off profile;
+// the fleet default stays off (policy.go) so platform and ordinary tenant
+// nodes are byte-identical to today.
+//
+// The app proxy is a SEPARATE instance from the fleet's e.dockProxy on purpose:
+// reusing one instance would let an app node's enforce proxy silently change
+// what socket a LATER platform node is mounted with (or let a fleet "report"
+// proxy under-mount an app node). Two instances, two verdicts, neither leaks
+// into the other. Fail-closed as always: if the app proxy cannot start, an
+// app node gets NO socket at all — never a raw-socket fallback.
+var (
+	appProxyMu     sync.Mutex
+	appProxyServer *sockproxy.Server
+)
+
+// sockProxyModeFor is the pure socket-proxy decision: which proxy mode THIS
+// task's container gets, given the fleet-wide tunable value. An app-authored
+// node is ALWAYS "enforce" (never "off", never "report"); every other node
+// takes the fleet value verbatim. Split out so the branch is unit-testable
+// without a docker daemon, and read by the fleet path below so the log line
+// and the mount can never disagree.
+func sockProxyModeFor(payload transport.TaskPayload, fleet sockproxy.Mode) sockproxy.Mode {
+	if appAuthored(payload) {
+		return sockproxy.ModeEnforce
+	}
+	return fleet
+}
+
+// dockerSocketBindFor is the payload-aware socket decision the executor calls.
+func (e *Executor) dockerSocketBindFor(payload transport.TaskPayload) (bind string, ok bool) {
+	if appAuthored(payload) {
+		return e.appNodeSocketBind()
+	}
+	return e.dockerSocketBind()
+}
+
+// appNodeSocketBind mounts the ENFORCE-mode policy proxy for an app-authored
+// node, even while worker.docker_proxy_mode is off.
+func (e *Executor) appNodeSocketBind() (bind string, ok bool) {
+	appProxyMu.Lock()
+	defer appProxyMu.Unlock()
+	if appProxyServer != nil {
+		return appProxyServer.ListenPath() + ":" + sockproxy.DockerSocketDefault, true
+	}
+	daemon := sockproxy.DockerSocket(e.log)
+	if daemon == "" {
+		// No daemon socket on this box at all — same as off.
+		return "", false
+	}
+	dir, err := os.MkdirTemp("", "mod-appsockproxy-")
+	if err != nil {
+		e.log.Warn("app-node docker socket proxy: temp dir failed", "err", err)
+		return "", false
+	}
+	lp := filepath.Join(dir, "docker.sock")
+	s := sockproxy.New(lp, daemon, sockproxy.ModeEnforce, sockproxy.DefaultPolicy(),
+		e.log.With("component", "docker_socket_proxy", "app_node", "enforce"))
+	if err := s.Start(); err != nil {
+		os.RemoveAll(dir)
+		e.log.Error("app-node docker socket proxy failed to start; mounting no docker socket",
+			"err", err)
+		return "", false
+	}
+	appProxyServer = s
+	e.log.Info("app-node docker socket proxy started",
+		"mode", string(sockproxy.ModeEnforce), "socket", lp)
+	return lp + ":" + sockproxy.DockerSocketDefault, true
+}
+
+// dockerSocketBind is the FLEET decision: the raw daemon socket while
+// worker.docker_proxy_mode is off (today's default, byte-identical), the
+// policy proxy in the tunable's mode otherwise, and NO socket at all if the
+// proxy fails to start (fail closed, never a raw-socket fallback).
 func (e *Executor) dockerSocketBind() (bind string, ok bool) {
-	// The daemon socket is resolved (and logged once) per process; the
-	// mount point stays the Linux default on every platform.
 	daemon := sockproxy.DockerSocket(e.log)
 	if daemon == "" {
 		// No daemon socket on this box at all — same as off.

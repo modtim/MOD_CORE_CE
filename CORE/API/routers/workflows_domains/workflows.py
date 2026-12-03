@@ -4275,7 +4275,7 @@ def get_node_execution_status(
 
     from collections import defaultdict
     _agg = defaultdict(lambda: {"statuses": set(), "est": 0, "act": 0.0,
-                                "n": 0, "done": 0, "failed": 0})
+                                "n": 0, "done": 0, "failed": 0, "errors": []})
     for nr, graph_id in node_runs:
         a = _agg[graph_id]
         st = nr.status.value if nr.status else None
@@ -4288,6 +4288,8 @@ def get_node_execution_status(
             a["done"] += 1
         elif st in _FAIL:
             a["failed"] += 1
+            if getattr(nr, "error_message", None):
+                a["errors"].append(nr.error_message)
 
     node_eta_by_id = {}
     for graph_id, a in _agg.items():
@@ -4311,8 +4313,14 @@ def get_node_execution_status(
     # for nodes that haven't started yet (so the UI shows their ETA before
     # any cog has touched them).
     for graph_id, eta_data in node_eta_by_id.items():
+        # NB-NODE-FAILURE-ERROR-TEXT: a failed node's reason (NodeRun.error_message)
+        # reaches the response's `errors` list; sealed runs keep it hidden.
+        _nr_errs = [] if _redact_nodes else _agg[graph_id]["errors"]
         if graph_id in node_status_map:
             node_status_map[graph_id].update(eta_data)
+            for _e in _nr_errs:
+                if _e not in node_status_map[graph_id]["errors"]:
+                    node_status_map[graph_id]["errors"].append(_e)
         else:
             node_status_map[graph_id] = {
                 "node_id": graph_id,
@@ -4321,16 +4329,73 @@ def get_node_execution_status(
                 "completed_at": None,
                 "total_cost": 0,
                 "files_processed": 0,
-                "errors": [],
+                "errors": list(_nr_errs),
                 **eta_data,
             }
 
-    return {
+    # 12-02.NB-IMAGE-FANOUT-TERMINAL — make the BEST-EFFORT GPU-variant stages
+    # visible. A wizard build run finalises on the hero path, so the remaining
+    # accelerator variants keep running (or get marked skipped/failed-optional)
+    # AFTER the run is already COMPLETED; without this the UI showed a green
+    # run with nodes still "queued" and no explanation. Each optional stage
+    # carries `optional: true` in the persisted plan's node.data
+    # (node_builder/build_dag/generator.py OPTIONAL_NODE_DATA_KEY), so the
+    # per-node entries get an `optional` flag + a human `optional_note`, and
+    # the payload gains an `optional_variants` summary
+    # ({in_flight/skipped/failed_optional ids + the run's note}). Empty for
+    # every DAG without the marker — tenant workflows and hero-only builds
+    # return the exact same shape as before.
+    _optional_summary = None
+    try:
+        _plan_nodes = ((db_run.parameters or {}).get("execution_plan")
+                       or {}).get("nodes") or {}
+        _opt_ids = {
+            _nid for _nid, _nd in _plan_nodes.items()
+            if isinstance(_nd, dict)
+            and (_nd.get("data") or {}).get("optional") is True
+        }
+        if _opt_ids:
+            _outcome = (db_run.parameters or {}).get(
+                "optional_variant_outcome") or {}
+            _in_flight: list = []
+            _skipped: list = []
+            _failed_opt: list = []
+            for _gid, _eta in node_eta_by_id.items():
+                if _gid not in _opt_ids:
+                    continue
+                _st = (_eta or {}).get("node_run_status")
+                if _st in ("running",):
+                    _in_flight.append(_gid)
+                elif _st in ("failure",):
+                    _failed_opt.append(_gid)
+                elif _st in ("pending", "blocked"):
+                    _skipped.append(_gid)
+            for _gid in _opt_ids:
+                _entry = node_status_map.get(_gid)
+                if _entry is not None:
+                    _entry["optional"] = True
+            _optional_summary = {
+                "in_flight": _in_flight,
+                "skipped": _skipped,
+                "failed_optional": _failed_opt,
+                "note": _outcome.get("note") or (
+                    f"{len(_in_flight)} GPU-variant stage(s) still building in "
+                    "the background — they attach to the Node as they verify"
+                    if _in_flight else None
+                ),
+            }
+    except Exception:  # noqa: BLE001 — status visibility, never breaks the view
+        _optional_summary = None
+
+    _resp = {
         "workflow_run_id": run_id,
         "overall_status": db_run.status,
         "nodes": list(node_status_map.values()),
-        "total_files": len(cogs)
+        "total_files": len(cogs),
     }
+    if _optional_summary:
+        _resp["optional_variants"] = _optional_summary
+    return _resp
 
 @router.get("/{workflow_id:int}/runs-grid")
 def get_workflow_runs_grid(
@@ -4754,6 +4819,30 @@ def get_workflow_detailed_log(
     if db_run.started_at and db_run.completed_at:
         total_duration_s = (db_run.completed_at - db_run.started_at).total_seconds()
 
+    # LOGS-MODAL-NODE-OUTPUTS: visible workflow_node_outputs rows per node run,
+    # so the Logs modal lists what a node produced (e.g. response.json) even
+    # when the worker task carries no output_hashes. Sealed buyers get none.
+    node_outputs_by_nr = {}
+    if node_run_ids and not _log_redact:
+        for o in (db.query(models.WorkflowNodeOutput)
+                  .filter(models.WorkflowNodeOutput.workflow_run_id == run_id,
+                          models.WorkflowNodeOutput.node_run_id.in_(node_run_ids),
+                          models.WorkflowNodeOutput.is_visible.is_(True))
+                  .order_by(models.WorkflowNodeOutput.node_run_id,
+                            models.WorkflowNodeOutput.output_index,
+                            models.WorkflowNodeOutput.id).all()):
+            node_outputs_by_nr.setdefault(o.node_run_id, []).append({
+                "id": o.id,
+                "content_hash": o.content_hash,
+                "logical_name": o.logical_name,
+                "file_extension": o.file_extension,
+                "mime_type": o.mime_type,
+                "size_bytes": o.size_bytes,
+                "output_index": o.output_index,
+                "is_terminal": bool(o.is_terminal),
+                "output_type": o.output_type,
+            })
+
     # Build per-node detail
     nodes_result = []
     prev_completed_at = db_run.started_at
@@ -4769,6 +4858,7 @@ def get_workflow_detailed_log(
             "duration_s": None,
             "started_at": nr.started_at.isoformat() if nr and nr.started_at else None,
             "completed_at": nr.completed_at.isoformat() if nr and nr.completed_at else None,
+            "node_outputs": node_outputs_by_nr.get(nr.id, []) if nr else [],
         }
 
         # Calculate duration

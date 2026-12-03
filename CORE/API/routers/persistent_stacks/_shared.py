@@ -12,6 +12,7 @@ import hmac
 import inspect
 import os
 import re
+import secrets
 import threading
 import time
 import uuid
@@ -945,6 +946,62 @@ def _reachable_service_names(stack: "models.PersistentStack") -> list:
             if _service_wants_mesh(s, name=n, top_xmod=_top_xmod)]
 
 
+UNROUTABLE_ENDPOINT_WARNING = (
+    "stack will not be reachable through MOD: declare x-mod.host_ports "
+    "or enable the mesh relay")
+
+
+def _unroutable_endpoint_services(stack: "models.PersistentStack") -> list:
+    """Services that declare an endpoint (`x-mod.ports` / `ports` / `expose` / the
+    ingress front door) but yield NO routable one: no `x-mod.host_ports` entry for
+    them, no `HOST:CONTAINER` per-service mapping, and no minted mesh identity.
+    Such a stack deploys "successfully" and then answers 503/502 to every
+    stack-call; this is the plain-words detector for that silent failure."""
+    spec = stack.compose_spec or {}
+    top = spec.get("x-mod") if isinstance(spec.get("x-mod"), dict) else {}
+    hp = [e for e in (top.get("host_ports") or []) if isinstance(e, dict)]
+    mesh = stack.mesh_endpoints if isinstance(stack.mesh_endpoints, dict) else {}
+    bad = []
+    # `x-mod.ports: [8000]` names no service (stack 34): it then applies to all.
+    anon_ports = any(not isinstance(p, dict) for p in (top.get("ports") or []))
+    for name, svc in (spec.get("services") or {}).items():
+        if not (anon_ports or _declares_an_endpoint(svc, name=name, top_xmod=top)):
+            continue
+        if any(e.get("service") in (name, None) for e in hp):
+            continue
+        ports = svc.get("ports") if isinstance(svc, dict) else None
+        if any(isinstance(p, (str, int)) and ":" in str(p)
+               or isinstance(p, dict) and p.get("published") for p in (ports or [])):
+            continue
+        ent = mesh.get(name)
+        if isinstance(ent, dict) and ent.get("anchors"):
+            continue
+        bad.append(name)
+    return bad
+
+
+def _record_endpoint_warning(stack: "models.PersistentStack") -> Optional[str]:
+    """Stamp (or clear) `storage_refs["endpoint_warning"]` on the stack record and
+    log it. Returns the warning text, or None when every declared endpoint is
+    routable. Never raises, never blocks a deploy."""
+    try:
+        bad = _unroutable_endpoint_services(stack)
+        refs = dict(stack.storage_refs) if isinstance(stack.storage_refs, dict) else {}
+        if not bad:
+            if "endpoint_warning" in refs:
+                refs.pop("endpoint_warning")
+                stack.storage_refs = refs or None
+            return None
+        text = f"{UNROUTABLE_ENDPOINT_WARNING} (services: {', '.join(sorted(bad))})"
+        refs["endpoint_warning"] = text
+        stack.storage_refs = refs
+        logger.warning("stack %s deploy: %s", getattr(stack, "id", None), text)
+        return text
+    except Exception:  # noqa: BLE001 — a warning must never fail a deploy
+        logger.debug("endpoint warning check failed", exc_info=True)
+        return None
+
+
 def _resolve_stack_secrets(stack: "models.PersistentStack",
                            db: Optional[Session] = None,
                            user=None) -> dict:
@@ -1076,6 +1133,45 @@ def _resolve_stack_secrets(stack: "models.PersistentStack",
         if resolved:
             out[svc] = resolved
     return out
+
+
+def _model_auth_env(stack: "models.PersistentStack",
+                    db: Optional[Session] = None) -> dict:
+    """BUILD-MODEL-ENDPOINT-AUTH-113 — {service: {ENV: key}} for the services that
+    declare `x-mod.model_auth: true`, or {} when none do (byte-identical deploy).
+
+    The key is the stack's OWN vault value (`tenants/<tid>/stacks/<name>/vars/
+    MODEL_API_KEY`), generated on first deploy and stored there; a stack that
+    promises a key but whose Vault cannot hold one fails the deploy closed
+    (502) rather than starting with no auth — the same posture as a declared
+    `x-mod.secrets` ref that resolves to nothing. Tenant-pinned by construction:
+    the path is built off the stack row's own `tenant_id`/`name`.
+    """
+    from services import model_endpoint_auth as _mae
+    try:
+        return _mae.resolve_model_auth(stack)
+    except _mae.ModelAuthError as e:
+        raise HTTPException(
+            status_code=502,
+            detail=f"model auth could not be provisioned: {e}") from e
+
+
+def _merge_model_auth_env(spec: dict, model_env: Optional[dict]) -> None:
+    """Inject the model key env on the worker-bound spec (LAST-writer like the
+    `x-mod.secrets` injection above, so an authored env of the same name is
+    overwritten by the vault value — the vault is the source of truth)."""
+    for svc_name, envmap in (model_env or {}).items():
+        svc = (spec.get("services") or {}).get(svc_name)
+        if not (isinstance(svc, dict) and envmap):
+            continue
+        env = svc.get("environment")
+        if isinstance(env, list):
+            env.extend(f"{k}={v}" for k, v in envmap.items())
+        else:
+            if not isinstance(env, dict):
+                env = {}
+                svc["environment"] = env
+            env.update(envmap)
 
 
 def _mesh_name_prefix(stack: "models.PersistentStack") -> str:
@@ -1836,6 +1932,15 @@ def _compose_yaml_with_vars(stack: models.PersistentStack, authkey_for=None,
     # has no size cap by default). Stamped at dispatch, not in `definitions()`,
     # so the size policy always matches the current platform settings.
     _stamp_container_logging(spec, _container_logging_policy(db))
+    # BUILD-MODEL-ENDPOINT-AUTH-113 — a service that opts in (`x-mod.model_auth:
+    # true`) gets the stack's OWN generated model key injected as the engine's
+    # native env var (llama.cpp `LLAMA_API_KEY`, vLLM `VLLM_API_KEY`, TEI
+    # `API_KEY`) on the WORKER-bound copy ONLY — the stored `compose_spec` keeps
+    # just the flag, so the key never lands in a compose snapshot, a revision,
+    # an ApiTaskQueue payload or a `ps` (no CLI value). Same channel as
+    # `x-mod.secrets` above; the proxy side (services/tenant_llm_api.py) reads
+    # the SAME vault value and sends `Authorization: Bearer <key>`.
+    _merge_model_auth_env(spec, _model_auth_env(stack, db))
     ha = getattr(stack, "ha_class", None)
     if ha:
         for svc in (spec.get("services") or {}).values():
@@ -3440,6 +3545,27 @@ def _validate_compose(spec, *, is_admin: bool = True,
                                 detail=f"service {name!r}: x-mod.reachable must be a boolean")
         if isinstance(xmod, dict) and "secrets" in xmod:
             _validate_secrets_block(name, xmod["secrets"], secret_prefix)
+        # BUILD-MODEL-ENDPOINT-AUTH-113 — the model-key opt-in is a strict
+        # boolean: `x-mod.model_auth: true` means "this stack REQUIRES a key and
+        # MOD provisions it"; anything else is an author typo, refused at create
+        # (422) rather than silently ignored at deploy.
+        if isinstance(xmod, dict) and "model_auth" in xmod \
+                and not isinstance(xmod["model_auth"], bool):
+            raise HTTPException(
+                status_code=422,
+                detail=f"service {name!r}: x-mod.model_auth must be a boolean")
+        # F-3: refuse an opt-in whose engine we cannot actually protect. Guessing
+        # `_DEFAULT_ENV` on a custom OpenAI-compatible server leaves its port
+        # serving without the key while MOD believes auth is enabled.
+        if isinstance(xmod, dict) and xmod.get("model_auth") is True:
+            from services import model_endpoint_auth as _mae
+            _svc = services.get(name) or {}
+            if not _mae.engine_auth_supported(_svc):
+                raise HTTPException(
+                    status_code=422,
+                    detail=(f"service {name!r}: x-mod.model_auth is only "
+                            "supported for a recognised llama.cpp, vLLM or "
+                            "TEI engine image/command"))
         if isinstance(xmod, dict) and "tls" in xmod:
             _validate_tls_block(name, xmod["tls"])
     # FX.80 p4b — shared model-cache host paths must be read-only in a
@@ -3447,6 +3573,26 @@ def _validate_compose(spec, *, is_admin: bool = True,
     # structurally-broken spec still 422s on its real problem first, and so
     # warn mode never blocks the other checks.
     _model_cache_ro_check(spec, tenant_id=tenant_id, db=db)
+    _host_port_publish_check(spec, is_admin=is_admin,
+                             trust_admin_ack=trust_admin_ack,
+                             tenant_id=tenant_id, db=db)
+
+
+def _host_port_publish_check(spec, *, is_admin, trust_admin_ack,
+                             tenant_id=_TENANT_UNKNOWN, db=None) -> None:
+    """Stacks never publish host ports unless a platform admin acknowledged
+    the service AND stacks.allow_host_ports is on (platform-tenant stacks need
+    only the acknowledgement). Internal platform renderers that do not name an
+    owning tenant, and system stacks (tenant None), are exempt — same rule as
+    the model-cache check."""
+    if tenant_id is _TENANT_UNKNOWN or tenant_id is None:
+        return
+    from services import stack_host_port_policy as _hpp
+    bad = _hpp.unapproved_publishers(
+        spec, tenant_id=int(tenant_id), db=db,
+        ack_trusted=bool(is_admin or trust_admin_ack))
+    if bad:
+        raise HTTPException(status_code=422, detail=_hpp.refusal_detail(bad))
 
 
 

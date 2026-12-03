@@ -391,6 +391,61 @@ def _worker_host(stack: models.PersistentStack) -> str:
     return worker
 
 
+_LAN_DIAL_ZONES = (None, "", "local")  # same-site workers only; never "public"/cloud/other sites
+
+
+def is_embedded_worker(stack: Optional[models.PersistentStack]) -> bool:
+    """True when the stack runs on the manager-embedded worker (or none is
+    recorded yet): its published host port is on the docker host the API dials."""
+    worker = getattr(stack, "target_worker", None)
+    return not worker or worker in _EMBEDDED_WORKER_NAMES
+
+
+def worker_lan_address(stack: Optional[models.PersistentStack], db) -> Optional[str]:
+    """The dialable SAME-SITE LAN address of the stack's REMOTE worker, or None.
+
+    1.1.3 STACK-REMOTE-WORKER-ROUTABLE (option B, LAN dial). Read ONLY from what
+    the worker reports on its heartbeat (`hardware_specs["advertise_address"]`:
+    per advertise.go the source address the kernel uses to reach the manager,
+    i.e. a LAN worker's LAN IP) — never the worker hostname (the API cannot
+    resolve it) and never a guess. Refused (None) when: the stack is on the
+    embedded worker, there is no worker row, the worker's `network_zone` is not
+    `local` (a worker marked remote/public/another site is never dialed
+    directly), or the reported address is not a private LAN IPv4/IPv6 address
+    (loopback, link-local, public and tailnet/CGNAT addresses are all refused).
+    """
+    if stack is None or db is None or is_embedded_worker(stack):
+        return None
+    try:
+        row = (db.query(models.WorkerLicense)
+               .filter(models.WorkerLicense.worker_name == stack.target_worker).first())
+    except Exception:  # noqa: BLE001 — no worker row means no LAN path
+        return None
+    if row is None or (row.network_zone or "") not in _LAN_DIAL_ZONES:
+        return None
+    specs = row.hardware_specs if isinstance(row.hardware_specs, dict) else {}
+    raw = str(specs.get("advertise_address") or "").strip()
+    try:
+        ip = ipaddress.ip_address(raw)
+    except ValueError:
+        return None
+    if (ip.is_loopback or ip.is_link_local or ip.is_unspecified
+            or ip.is_multicast or not ip.is_private):
+        return None
+    return f"[{ip}]" if ip.version == 6 else str(ip)
+
+
+def lan_upstream_base(stack: Optional[models.PersistentStack], service: Optional[str],
+                      target_port: Optional[int], db) -> Optional[str]:
+    """``http://<worker LAN ip>:<published host port>`` for a stack on a remote
+    same-site worker, or None when any piece is missing."""
+    host_port = _published_host_port(stack, service, target_port) if stack else None
+    if host_port is None:
+        return None
+    ip = worker_lan_address(stack, db)
+    return f"http://{ip}:{host_port}" if ip else None
+
+
 def _target_service_unhealthy(stack: Optional[models.PersistentStack],
                               service: Optional[str]) -> bool:
     """True when the stack's health record says THIS service is currently bad.
@@ -900,6 +955,65 @@ def app_forward_auth_config(app: models.App) -> Optional[dict]:
     return app_forward_auth.config_for(app)
 
 
+# APP-ROUTE-RETARGET-113 — upstream map (app id -> upstream) the LAST successful
+# caddy-front push carried, per process. The retarget sweep compares the DB-derived
+# map against it, so ANY drift (a redeploy path that never fired the ingest
+# trigger, a stack observed running again, a failed/transient push) is re-pointed
+# within one sweep tick instead of waiting for the hourly full reconcile.
+_last_applied_upstreams: Optional[Dict[int, Optional[str]]] = None
+RETARGET_SWEEP_SECONDS = 60
+
+
+def _note_applied_upstreams(db, upstreams: Dict[int, Optional[str]]) -> None:
+    """Record what was just pushed and audit every route whose upstream moved
+    since the previous push (best effort, never raises)."""
+    global _last_applied_upstreams
+    prev = _last_applied_upstreams
+    _last_applied_upstreams = dict(upstreams)
+    if prev is None:
+        return
+    try:
+        for app_id, new in upstreams.items():
+            if app_id not in prev or prev[app_id] == new:
+                continue
+            app = db.get(models.App, app_id)
+            if app is None:
+                continue
+            _audit_app_event(db, app, "app.route_retargeted",
+                             {"app_id": app_id, "hostname": app.hostname,
+                              "old_upstream": prev[app_id], "new_upstream": new})
+    except Exception as e:  # noqa: BLE001
+        logger.warning("app-route retarget audit failed: %s", e)
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def retarget_sweep(db) -> dict:
+    """Cheap drift check: re-resolve every upstream from the DB and run a full
+    reconcile only when it differs from the last successfully pushed map (or
+    nothing has been pushed by this process yet). Never raises."""
+    try:
+        _register_settings()
+        if not routing_enabled(db=db):
+            return {"checked": False, "skipped": "disabled"}
+        rows = _active_apps_with_targets(db)
+        current = {i: u for (i, _h, u, _f) in rows}
+        db.commit()
+        if _last_applied_upstreams is not None and current == _last_applied_upstreams:
+            return {"checked": True, "drift": False}
+        res = reconcile(db)
+        return {"checked": True, "drift": True, **res}
+    except Exception as e:  # noqa: BLE001
+        logger.warning("app-route retarget sweep failed: %s", e)
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        return {"checked": False, "error": str(e)}
+
+
 def reconcile(db) -> dict:
     """Idempotent full-replace of the app sites on caddy-front from the DB.
 
@@ -946,6 +1060,7 @@ def reconcile(db) -> dict:
         full = build_full_caddyfile(app_sites)  # ValueError if base missing
         applied = True
         apply_config(full)
+        _note_applied_upstreams(db, upstreams)
     except HTTPException as e:
         # A rejected config keeps the running one live — log, don't crash the
         # loop. The next pass retries.
@@ -999,6 +1114,25 @@ def start_reconcile_job() -> None:
         finally:
             db.close()
 
+    def _retarget_tick() -> None:
+        from database import SessionLocal
+        db = SessionLocal()
+        try:
+            retarget_sweep(db)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("app-route retarget tick failed: %s", e)
+        finally:
+            db.close()
+
+    _scheduler.add_job(
+        _retarget_tick,
+        IntervalTrigger(seconds=RETARGET_SWEEP_SECONDS),
+        id="app_route_retarget_sweep",
+        name="App route retarget sweep (APP-ROUTE-RETARGET-113)",
+        replace_existing=True,
+        max_instances=1,
+        coalesce=True,
+    )
     _scheduler.add_job(
         _tick,
         IntervalTrigger(hours=1),

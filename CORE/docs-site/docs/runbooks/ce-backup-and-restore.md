@@ -12,7 +12,7 @@ Last reviewed: 2026-10-25
 A Community Edition install is one directory (the **checkout root** of the CE
 tree — the extract ships no `open-core/` directory; `docker-compose.yml` and
 `.env` sit at that root), one `.env`,
-the named volumes the compose file declares, and two host ciphertext
+the named volumes the compose file declares, and three host ciphertext
 directories. If you lose the box —
 dead hardware, a disk you cannot recover, a machine you are about to replace —
 everything the tenants built is gone unless you took these pieces. This runbook
@@ -31,7 +31,7 @@ container stdout logs (see [Container log rotation](/runbooks/container-log-rota
 | Keycloak database | volume `keycloak_db_data`, mounted by service `keycloak-db` at `/var/lib/postgresql/data` | `pg_dump -Fc` against `keycloak-db` |
 | Stored files and artifacts | host dir `${VERSITYGW_CIPHER_PATH:-/var/lib/mod/versitygw-ciphertext}/<tenant slug>` (the slug is `CE_TENANT_SLUG`, default `t1`), bound into `versitygw` at `/ciphertext-raw`; the store's `/data` is a gocryptfs mount inside the container | `sudo cp -a` the dir (it is root-owned `0700` after first start — the copy needs `sudo`) — it is a plain host directory, not a volume |
 | versitygw IAM store | volume `versitygw-iam`, mounted by `versitygw` at `/iam` | volume tar, same way |
-| Knowledge Base vectors | volume `qdrant-user-data`, mounted by `qdrant-user` at `/qdrant/storage` | volume tar, same way (stop `qdrant-user` first for a consistent copy, then start it again). The Knowledge Base can also be rebuilt by re-uploading the documents |
+| Knowledge Base vectors | host dir `${QDRANT_CIPHER_PATH:-/var/lib/mod/qdrant-ciphertext}/data` (fixed `data` leaf, no tenant slug), bound into `qdrant-user` at `/ciphertext-raw`; the store's `/qdrant/storage` is a gocryptfs mount inside the container | `sudo cp -a` the dir (it is root-owned `0700` after first start — the copy needs `sudo`) — it is a plain host directory, not a volume (stop `qdrant-user` first for a consistent copy, then start it again). The Knowledge Base can also be rebuilt by re-uploading the documents |
 | OpenBao secret state | volume `openbao-data`, mounted by `openbao` at `/openbao/data` (single-node `raft` storage; the state dir is `/openbao/data/raft`) | volume tar — but the authoritative copy is the **raft snapshot** `vault-raft.snapshot`, written by `backup.sh` with `bao operator raft snapshot save`; prefer it over the raw volume tar |
 | OpenBao unseal key + init marker | volume `openbao-init-state`, mounted rw by `openbao-init` at `/state`, read-only by `api` and `mod-worker` at `/run/openbao` | volume tar |
 | OpenBao break-glass pair | volume `openbao-breakglass` (its entry in the compose top-level `volumes:` block), mounted only into `openbao-init` at `/breakglass`; holds the break-glass AppRole pair that the policy-upgrade branch of `first-run-openbao-init.sh` uses | volume tar, moved into the **secrets** archive with `openbao-init-state` |
@@ -133,7 +133,7 @@ the `docker run` steps fail, because Docker tries to pull it.
 # install directory is called. If you ran compose with -p <name> or set
 # COMPOSE_PROJECT_NAME in .env, use that name.
 PREFIX=mod-core-ce
-for vol in versitygw-iam qdrant-user-data openbao-data openbao-init-state openbao-breakglass openbao-audit mod_worker_outbox mod_worker_stacks; do
+for vol in versitygw-iam openbao-data openbao-init-state openbao-breakglass openbao-audit mod_worker_outbox mod_worker_stacks; do
   docker run --rm -v "${PREFIX}_${vol}":/data -v "<backup-dir>/data":/backup alpine \
     tar czf "/backup/${vol}.tar.gz" -C /data .
 done
@@ -176,11 +176,16 @@ BASE="$(grep -sE '^VERSITYGW_CIPHER_PATH=' .env | cut -d= -f2-)"
 BASE="${BASE:-/var/lib/mod/versitygw-ciphertext}"
 SLUG="$(grep -sE '^CE_TENANT_SLUG=' .env | cut -d= -f2-)"
 CIPHER_DIR="$BASE/${SLUG:-t1}"
+QBASE="$(grep -sE '^QDRANT_CIPHER_PATH=' .env | cut -d= -f2-)"
+QBASE="${QBASE:-/var/lib/mod/qdrant-ciphertext}"
+QDRANT_DIR="$QBASE/data"
 mkdir -p "<backup-dir>/data/ciphertext" "<backup-dir>/secrets"
-# The cipher dir is 0700 root-owned and the passfile lives under /var/lib/mod (beside the cipher dirs)
-# at 0600 root, so both copies need sudo (the compose commands above must NOT
-# get sudo).
+# The cipher dirs are 0700 root-owned and the passfile lives under /var/lib/mod (beside the cipher dirs)
+# at 0600 root, so the copies need sudo (the compose commands above must NOT
+# get sudo). The Knowledge Base vectors are a cipher dir too now (qdrant-enc), so copy
+# it the same way; the Valkey cipher dir is NOT copied (it rebuilds).
 sudo cp -a "$CIPHER_DIR" "<backup-dir>/data/ciphertext/versitygw-<tenant>"
+sudo cp -a "$QDRANT_DIR" "<backup-dir>/data/ciphertext/qdrant"
 sudo cp -a /var/lib/mod/gocryptfs-pass "<backup-dir>/data/ciphertext/gocryptfs-pass"
 ```
 
@@ -307,10 +312,10 @@ data was created with and remove the other.
 4. The volume tars you made go into volumes that do not exist yet on this box —
    `docker run -v <name>:/data` creates a missing named volume, so the loops
    below both create and fill each one. Do this before any service that
-   mounts them has started, in this order: `versitygw-iam`, `qdrant-user-data`, `openbao-data`,
+   mounts them has started, in this order: `versitygw-iam`, `openbao-data`,
    `openbao-audit`, `openbao-init-state`, `openbao-breakglass`,
-   `mod_worker_outbox`, `mod_worker_stacks`, then the profile volumes if you archived them. The stored files are not a volume:
-   unpack the ciphertext dir into the host path the compose binds, and put the
+   `mod_worker_outbox`, `mod_worker_stacks`, then the profile volumes if you archived them. The stored files and the Knowledge Base vectors are not volumes:
+   unpack the ciphertext dirs into the host paths the compose binds, and put the
    passphrase file back at `/var/lib/mod/gocryptfs-pass` (mode `0600`, owner
    root) **before** any store starts — the image entrypoint refuses to mount
    without it. Then run `scripts/first-run-sidecar.sh` (it copies it to
@@ -318,15 +323,16 @@ data was created with and remove the other.
    `scripts/recover-after-reboot.sh` does that copy by itself. Both of those
    host paths are root-owned (`0700` dir, `0600` file), so do them with
    `sudo`. Put the passphrase file back first. Then unpack the ciphertext into the new
-   box's versitygw tenant cipher dir **before** you run
+   box's versitygw tenant cipher dir **and** the Knowledge Base cipher dir
+   (`${QDRANT_CIPHER_PATH:-/var/lib/mod/qdrant-ciphertext}/data`) **before** you run
    `scripts/first-run-sidecar.sh`: the script creates any cipher dir that is missing,
-   and the `cp -a` below would then nest the copy inside the empty dir. Only that dir
-   is restored. The Valkey `data` dir
+   and the `cp -a` below would then nest the copy inside the empty dir. Only those two
+   dirs are restored. The Valkey `data` dir
    (`${VALKEY_CIPHER_PATH:-/var/lib/mod/valkey-ciphertext}/data`) is not in the backup
    (it is cache, see the backup table): its store starts empty and rebuilds. Without the
    passphrase file the script refuses to run over existing ciphertext. The script
    refuses to write any key while encrypted data is there. It prints
-   `the encrypted data already exists ($CIPHER_DIR or $VALKEY_CIPHER_DIR) but its key file is missing: expected /var/lib/mod/gocryptfs-pass (or the copy /run/secrets/gocryptfs-pass). Restore that passphrase file from your backup (mode 0600, root-owned) and run this script again. Do NOT generate a new one: a new passphrase would make the existing encrypted data unreadable forever. Nothing was created or changed.`
+   `the encrypted data already exists ($CIPHER_DIR, $VALKEY_CIPHER_DIR or $QDRANT_CIPHER_DIR) but its key file is missing: expected /var/lib/mod/gocryptfs-pass (or the copy /run/secrets/gocryptfs-pass). Restore that passphrase file from your backup (mode 0600, root-owned) and run this script again. Do NOT generate a new one: a new passphrase would make the existing encrypted data unreadable forever. Nothing was created or changed.`
    and changes nothing. Do not unpack into a dir that already holds a store.
 
    Keep a second copy of the backup off the box before you restore. Then check

@@ -39,6 +39,69 @@ domains.
 Defaults today: every `egress.*` switch above defaults to `true` (flow
 allowed); `egress.sealed_mode` defaults to `false`.
 
+## What MOD keeps locally: model traffic is logged
+
+Everything that goes through MOD stays in MOD's own database — and that includes
+the model traffic itself. Every call you make to a model through MOD
+(`POST /v1/llm/chat/completions`, including `stream: true`, plus
+`POST /v1/llm/embeddings` and `POST /v1/llm/rerank`) is recorded: the request
+you sent and the reply the model gave, attributed to your tenant, the user
+who made the call, the app and the API key it was made with, and the stack
+that served it. This is not optional and there is no setting to
+turn it off — it is the same posture as the audit trail: if it went through
+MOD, MOD has a record of it.
+
+How it is protected: the stored prompt and reply are encrypted at rest
+(AES-256-GCM, keyed per tenant with a data key that is itself wrapped by the
+platform key; no key material is stored in the row, in a log or in an error
+message), and every row joins a tamper-evident HMAC chain so an edited or
+removed record is detectable
+(`GET /v1/tenant/llm-usage/conversations/verify`, tenant admin). The check
+covers the metadata and the body hashes; a tampered ciphertext is not listed in
+its breaks but shows up when the row is read, as `bodies_readable: false`.
+
+Who can read it: the tenant admin can always list the metadata (time, model,
+user, token counts, status, hashes) with
+`GET /v1/tenant/llm-usage/conversations`, newest-first and paged with a
+cursor, and it only ever returns your own tenant's rows. The prompt and reply
+text is different: being the tenant admin is not enough. Reading it needs the
+`read_conversation_bodies` capability, which a tenant admin grants to named
+accounts (`POST /v1/tenant/llm-usage/conversations/readers`; nobody holds it by
+default, not even the Admin role, and the named reader must itself be a tenant
+admin of the organization), plus a written `reason` of at least 8 characters on every read
+(`GET /v1/tenant/llm-usage/conversations/{conversation_id}/bodies?reason=...`,
+or `include_bodies=true&reason=...` on the list, or `.../export?reason=...`).
+Every read, and every refused attempt, writes a tamper-evident audit row with
+who asked, what and why. A platform admin does not get another tenant's text.
+The API key is shown as a redacted label, never as key material, and an image
+you sent is stored as its size and hash rather than the image itself.
+
+How long it is kept: the `llm.conversation_retention_days` setting
+(platform setting, group `llm`, default 365 days, minimum 30 — it cannot be
+set to 0). Past the window a record is expired: the stored prompt and reply
+text is erased (the hashes, token counts and other metadata stay), and after a
+second window (`llm.conversation_purge_after_days`, default 30) the remaining
+row is reduced to a metadata-only placeholder so the tamper-evident chain stays
+valid. A compliance or legal hold can refuse that erasure, and a
+platform admin can erase every record for a user or tenant on request
+(`POST /v1/tenant/llm-usage/conversations/erase`). Obvious secrets in the
+stored text (API keys, bearer tokens, passwords, private key blocks) are masked
+before storing when `llm.conversation_redact_secrets` is on (default); this is
+best-effort pattern matching and cannot catch every secret. A very large request or reply is stored up to
+`llm.conversation_max_stored_bytes` (default 64 KB) with a `truncated` flag
+plus the hash and byte size of the full payload, so the record always says
+what it left out.
+
+These protections are designed to support FedRAMP, CMMC, HIPAA, ITAR and
+TPN-style requirements for handling sensitive conversation data. MOD is not
+certified against any of them; meeting a framework is a property of your whole
+deployment and its audit, not of one log.
+
+```
+curl -s "$BASE/tenant/llm-usage/conversations?days=30&limit=20" \
+  -H "Authorization: Bearer $MOD_TOKEN"
+```
+
 ## Telemetry, usage stats and update checks
 
 MOD Community Edition sends no usage statistics, no scheduling metrics and

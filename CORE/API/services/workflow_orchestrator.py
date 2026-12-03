@@ -378,6 +378,18 @@ def _apply_run_extra_variables(node_data: dict, run_extra: dict, per_node_inputs
     # unless the node declares NO names at all, where the fallback applies
     # every non-reserved run-level var (it has nothing to match against).
     fallback = not declared
+    # 12-01.EXPORT-NODE-RUNVARS-GRANT (1.1.3) — the MOD-authored export kinds
+    # (EXPORT_CLIENT_NODE_KINDS) take NO user variables: their platform seed
+    # declares `configuration_schema = {"extra_variables": "NONE"}`. The
+    # declares-nothing fallback used to spray every run-level var into them
+    # (a run POST carrying {"text_content": ...} put TEXT_CONTENT into the
+    # export node's env), and _trusted_copy_env_is_safe then refused the
+    # tenant copy's token grant (the container landed on the default-deny
+    # network with no MOD_TASK_TOKEN_URL -> 401 on create-output-folder).
+    # Fail-safe direction: spoofing node_kind here only WITHHOLDS run-level
+    # vars (per-node inputs below are still unconditional).
+    if (node_data.get("node_kind") or "") in EXPORT_CLIENT_NODE_KINDS:
+        fallback = False
     for k, v in run_extra.items():
         if v is None:
             continue
@@ -1466,6 +1478,10 @@ RESERVED_CONTAINER_ENV_KEYS = frozenset({
     # gate writes AFTER this scrub — a tenant-authored graph_json must not be
     # able to claim it (and it can only ever RESTRICT a container).
     "MOD_GOV_UNDECLARED_INTERNAL_ONLY",
+    # APP-HANDOFF-RUNTIME-113 [V:1.1.3]: the app-authored-node stamp the
+    # enqueue choke point writes AFTER this scrub, so a tenant-authored
+    # graph_json cannot claim (or shed) the hardened-profile marker.
+    "MOD_APP_AUTHORED_NODE",
     # B108: MOD_NEEDS_API_TOKEN promotes the container to the main platform
     # network; MOD_TASK_NONCE is the worker-vended nonce. Tenants must not
     # self-promote or forge platform tokens.
@@ -1874,7 +1890,14 @@ def _client_grant_allowed(
         return False
     from utils.registries import platform_image
     expected_repo = _image_repository(platform_image(expected_bare))
-    actual_repo = _image_repository(nd.executable_path or "")
+    # 12-01.OUTPUT-FOLDER-401 — the platform seed (and every tenant copy of it)
+    # stores the BARE ref ("return-export:latest"); qualify it the same way the
+    # expected side is qualified, or a registry-qualified install (Harbor / CE)
+    # never matches and the copy lands on the default-deny network with no run
+    # token (create-output-folder -> 401). platform_image() leaves already-
+    # qualified refs untouched, so a foreign registry/project still mismatches.
+    actual_ref = (nd.executable_path or "").strip()
+    actual_repo = _image_repository(platform_image(actual_ref)) if actual_ref else ""
     if not actual_repo:
         return False
     if actual_repo != expected_repo:
@@ -2642,7 +2665,10 @@ def _resolve_node_def_for_routing(db, node_data, node_kind, tenant_id):
     rows = db.query(_ND).filter(
         _ND.node_kind == node_kind,
         _ND.deleted_at.is_(None),
-        _ND.tenant_id.is_(None) | (_ND.tenant_id == tenant_id),
+        # F-3 (review 1.1.3): a PRIVATE (user_id set) row is that user's draft,
+        # not the tenant's; it must never decide routing for tenant workflows.
+        _ND.tenant_id.is_(None) | (
+            (_ND.tenant_id == tenant_id) & _ND.user_id.is_(None)),
     ).all()
     if not rows:
         # Preserve the previous behaviour when nothing visible matched.
@@ -2651,7 +2677,8 @@ def _resolve_node_def_for_routing(db, node_data, node_kind, tenant_id):
     return rows[0]
 
 
-def _check_removed_node_definitions(db, nodes_list: list) -> None:
+def _check_removed_node_definitions(db, nodes_list: list, tenant_id=None,
+                                    only_app_disabled: bool = False) -> None:
     """Q15 (2026-10-03) — fail LOUDLY if a node in the plan was soft-deleted.
 
     The ``with_loader_criteria`` filter in ``database.py`` makes a soft-deleted
@@ -2664,25 +2691,68 @@ def _check_removed_node_definitions(db, nodes_list: list) -> None:
 
     Raises ValueError when at least one referenced node definition is
     soft-deleted. No-op otherwise (unknown / still-live nodes pass through).
+
+    12-01.APP-HANDOFF-REVOKE [V:1.1.3] (F) — a node SOFT-DISABLED by an App
+    revoke (services.app_key_scope.disable_app_nodes stamps the reserved
+    ``custom_metadata["disabled_by_app_id"]`` cause key next to the tombstone)
+    gets its OWN plain sentence naming the cause, so the run fails with
+    "Node <name> was disabled because the app that created it was revoked"
+    instead of the generic "removed from MOD" wording. Same lookup, same
+    choke point: this runs in _start_workflow BEFORE any task is enqueued, so
+    the run terminalizes FAILED with that sentence in error_message and no
+    worker ever sees the disabled node.
+
+    ``tenant_id`` (review m6) scopes the include_deleted lookup to that
+    tenant's rows plus system rows (tenant_id IS NULL), so a graph naming
+    ANOTHER tenant's soft-deleted node id learns nothing (it is treated as
+    unknown, exactly like a missing id). ``only_app_disabled`` (mid-graph
+    dispatch, review M3) reports only nodes tombstoned by an App revoke.
     """
     from models import NodeDefinition
+    from sqlalchemy import or_
+    from services.app_key_scope import NODE_APP_DISABLED_BY_KEY
 
     removed = set()
+    app_disabled = set()
     for node in nodes_list:
         nd_id = (node.get("data") or {}).get("nodeDefinitionId")
         if not nd_id:
             continue
-        row = (
+        q = (
             db.query(NodeDefinition)
             .execution_options(include_deleted=True)
             .filter(NodeDefinition.id == nd_id)
-            .first()
         )
-        if row is not None and row.deleted_at is not None:
-            removed.add(row.name or str(nd_id))
+        if tenant_id is not None:
+            q = q.filter(or_(NodeDefinition.tenant_id == tenant_id,
+                             NodeDefinition.tenant_id.is_(None)))
+        row = q.first()
+        if row is None or row.deleted_at is None:
+            continue
+        name = row.name or str(nd_id)
+        meta = getattr(row, "custom_metadata", None)
+        if (isinstance(meta, dict)
+                and meta.get(NODE_APP_DISABLED_BY_KEY) is not None):
+            app_disabled.add(name)
+        elif not only_app_disabled:
+            removed.add(name)
 
-    if not removed:
+    if not removed and not app_disabled:
         return
+
+    # App-revoke cause FIRST: it is the actionable one (the owner re-authors
+    # the node once the App is re-installed), and it must be the plain
+    # sentence the brief asks for, verbatim, naming the node and the cause.
+    if app_disabled:
+        first_app = sorted(app_disabled)[0]
+        extra_app = (f" (also disabled: {', '.join(sorted(app_disabled)[1:])})"
+                     if len(app_disabled) > 1 else "")
+        raise ValueError(
+            f"Workflow cannot run: Node {first_app} was disabled because the "
+            f"app that created it was revoked. "
+            f"Re-install the app and re-create the node, or remove this node "
+            f"from the workflow and re-run.{extra_app}"
+        )
 
     first = sorted(removed)[0]
     extra = (f" (also removed: {', '.join(sorted(removed)[1:])})"
@@ -2768,7 +2838,7 @@ def _start_workflow(db: Session, conf: dict, workflow_run_id: int, only_nodes=No
     plan = build_execution_plan(nodes_list, edges_list)
 
     # Q15 (2026-10-03) — fail LOUDLY on a soft-deleted node definition.
-    _check_removed_node_definitions(db, nodes_list)
+    _check_removed_node_definitions(db, nodes_list, tenant_id=tenant_id)
 
     # Container-security policy decision: warn, don't block.
     #
@@ -2802,6 +2872,14 @@ def _start_workflow(db: Session, conf: dict, workflow_run_id: int, only_nodes=No
         ).first()
         if not node_def or not node_def.scan_status:
             continue
+        # 1.1.3 handoff scan gate: a node registered by an App does not run
+        # while its image scan is in progress, failed or critical (plain
+        # sentence); with no scanner on this install it runs with a warning.
+        # Platform, system and admin nodes stay warn-only.
+        from services import app_node_scan_gate
+        _block = app_node_scan_gate.scan_block_reason(db, node_def)
+        if _block:
+            raise ValueError(_block)
         if node_def.scan_status in _NOISY_STATUSES:
             # Log the warning so admins watching the run feed can see
             # which nodes are at risk. The workflow still proceeds.
@@ -3519,10 +3597,19 @@ def _start_workflow(db: Session, conf: dict, workflow_run_id: int, only_nodes=No
     if enqueued_count == 0 and refusals:
         _status_list = ", ".join(
             sorted({str(r["status"]) for r in refusals}))
-        _terminalize_run_failed(
-            f"root dispatch refused: {_status_list}",
-            {"refusals": refusals},
-        )
+        _msg = f"root dispatch refused: {_status_list}"
+        # Plain-words fix for a node whose outside-network access is not
+        # approved: the first-time user sees it on the run, not just the
+        # status code. The sentence is built by the egress-approval gate
+        # (hostnames only, no internal hosts, no secrets).
+        _approval_reasons = [
+            str(r.get("reason")) for r in refusals
+            if r.get("status") == "egress_approval_required" and r.get("reason")
+        ]
+        if _approval_reasons:
+            _msg += ". EGRESS APPROVAL NEEDED: " + " | ".join(
+                dict.fromkeys(_approval_reasons))
+        _terminalize_run_failed(_msg, {"refusals": refusals})
         return
 
     logger.info("Workflow %d: %d root task(s) enqueued (%d skipped)",

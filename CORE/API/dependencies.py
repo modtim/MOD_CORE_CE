@@ -1692,7 +1692,18 @@ def _try_stack_identity_bearer(token: str, request, db: Session):
     if claims is None:
         return None
     from services import stack_identity as _si
-    return _si.resolve_identity_claims(db, request, claims)
+    _user = _si.resolve_identity_claims(db, request, claims)
+    # BUILD-INGRESS-STACKCALL-GRANTS-113: keep WHO the verified identity token
+    # names (stack, or its targeting app) so stack-call grants can match it.
+    try:
+        if request is not None:
+            request.state.auth_stack_identity = {
+                "stack_id": int(claims["stack_id"]),
+                "app_id": (int(claims["app_id"])
+                           if claims.get("app_id") is not None else None)}
+    except Exception:  # noqa: BLE001 - bookkeeping never fails auth
+        pass
+    return _user
 
 
 def require_bearer_or_api_key(

@@ -738,6 +738,481 @@ def can_user_access_file(db: Session, user_id: int, file_id: str, capability: st
 
 
 # =============================================================================
+# --- EFFECTIVE (FLATTENED) ACCESS LOOKUPS ---
+# BUILD-DOROTHY2-EFFECTIVE-ACCESS-113 [V:1.1.3]: an App filtering its own
+# search index needs the flattened answer, in BOTH directions. These helpers
+# NEVER re-implement the rules: they only ENUMERATE cheap candidates and then
+# CONFIRM every one through the production resolvers above (can_user_view_cog /
+# can_user_access_file), so folder inheritance, teams, roles, expiry and the
+# nearest-node rule stay exactly the resolver's. Every scan is bounded.
+# =============================================================================
+
+# Bounds (technical limits, never quantity caps on what a user may see).
+_EFF_MAX_HOPS = 8                 # folder walk bound (matches app_key_scope)
+_EFF_MAX_FOLDER_ROWS = 2000      # tenant folder rows loaded per forward call
+_EFF_MAX_GRANT_ROWS = 2000       # grant rows scanned per call
+_EFF_MAX_GRANTEE_USERS = 500     # candidate users confirmed per reverse call
+_EFF_MAX_FILES_PER_CALL = 200    # candidate files confirmed per forward page
+_EFF_MAX_OWNER_ROWS = 2000       # ownership rows scanned per call
+_EFF_MAX_CANDIDATE_IDS = 2000    # grant/ownership resource ids typed per call
+
+
+def _cog_ancestor_chain(db: Session, cog_id: int,
+                        max_hops: int = _EFF_MAX_HOPS) -> list:
+    """The cog and its ancestors (self first), cycle-safe and depth-bounded —
+    the same walk `check_user_capability_on_cog` performs."""
+    from models import Cog
+    chain, visited, node_id = [], set(), cog_id
+    while node_id is not None and node_id not in visited and len(chain) <= max_hops:
+        visited.add(node_id)
+        row = db.query(Cog.id, Cog.parent_id).filter(
+            Cog.id == node_id,
+            Cog.deleted_at.is_(None),  # Exclude soft-deleted cogs
+        ).first()
+        if row is None:
+            break
+        chain.append(row[0])
+        node_id = row[1]
+    return chain
+
+
+def _cog_view_capability_id(db: Session) -> Optional[int]:
+    """The COG `view` Capability id, or None when capabilities are not seeded."""
+    from models import Capability, ResourceType
+    row = db.query(Capability.id).filter(
+        Capability.resource_type == ResourceType.COG,
+        Capability.name == "view",
+    ).first()
+    return row[0] if row else None
+
+
+def _grantee_ids_for(db: Session, user_id: int) -> tuple:
+    """(team_ids, custom_role_id) of a user — the two grantee groups a COG grant
+    can reach them through besides their own user_id. Keycloak-group membership
+    has NO local table (the group lives in the IdP), so it is never expanded here;
+    group grantees are reported as groups by the reverse lookup."""
+    from models import User, team_members_association
+    from sqlalchemy import select
+
+    team_ids = [
+        r[0] for r in
+        db.execute(select(team_members_association.c.team_id).where(
+            team_members_association.c.user_id == user_id
+        )).all()
+    ]
+    role_row = db.query(User.custom_role_id).filter(
+        User.id == user_id).first()
+    return team_ids, (role_row[0] if role_row else None)
+
+
+def _live_user_ids(db: Session, user_ids, tenant_id: Optional[int] = None) -> set:
+    """The subset of ``user_ids`` that are live people: not soft-deleted, ACTIVE,
+    and (when given) inside ``tenant_id``.
+
+    F-19: the reverse lookups run this BEFORE capping their candidate list, so a
+    cap can never cut a live reader out of the answer while deleted / inactive /
+    foreign-tenant ids eat the budget. One query, never a per-id loop.
+    """
+    from models import User, UserStatus
+    ids = [i for i in user_ids if i is not None]
+    if not ids:
+        return set()
+    q = db.query(User.id).filter(
+        User.id.in_(ids),
+        User.deleted_at.is_(None),
+        User.status == UserStatus.ACTIVE,
+    )
+    if tenant_id is not None:
+        q = q.filter(User.tenant_id == tenant_id)
+    return {r[0] for r in q.all()}
+
+
+def _cog_grantee_candidates(
+    db: Session,
+    cog_id: int,
+    max_grant_rows: int = _EFF_MAX_GRANT_ROWS,
+) -> tuple:
+    """The grantees a folder chain can carry, as CANDIDATES only (no verdict):
+    (user_ids, team_ids, role_ids, keycloak_group_ids, truncated).
+
+    Sources: the COG `view` ResourcePermission rows on the cog and its
+    ancestors (user / team / custom role / Keycloak group grantee), the
+    `cogs.owner_id` pointer and any explicit `resource_ownership` row of
+    EVERY id in the chain — not just the queried cog (F-6:
+    check_user_capability_on_cog walks UP, so an ANCESTOR's owner reads
+    every descendant; grant_cog_owner_if_folder is a no-op, so the
+    ancestor's ownership is only ever in those two places). Teams and
+    custom roles are expanded to their members because those relations live
+    in this database; Keycloak-group membership does NOT (the group lives in
+    the IdP), so groups are reported as groups and never guessed at.
+    """
+    from models import (Cog, ResourceOwnership, ResourcePermission, ResourceType,
+                        User, team_members_association)
+    from sqlalchemy import select
+
+    view_cap_id = _cog_view_capability_id(db)
+    chain = _cog_ancestor_chain(db, cog_id)
+    users, teams, roles, groups = set(), set(), set(), set()
+    if view_cap_id is None or not chain:
+        return users, teams, roles, groups, False
+
+    rows = db.query(
+        ResourcePermission.user_id, ResourcePermission.team_id,
+        ResourcePermission.role_id, ResourcePermission.keycloak_group_id,
+    ).filter(
+        ResourcePermission.resource_type == ResourceType.COG,
+        ResourcePermission.capability_id == view_cap_id,
+        ResourcePermission.resource_id.in_(chain),
+        ResourcePermission.is_active == True,  # noqa: E712 - matches resolver
+        ResourcePermission.revoked_at.is_(None),
+    ).limit(max_grant_rows + 1).all()
+    truncated = len(rows) > max_grant_rows
+    for uid, tid, rid, gid in rows[:max_grant_rows]:
+        if uid:
+            users.add(uid)
+        elif tid:
+            teams.add(tid)
+        elif rid:
+            roles.add(rid)
+        elif gid:
+            groups.add(gid)
+
+    # The OWNERS of the whole chain are readers too (derived-ownership DO-1/DO-4
+    # + F-6): one bounded query over the chain, legacy pointer and the
+    # authoritative row both counted.
+    for (owner,) in db.query(Cog.owner_id).filter(
+            Cog.id.in_(chain), Cog.deleted_at.is_(None)).all():
+        if owner:
+            users.add(owner)
+    own_rows = db.query(ResourceOwnership.principal_type,
+                        ResourceOwnership.principal_id,
+                        ResourceOwnership.resource_id).filter(
+        ResourceOwnership.resource_type == ResourceType.COG,
+        ResourceOwnership.resource_id.in_(chain),
+    ).order_by(ResourceOwnership.id).limit(max_grant_rows + 1).all()
+    if len(own_rows) > max_grant_rows:
+        own_rows = own_rows[:max_grant_rows]
+        truncated = True
+    for ptype, pid, _rid in own_rows:
+        if getattr(ptype, "value", None) == "team":
+            teams.add(pid)
+        else:
+            users.add(pid)
+
+    if teams:
+        for m in db.execute(select(team_members_association.c.user_id).where(
+                team_members_association.c.team_id.in_(teams))).all():
+            users.add(m[0])
+    if roles:
+        for m in db.query(User.id).filter(User.custom_role_id.in_(roles)).all():
+            users.add(m[0])
+    return users, teams, roles, groups, truncated
+
+
+def effective_readers_for_cog(
+    db: Session,
+    cog_id: int,
+    *,
+    max_grant_rows: int = _EFF_MAX_GRANT_ROWS,
+    max_users: int = _EFF_MAX_GRANTEE_USERS,
+    tenant_id: Optional[int] = None,
+) -> tuple:
+    """REVERSE lookup: who may READ one cog/folder.
+
+    Enumerates the grantees the folder chain can carry (see
+    :func:`_cog_grantee_candidates`), narrows them to LIVE people first
+    (:func:`_live_user_ids`, F-19) and only THEN applies the candidate cap,
+    then CONFIRMS every remaining candidate through
+    :func:`can_user_view_cog` — so `users` is exactly the set of people for
+    whom opening the folder succeeds. Keycloak-group grantees cannot be
+    expanded locally (no membership table), so they are reported as groups.
+
+    Returns (users, teams, roles, keycloak_groups, truncated).
+    """
+    users, teams, roles, groups, truncated = _cog_grantee_candidates(
+        db, cog_id, max_grant_rows)
+    users = _live_user_ids(db, users, tenant_id)
+
+    candidates = sorted(users)
+    if len(candidates) > max_users:
+        candidates = candidates[:max_users]
+        truncated = True
+    readable = [uid for uid in candidates if can_user_view_cog(db, uid, cog_id)]
+    return (readable, sorted(teams), sorted(roles), sorted(groups), truncated)
+
+
+def effective_readers_for_file(
+    db: Session,
+    file_id: str,
+    *,
+    max_grant_rows: int = _EFF_MAX_GRANT_ROWS,
+    max_users: int = _EFF_MAX_GRANTEE_USERS,
+    tenant_id: Optional[int] = None,
+) -> tuple:
+    """REVERSE lookup for a File row: the same answer as
+    :func:`effective_readers_for_cog`, taken over the chain the file's own open
+    walks (its FILE cog when one exists, else its parent folder), and CONFIRMED
+    per candidate through :func:`can_user_access_file` (which also carries the
+    file-owner shortcut). Candidates are narrowed to live people BEFORE the
+    cap (F-19).
+
+    Returns (users, teams, roles, keycloak_groups, truncated, cog_id).
+    """
+    from models import Cog, CogType, File
+
+    file_row = db.query(File.cog_id, File.name, File.user_id).filter(
+        File.id == file_id,
+        File.deleted_at.is_(None),
+    ).first()
+    if file_row is None:
+        return [], [], [], [], False, None
+    parent_cog_id, file_name, owner_id = file_row
+
+    # The FILE cog record (cog_type=FILE, same name, inside the parent folder)
+    # is what can_user_access_file resolves first; fall back to the parent.
+    anchor = parent_cog_id
+    if parent_cog_id is not None:
+        fc = db.query(Cog.id).filter(
+            Cog.parent_id == parent_cog_id,
+            Cog.name == file_name,
+            Cog.cog_type == CogType.FILE,
+            Cog.deleted_at.is_(None),
+        ).first()
+        if fc is not None:
+            anchor = fc[0]
+
+    # Candidates come from the same grantee enumeration (which covers the whole
+    # chain, so an ancestor owner is a candidate too); every one is then
+    # CONFIRMED through can_user_access_file (NOT the cog primitive), so the
+    # file-owner shortcut and the FILE-cog-vs-parent choice are the resolver's.
+    cand_users, teams, roles, groups, truncated = _cog_grantee_candidates(
+        db, anchor, max_grant_rows)
+    if owner_id:
+        cand_users = cand_users | {owner_id}
+    cand_users = _live_user_ids(db, cand_users, tenant_id)
+
+    candidates = sorted(cand_users)
+    if len(candidates) > max_users:
+        candidates = candidates[:max_users]
+        truncated = True
+    readable = [uid for uid in candidates
+                if can_user_access_file(db, uid, file_id, "view")]
+    return (readable, sorted(teams), sorted(roles), sorted(groups),
+            truncated, anchor)
+
+
+def _cog_within_scope(cog_id: int, parent_of: dict, scope: frozenset) -> bool:
+    """True when ``cog_id`` is in ``scope`` or descends from a member of it.
+
+    Walks the in-memory parent map the forward lookup already built (never the
+    DB), depth-bounded by the same bound every other folder walk honours, so a
+    cyclic tree cannot loop.
+    """
+    node, hops = cog_id, 0
+    while hops <= _EFF_MAX_HOPS:
+        if node in scope:
+            return True
+        node = parent_of.get(node)
+        if node is None:
+            return False
+        hops += 1
+    return False
+
+
+def effective_readable_files(
+    db: Session,
+    user_id: int,
+    *,
+    offset: int = 0,
+    limit: int = _EFF_MAX_FILES_PER_CALL,
+    max_folder_rows: int = _EFF_MAX_FOLDER_ROWS,
+    max_grant_rows: int = _EFF_MAX_GRANT_ROWS,
+    folder_scope: Optional[frozenset] = None,
+) -> tuple:
+    """FORWARD lookup: which files `user_id` may READ, one bounded page at a
+    time.
+
+    The SQL candidate set is deliberately a SUPERSET cheap to index: files the
+    user owns, plus files sitting in the folder subtree of any folder the user
+    holds a COG `view` grant on (directly, via a team, or via their custom role)
+    or owns. Every candidate is then CONFIRMED through
+    :func:`can_user_access_file`, so the page is exactly the set of files that
+    open succeeds for — inheritance depth, expiry and the nearest-node rule are
+    the resolver's verdicts, never re-derived here.
+
+    Determinism (F-8): the folder rows are FOLDER types only (FILE cogs never
+    seed or pass through the subtree walk) and are loaded in `Cog.id` order, so
+    the candidate set — and therefore the paging — is a function of the tree,
+    not of the database's row order. Every scan bound sets `truncated`
+    (grants, folders, ownership rows, the closure frontier and the page).
+
+    Returns (file_ids, next_offset, truncated). `next_offset` is None when the
+    candidate enumeration is exhausted; `truncated` is True when a scan bound
+    stopped the walk (the caller must not read it as "no more files").
+
+    `folder_scope` (F-5): when given, the answer is narrowed to that folder set
+    and its descendants — an App never sees a readable file outside the folders
+    its key was given, and the key's owner-own-files shortcut cannot widen the
+    page past them. None = unrestricted (the caller is already scoped).
+    """
+    from models import (Cog, CogType, File, PrincipalType, ResourceOwnership,
+                        ResourcePermission, ResourceType, User)
+    from sqlalchemy import or_, select
+
+    user_row = db.query(User.tenant_id).filter(User.id == user_id).first()
+    if user_row is None:
+        return [], None, False
+    tenant_id = user_row[0]
+
+    view_cap_id = _cog_view_capability_id(db)
+    if view_cap_id is None:
+        return [], None, False
+
+    team_ids, custom_role_id = _grantee_ids_for(db, user_id)
+
+    conds = [ResourcePermission.user_id == user_id]
+    if team_ids:
+        conds.append(ResourcePermission.team_id.in_(team_ids))
+    if custom_role_id:
+        conds.append(ResourcePermission.role_id == custom_role_id)
+    grant_rows = db.query(ResourcePermission.resource_id).filter(
+        ResourcePermission.resource_type == ResourceType.COG,
+        ResourcePermission.capability_id == view_cap_id,
+        ResourcePermission.is_active == True,  # noqa: E712 - matches resolver
+        ResourcePermission.revoked_at.is_(None),
+        or_(*conds),
+    ).limit(max_grant_rows + 1).all()
+    truncated = len(grant_rows) > max_grant_rows
+    grant_rows = grant_rows[:max_grant_rows]
+    # resource_id NULL = a wildcard grant. The cog read path (check_user_capability_on_cog)
+    # never stops its walk on a wildcard row, so a wildcard-only grant does NOT
+    # make folders readable there; such rows are ignored here and the resolver
+    # confirms the outcome either way.
+    cand_ids = {r[0] for r in grant_rows if r[0] is not None}
+
+    # F-7: the ROOT is the resource the ownership row sits on (`resource_id`),
+    # never the principal — a TEAM-owned shared-drive root becomes readable by
+    # every member of that team, which is exactly what the resolver's upward
+    # walk grants. The principal only decides WHICH rows belong to this user.
+    own_conds = [
+        (ResourceOwnership.principal_type == PrincipalType.USER)
+        & (ResourceOwnership.principal_id == user_id),
+    ]
+    if team_ids:
+        own_conds.append(
+            (ResourceOwnership.principal_type == PrincipalType.TEAM)
+            & (ResourceOwnership.principal_id.in_(team_ids)))
+    own_rows = db.execute(
+        select(ResourceOwnership.resource_id).where(
+            ResourceOwnership.resource_type == ResourceType.COG,
+            ResourceOwnership.tenant_id == tenant_id,
+            or_(*own_conds)).limit(max_grant_rows + 1)).all()
+    if len(own_rows) > max_grant_rows:
+        own_rows = own_rows[:max_grant_rows]
+        truncated = True
+    cand_ids |= {r[0] for r in own_rows}
+
+    # Folder rows only, in a stable order (F-8).
+    folder_rows = db.query(Cog.id, Cog.parent_id, Cog.owner_id).filter(
+        Cog.tenant_id == tenant_id,
+        Cog.deleted_at.is_(None),
+        Cog.cog_type != CogType.FILE,
+        Cog.cog_type != CogType.PLACEHOLDER_FILE,
+    ).order_by(Cog.id).limit(max_folder_rows + 1).all()
+    if len(folder_rows) > max_folder_rows:
+        folder_rows = folder_rows[:max_folder_rows]
+        truncated = True
+
+    parent_of, children_of = {}, {}
+    roots = set()
+    for cid, pid, owner in folder_rows:
+        parent_of[cid] = pid
+        if pid is not None:
+            children_of.setdefault(pid, []).append(cid)
+        if owner == user_id:
+            roots.add(cid)
+
+    # A grant / ownership row can also sit on a FILE cog record. File.cog_id is
+    # the PARENT folder in production, so the parents of those ids join the
+    # candidate folder set — a superset the resolver then narrows per file.
+    file_parents = set()
+    cand_list = sorted(cand_ids)[:_EFF_MAX_CANDIDATE_IDS]
+    if len(cand_ids) > _EFF_MAX_CANDIDATE_IDS:
+        truncated = True
+    if cand_list:
+        for cid, pid, ctype in db.query(
+                Cog.id, Cog.parent_id, Cog.cog_type).filter(
+            Cog.id.in_(cand_list), Cog.deleted_at.is_(None)).all():
+            if ctype in (CogType.FILE, CogType.PLACEHOLDER_FILE):
+                if pid is not None:
+                    file_parents.add(pid)
+            else:
+                roots.add(cid)
+
+    # Descendant closure of the readable roots, depth-bounded (the same bound
+    # the resolver's upward walk honours).
+    folders, depth = set(roots), 0
+    frontier = set(roots)
+    while frontier and depth < _EFF_MAX_HOPS:
+        nxt = set()
+        for cid in frontier:
+            for kid in children_of.get(cid, ()):
+                if kid not in folders:
+                    folders.add(kid)
+                    nxt.add(kid)
+        frontier = nxt
+        depth += 1
+    if frontier:
+        truncated = True
+
+    candidate_folders = folders | file_parents
+    if folder_scope is not None:
+        # F-5: the page stays inside the caller's folder scope (the App's
+        # allowed_folder_ids) — a readable file outside them is never listed,
+        # and the owner-own-files shortcut cannot widen the page past them.
+        candidate_folders = {
+            c for c in candidate_folders
+            if _cog_within_scope(c, parent_of, folder_scope)}
+        file_folders = {
+            c for c in folders if _cog_within_scope(c, parent_of, folder_scope)}
+        file_q = or_(
+            File.cog_id.in_(candidate_folders or {-1}),
+            select(Cog.id)
+            .where(Cog.id == File.cog_id,
+                   Cog.parent_id.in_(file_folders or {-1}),
+                   Cog.cog_type == CogType.FILE,
+                   Cog.deleted_at.is_(None))
+            .exists(),
+        )
+    else:
+        file_q = or_(
+            File.user_id == user_id,
+            File.cog_id.in_(candidate_folders or {-1}),
+            select(Cog.id)
+            .where(Cog.id == File.cog_id,
+                   Cog.parent_id.in_(folders or {-1}),
+                   Cog.cog_type == CogType.FILE,
+                   Cog.deleted_at.is_(None))
+            .exists(),
+        )
+
+    q = db.query(File.id).filter(
+        File.tenant_id == tenant_id,
+        File.deleted_at.is_(None),
+        file_q,
+    ).order_by(File.id).offset(offset).limit(limit + 1)
+    page = [r[0] for r in q.all()]
+    more = len(page) > limit
+    page = page[:limit]
+    readable = [fid for fid in page
+                if can_user_access_file(db, user_id, fid, "view")]
+    next_offset = offset + len(page)
+    if more:
+        return readable, next_offset, truncated
+    return readable, None, truncated
+
+
+# =============================================================================
 # --- PERMISSION CREATION HELPERS ---
 # =============================================================================
 

@@ -51,6 +51,25 @@ from resource_permissions import (
 )
 from utils.keycloak_client import validate_group_belongs_to_tenant
 from services._base import NotFoundError, ServiceError
+from services import outbound_webhooks as owb
+
+
+def _emit_access_event(db, tenant_id: int, primary_event: str, changes) -> None:
+    """Fire one signed `access.*` webhook event for a batch of grant changes
+    (12-01.DOROTHY-3 — revocations must reach an app's index quickly).
+
+    Best-effort and strictly non-fatal: every call site runs this AFTER the
+    grant/revocation has committed, so a webhook failure must never turn a
+    successful share/revoke into an error. Delivery happens on the webhook
+    module's own background thread + session, so the caller's connection is
+    never pinned through an outbound HTTP round-trip.
+    """
+    if not changes:
+        return
+    try:
+        owb.dispatch_access_event_background(tenant_id, primary_event, changes)
+    except Exception:  # noqa: BLE001 — notification must not break the grant
+        pass
 
 
 class ForbiddenError(ServiceError):
@@ -299,6 +318,22 @@ def grant_cog_permission(
         request=http_request,
     )
 
+    # 12-01.DOROTHY-3: tell the tenant's outbound webhooks this share happened,
+    # so an app's own file index stops serving a file the moment access changes.
+    # The grant already committed (create_permission_helper commits), so this
+    # runs on its own session/thread and can never fail the share.
+    _emit_access_event(
+        db,
+        current_user.tenant_id,
+        owb.EVENT_ACCESS_GRANTED,
+        [{"resource_type": "cog", "resource_id": cog_id,
+          "target_user_id": permission.user_id,
+          "team_id": permission.team_id,
+          "keycloak_group_id": permission.keycloak_group_id,
+          "permission_id": (new_perm.id if new_perm else None),
+          "level": permission.level}],
+    )
+
     return permission_row_to_dict(new_perm)
 
 
@@ -395,6 +430,16 @@ def grant_workflow_permission(
     )
 
     db.commit()
+
+    # 12-01.DOROTHY-3: a workflow share is an access change too (an app that
+    # indexes "what may this user open" must see it). Post-commit, background.
+    _emit_access_event(
+        db,
+        current_user.tenant_id,
+        owb.EVENT_ACCESS_GRANTED,
+        [{"resource_type": "workflow", "resource_id": workflow_id,
+          "target_user_id": target_user.id, "level": level}],
+    )
 
     return {
         "workflow_id": workflow_id,
@@ -509,6 +554,19 @@ def apply_cog_permission_update(
         request=http_request,
     )
 
+    # 12-01.DOROTHY-3: a level/capability change is an access change (a viewer
+    # -> editor flip changes what the app may do with the file).
+    _emit_access_event(
+        db,
+        current_user.tenant_id,
+        owb.EVENT_ACCESS_UPDATED,
+        [{"resource_type": "cog", "resource_id": perm.target_id,
+          "target_user_id": perm.user_id,
+          "team_id": perm.team_id,
+          "keycloak_group_id": perm.keycloak_group_id,
+          "permission_id": perm.id, "level": perm.level.value}],
+    )
+
     return permission_row_to_dict(perm)
 
 
@@ -545,6 +603,21 @@ def revoke_cog_permission(
     from cog_grants import revoke_cog_grant_by_id
 
     revoke_cog_grant_by_id(db, perm.id, revoked_by_user_id=current_user.id)
+
+    # 12-01.DOROTHY-3 — THE LINE'S POINT: a revocation must reach an app's
+    # index quickly, so the app stops showing (and stops letting its own
+    # search results leak) a file the user can no longer read. Post-commit
+    # (revoke_cog_grant_by_id commits), on the webhook background thread.
+    _emit_access_event(
+        db,
+        current_user.tenant_id,
+        owb.EVENT_ACCESS_REVOKED,
+        [{"resource_type": perm.target_type.value, "resource_id": perm.target_id,
+          "target_user_id": perm.user_id,
+          "team_id": perm.team_id,
+          "keycloak_group_id": perm.keycloak_group_id,
+          "permission_id": perm.id, "level": perm.level.value}],
+    )
 
 
 # --------------------------------------------------------------------------- #

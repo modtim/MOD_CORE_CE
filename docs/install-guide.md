@@ -2,7 +2,7 @@
 
 Everything behind the three-step start on the front page (usually 10-20 minutes on a first run, longer on a slow connection): what to check first, the full install, choosing images and resetting Keycloak. [Back to the README](../README.md).
 
-This guide is current for MOD Core CE 1.1.2 (cut 2026-12-01).
+This guide is current for MOD Core CE 1.1.3 (released 2026-12-03).
 
 ## Prerequisites
 
@@ -303,7 +303,7 @@ WorkflowBuilder `:3001`, Keycloak `:8080`).
 
 The CE-authored images are pulled, not built, by default. Their refs are
 composed in the compose file from two variables (`${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/<name>:${CE_IMAGE_TAG:-latest}`,
-the `image:` key of the `postgres-app`, `redis`, `versitygw`, `api`, `mod-worker`, `mod-dashboard`, `mod-docs` and `workflow-builder` services; the first three use the images `postgres-app`, `valkey-enc` and `versitygw-enc`):
+the `image:` key of the `postgres-app`, `redis`, `versitygw`, `api`, `mod-worker`, `mod-dashboard`, `mod-docs` and `workflow-builder` services; the first three use the images `postgres-app`, `valkey-enc` and `versitygw-enc`; the `redis` service runs Valkey, a Redis-compatible cache):
 
 - `CE_IMAGE_REGISTRY` — default `ghcr.io/modtim`; set it to an alternate mirror
   such as `registry.example.com/my-project`.

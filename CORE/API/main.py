@@ -458,15 +458,15 @@ async def lifespan(app):
         # interactively. Owner owner 11-25: yes, public, no cap, no licence
         # gate. Idempotent + fail-safe, on-prem/CE only (never SaaS).
         ("seed_ce_cli_client", _startup_seed_ce_cli_client),
-        # CE-CHANGELOG-112-SEED — CE: a fresh CE install has no ChangelogEntry
+        # CE-CHANGELOG-113-SEED — CE: a fresh CE install has no ChangelogEntry
         # rows, so the What's New page and GET /v1/changelog show nothing until
-        # an admin authors notes. Land the owner-approved 1.1.2 release note
-        # (the text of the CE overlay CHANGELOG.md 1.1.2 section, embedded in
-        # seed_ce_changelog_112.py) as a published user_facing row on boot.
+        # an admin authors notes. Land the owner-approved 1.1.3 release note
+        # (the text of the CE overlay CHANGELOG.md 1.1.3 section, embedded in
+        # seed_ce_changelog_113.py) as a published user_facing row on boot.
         # Idempotent (slug + version check) and CE-only (is_ce_edition gate:
         # paid keeps its admin-authored feed and its original wording, never
         # seeded from here).
-        ("seed_ce_changelog_112", _startup_seed_ce_changelog_112),
+        ("seed_ce_changelog_113", _startup_seed_ce_changelog_113),
         # V112-CE-RAG-NODES-1130 — CE: RAG Export has no CORE/Metadata definition
         # file, so the node scan can never create it; its paid seeder
         # (seed_export_pipeline_nodes.py) is CE-denied because it also seeds LoRA
@@ -826,7 +826,7 @@ app = FastAPI(
     # pin test (test_helm_chart_version_matches_product.py) and the release
     # stamp read. No runtime file needed in the API image: the env default
     # keeps the container honest even when Dashboard/package.json is absent.
-    version=os.getenv("PRODUCT_VERSION", "1.1.2"),
+    version=os.getenv("PRODUCT_VERSION", "1.1.3"),
     # GSEC R-014: docs are gated by the `api.public_docs_enabled` platform
     # setting (default OFF). FastAPI's built-in docs_url/redoc_url/openapi_url
     # are disabled and re-created as explicit, setting- and admin-gated routes
@@ -1477,7 +1477,7 @@ def product_version_route():
     PRODUCT_VERSION env the app version and the Dashboard stamp follow;
     default pinned to CORE/Dashboard/package.json "version" by test.
     """
-    return {"product_version": os.getenv("PRODUCT_VERSION", "1.1.2")}
+    return {"product_version": os.getenv("PRODUCT_VERSION", "1.1.3")}
 
 
 def _is_saas():
@@ -3592,6 +3592,17 @@ try:
 except ImportError:
     pass  # llm_rate_limits not available
 
+# BUILD-LLM-CHAT-RECORDING-113 [V:1.1.3] — the tenant-admin read side of the
+# recorded model conversations (GET /v1/tenant/llm-usage/conversations[/{id}]).
+# Its own module (same URL prefix as the usage roll-up above) because that
+# router is PAID-manifested while the conversation log is shared code: CE writes
+# the rows, so CE must be able to read them. Guarded like every other mount.
+try:
+    from routers import llm_conversations as _llm_conversations
+    router_mapping.append((_llm_conversations.router, ""))
+except ImportError:
+    pass  # llm_conversations not available
+
 # add-multi-region-mesh — peer-manager enrollment + registry
 try:
     from routers import managers as managers_router
@@ -3874,6 +3885,20 @@ except (ImportError, ModuleNotFoundError):
     logger.warning("well_known router not available")
 if _well_known is not None:
     app.include_router(_well_known.router, prefix="")
+
+# DISCOVERY-DOC 113 (V:1.1.3) — MOD's own public discovery document. The router
+# carries its own full paths (/.well-known/mod-configuration + the /v1 alias, the
+# same pair as the JWKS above), so it mounts with prefix="" like security_txt:
+# public, unauthenticated, per-client-IP rate limited. The body is the public
+# API origin + the auth spelling ONLY (routers/mod_configuration.py); an
+# internal/IP/localhost host yields an EMPTY api_base, never a private name.
+try:
+    from routers import mod_configuration as _mod_configuration
+except (ImportError, ModuleNotFoundError):
+    _mod_configuration = None
+    logger.warning("mod_configuration router not available")
+if _mod_configuration is not None:
+    app.include_router(_mod_configuration.router, prefix="")
 
 
 # --- Worker Discovery Background Task ---
@@ -4543,16 +4568,16 @@ def _startup_seed_ce_cli_client():
                        type(exc).__name__)
 
 
-def _startup_seed_ce_changelog_112():
-    """CE-CHANGELOG-112-SEED — CE: land the 1.1.2 What's New row on boot.
+def _startup_seed_ce_changelog_113():
+    """CE-CHANGELOG-113-SEED — CE: land the 1.1.3 What's New row on boot.
 
     A fresh CE install has no ChangelogEntry rows, so the What's New page
     and GET /v1/changelog show nothing until an admin authors notes. The
-    owner-approved 1.1.2 release text lives in the CE overlay CHANGELOG.md
-    (shipped verbatim at the extract root); seed_ce_changelog_112.py embeds
+    owner-approved 1.1.3 release text lives in the CE overlay CHANGELOG.md
+    (shipped verbatim at the extract root); seed_ce_changelog_113.py embeds
     that section and `ensure(db)` inserts it once as a published
     user_facing row. Idempotent: skips when a row with the entry's slug or
-    version already exists (an admin-authored 1.1.2 note or a second boot
+    version already exists (an admin-authored 1.1.3 note or a second boot
     never duplicates it). CE-only: the is_ce_edition() gate keeps paid
     trees byte-identical — paid keeps its admin-authored feed and its
     original wording. Fail-safe: any error is logged, never raised, so
@@ -4560,19 +4585,19 @@ def _startup_seed_ce_changelog_112():
     """
     from utils.paid_import import is_ce_edition
     if not is_ce_edition():
-        logger.info("seed_ce_changelog_112: paid edition — skipped")
+        logger.info("seed_ce_changelog_113: paid edition — skipped")
         return
     try:
-        import seed_ce_changelog_112
+        import seed_ce_changelog_113
         db = SessionLocal()
         try:
-            created = seed_ce_changelog_112.ensure(db)
-            logger.info("seed_ce_changelog_112: %s",
-                        "created 1.1.2 row" if created else "1.1.2 row already present")
+            created = seed_ce_changelog_113.ensure(db)
+            logger.info("seed_ce_changelog_113: %s",
+                        "created 1.1.3 row" if created else "1.1.3 row already present")
         finally:
             db.close()
     except Exception as exc:
-        logger.warning("seed_ce_changelog_112: seeding skipped (non-fatal): %s",
+        logger.warning("seed_ce_changelog_113: seeding skipped (non-fatal): %s",
                        type(exc).__name__)
 
 
@@ -5056,6 +5081,10 @@ def _startup_system_maintenance():
             ("mobile_builder_node", "seed_mobile_builder", "Register the mobile app builder node"),
             ("switchyard_llm_node", "seed_switchyard_llm_node", "Register the Switchyard LLM (BYO OpenAI-compatible endpoint) node"),
             ("stack_model_call_node", "seed_stack_model_call_node", "Register the Stack Model Call (image cogs -> the tenant's own model stack via /v1/llm) node"),
+            # REMOVE-EBAY-FROM-CORE-AND-HANDOFF-113 [V:1.1.3]: the eBay Verify
+            # Account node is no longer seeded here — MOD core carries no eBay
+            # node; Collective delivers it as its own addition (handoff bundle
+            # /home/user/lane-iso/handoff/ebay-verify-account-node-for-collective/).
             ("brand_generator_node", "seed_brand_generator_node", "Register the Brand Asset Generate node"),
             ("node_metadata", "scan_node_metadata", "Scan metadata files and register node definitions"),
             ("nim_catalog", "sync_nim_catalog", "Sync NIM model catalog"),
@@ -6592,15 +6621,14 @@ def _startup_seed_build_dag_system_nodes():
 
     Idempotent: rows are upserted by name.
     """
-    from utils.registries import platform_registry as _platform_registry
-    platform_registry = _platform_registry()
+    from utils.registries import platform_image
     BUILD_TASK_IMAGE = os.getenv(
         "BUILD_TASK_IMAGE",
-        f"{platform_registry}/modtim/build-task:latest",
+        platform_image("build-task:latest"),
     )
     CONTAINERIZER_IMAGE = os.getenv(
         "CONTAINERIZER_IMAGE",
-        f"{platform_registry}/modtim/containerizer:latest",
+        platform_image("containerizer:latest"),
     )
     seeds = [
         {

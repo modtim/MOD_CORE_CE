@@ -2,7 +2,8 @@
 # CORE/DockerContainers/encrypted-store/entrypoint-enc.sh - ENC-IMAGES (owner 11-10:
 # "redesign it").
 #
-# ONE entrypoint for BOTH in-container encrypted stores (versitygw-enc, valkey-enc).
+# ONE entrypoint for the in-container encrypted stores (versitygw-enc, valkey-enc,
+# qdrant-enc - CE-QDRANT-ENCRYPT-AT-REST [V:1.1.3] added the third).
 # The store mounts gocryptfs over ITS OWN data dir INSIDE the same container, so the
 # compose needs NO `:rshared`/`:rslave` bind propagation - which is exactly what
 # Docker Desktop / WSL2 cannot do (results-1110/SIDECAR-WSL2-PROBE.md: "path ... is
@@ -83,12 +84,31 @@ STORE_GID=""
 case "$STORE" in
     versitygw) STORE_BIN=/usr/local/bin/versitygw;   STORE_UID=1000; STORE_GID=1000 ;;
     valkey)    STORE_BIN=/usr/local/bin/valkey-server; STORE_UID=999; STORE_GID=1000 ;;
-    *) die "MCW_ENCSTORE is not versitygw|valkey - refusing to guess the store" ;;
+    # CE-QDRANT-ENCRYPT-AT-REST [V:1.1.3]: the Knowledge Base vector store. The
+    # upstream qdrant image runs as root and carries no user for it, so the store
+    # uid here is 0 (the capability drop below still clears the whole bounding
+    # set; nothing in qdrant needs a privilege, and port 6333 is not privileged).
+    qdrant)    STORE_BIN=/qdrant/qdrant; STORE_UID=0; STORE_GID=0 ;;
+    *) die "MCW_ENCSTORE is not versitygw|valkey|qdrant - refusing to guess the store" ;;
 esac
 
 CIPHER_DIR=/ciphertext-raw
 DATA_DIR=/data
+# The mount point is the STORE'S OWN data dir. versitygw and valkey use /data;
+# qdrant's image resolves its storage/snapshots paths relative to its cwd and
+# ships them under /qdrant, so its mount point is /qdrant/storage - mounting
+# there keeps the store's on-disk layout identical to the unencrypted image
+# (and to the paid compose's `qdrant-user-data:/qdrant/storage` bind), so a
+# CE backup of the ciphertext dir restores into the same shape.
+QDRANT_DATA_DIR=/qdrant/storage
 PASS_FILE=/run/secrets/gocryptfs-pass
+# The mount point is the STORE'S OWN data dir: versitygw and valkey use /data;
+# qdrant's image ships its data under /qdrant, so its mount point is
+# /qdrant/storage - the SAME container path the paid compose binds
+# (`qdrant-user-data:/qdrant/storage`), so a CE ciphertext backup restores into
+# the same on-disk shape. Assigned AFTER the fixed DATA_DIR line so the
+# behavioural suite's sed rewrite of `^DATA_DIR=/data` still applies.
+if [ "$STORE" = qdrant ]; then DATA_DIR="$QDRANT_DATA_DIR"; fi
 # the fuse-dead flag lives in a root-only dir (never in world-writable /tmp: the
 # store uid could plant a symlink there). It is created and cleared before the
 # watcher starts (see below).
@@ -256,8 +276,18 @@ case "$(pwd -P)" in
 esac
 
 # --- privilege check for the store user (fail closed before any store byte) --
+# LIVE-BUILD FIX (PROVE-QDRANT-ENCRYPT-LIVE-113, gpu2, 2026-12-01): this guard
+# used the LITERAL `/data`. That is right for versitygw/valkey (their DATA_DIR IS
+# /data) but WRONG for qdrant, whose mount point is /qdrant/storage: the store
+# uid tested a path that is not the view at all, so a perfectly writable view
+# still failed closed and the container restart-looped
+# ("the store user cannot write /qdrant/storage"). The behavioural suite could
+# not catch it: its setpriv stub turns the guard call into `true` and its sed
+# rewrite only rewrites `^DATA_DIR=/data`, so the literal never ran. Use "$DATA_DIR"
+# (quoted, expanded by THIS shell before setpriv execs sh -c) so the guard tests
+# the mount point of whichever store is running.
 setpriv --reuid="$STORE_UID" --regid="$STORE_GID" --clear-groups sh -c \
-    'test -w /data' || die "the store user cannot write $DATA_DIR - the ownership prep above (chown of the cipher dir root entry to the store uid, mode 0700) did not take effect: the host filesystem ignores chown (a Windows/WSL bind lands here) or the view is not writable; refusing to start the store"
+    'test -w "$1"' sh "$DATA_DIR" || die "the store user cannot write $DATA_DIR - the ownership prep above (chown of the cipher dir root entry to the store uid, mode 0700) did not take effect: the host filesystem ignores chown (a Windows/WSL bind lands here) or the view is not writable; refusing to start the store"
 
 # the compose's `command:` may name the program first (`valkey-server ...`); drop it.
 case "${1:-}" in

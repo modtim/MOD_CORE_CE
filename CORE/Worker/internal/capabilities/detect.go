@@ -213,6 +213,20 @@ func (p *Profile) SupportedQueues() []string {
 			}
 			continue
 		}
+		// NOAH.3.2-LIVE — `not-pinnable` is the pinnable-gate OPT-OUT marker
+		// (services/noah.py:worker_satisfies_pinnable reads it off
+		// hardware_tags at claim time), not an accelerator kind. Left in the
+		// generic path it also became a queue: the live rollout run on a real
+		// worker host reported queues ["CPU","default","SERVICE-HOST",
+		// "NOT-PINNABLE","ACCELERATOR"], i.e. the worker subscribed to a
+		// NOT-PINNABLE pool no ApiTaskQueue row is ever enqueued under, and
+		// the marker alone would have flipped hasAccelerator (adding ACCELERATOR
+		// to a CPU-only box). Skip it exactly like cpu/default: the tag still
+		// travels to the API on the heartbeat, which is the only thing it is
+		// for.
+		if strings.EqualFold(tag, "not-pinnable") {
+			continue
+		}
 		queueName := strings.ToUpper(tag)
 		if queueName == "CPU" || queueName == "DEFAULT" {
 			continue

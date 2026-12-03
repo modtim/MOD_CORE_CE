@@ -72,6 +72,15 @@ NODE_WIZARD_GENERATE = "system-wizard-generate"
 # hook.
 NODE_WIZARD_INGEST_ARTIFACTS = "system-wizard-ingest-artifacts"
 
+# 12-02.NB-IMAGE-FANOUT-TERMINAL — non-hero accelerator-variant stages are
+# flagged `optional: true` in node.data. The hero path (build -> verify ->
+# register) owns the run's verdict; the remaining GPU variants are BEST-EFFORT
+# background work (see routers/worker_tasks.py._optional_node_ids_for_run for
+# the finalisation rules that read this flag). Nothing sets it on a
+# single-variant rebuild or a hero-only / CPU-only DAG, so those runs keep the
+# legacy "every node must finish" semantics verbatim.
+OPTIONAL_NODE_DATA_KEY = "optional"
+
 
 def _node(node_id: str, node_def_name: str, label: str, x: int, y: int,
           extra_data: Dict[str, Any] = None) -> Dict[str, Any]:
@@ -239,6 +248,15 @@ def generate_build_dag(spec: BuildSpec, *, include_generate_phase: bool = False)
         # for nothing else — but capturing it makes the wiring obvious.
         entry_id: str
 
+        # 12-02.NB-IMAGE-FANOUT-TERMINAL — every stage of a NON-hero variant
+        # carries `optional: true` in node.data. The run's verdict then belongs
+        # to the hero path alone (routers/worker_tasks.py._optional_node_ids_for_run
+        # reads this flag): the remaining GPU variants are best-effort
+        # background work that may attach to the registered Node later, and a
+        # variant failure never fails a run whose hero succeeded. Hero stages
+        # and single-variant rebuild DAGs carry no flag -> legacy semantics.
+        _stage_extra = {"optional": True} if variant != "hero" else {}
+
         if variant == "hero":
             # Hero variant runs through the auto-iterating
             # test-and-repair loop. It performs the build + smoke
@@ -274,11 +292,11 @@ def generate_build_dag(spec: BuildSpec, *, include_generate_phase: bool = False)
             entry_id = tr_id
             nodes.append(_node(
                 tr_id, NODE_TEST_AND_REPAIR, f"Auto-build + test {variant}",
-                x, 120, {"variant": variant},
+                x, 120, {"variant": variant, **_stage_extra},
             ))
             nodes.append(_node(
                 push_id, NODE_PUSH_VARIANT, f"Push {variant}",
-                x, 120 + 2 * row_height, {"variant": variant},
+                x, 120 + 2 * row_height, {"variant": variant, **_stage_extra},
             ))
             edges.append(_edge(f"e-{variant}-tr-push", tr_id, push_id))
 
@@ -315,7 +333,7 @@ def generate_build_dag(spec: BuildSpec, *, include_generate_phase: bool = False)
         nodes.append(_node(
             sample_id, NODE_SAMPLE_TEST_VARIANT,
             f"Sample test {variant}",
-            x, 120 + 3 * row_height, {"variant": variant},
+            x, 120 + 3 * row_height, {"variant": variant, **_stage_extra},
         ))
         edges.append(_edge(f"e-{variant}-push-sample", push_id, sample_id))
         if variant == "hero":

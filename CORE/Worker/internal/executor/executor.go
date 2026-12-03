@@ -1420,9 +1420,10 @@ func (e *Executor) Run(ctx context.Context, task *transport.Task, creds *transpo
 	// When the branch does not apply the cold call below runs VERBATIM (flag
 	// off = byte-identical behaviour, asserted by TestWarmDisabledIsColdPath).
 	//
-	// Slice-1 scope cut (fail-closed, documented): tasks that stage inputs
-	// stay cold (inputs would have to be re-staged into the pool volume), and
-	// the task-volume create/prep legs above run UNCHANGED so every log line
+	// KEEPWARM-ANY-NODE-113: tasks that stage inputs are warm eligible too: this
+	// call's staged /data/input is streamed from the task volume into the wiped
+	// warm container and /data/output streamed back (warm_io.go). The
+	// task-volume create/prep legs above run UNCHANGED so every log line
 	// keeps its exact text and order — the pool volume is additional. The warm
 	 // key uses the RESOLVED executed digest (never the tag): a moved tag
 	// retires the entry.
@@ -1430,12 +1431,15 @@ func (e *Executor) Run(ctx context.Context, task *transport.Task, creds *transpo
 	var exitCode int
 	var oomKilled bool
 	var warmEnt *warmEntry
-	if e.warmEnabled() && payload.WarmPolicy != nil && !hasInputStaging(payload) &&
-		executedImageDigest != "" && warmEligibility(payload, payload.WarmPolicy) == "" {
-		var wEnv = e.warmExecEnv(payload, creds, executedImageDigest)
-		var wNet = e.warmNetworkFor(payload)
+	// KWCMD-113: wPayload is payload with the image's ENTRYPOINT+CMD resolved as
+	// the warm exec command (when the task carries none) and max_memory_mb
+	// defaulted; the cold path below keeps using payload untouched.
+	var wPayload = e.warmPreparePayload(pipelineCtx, payload, processingImage)
+	if e.warmTaskEligible(wPayload, executedImageDigest) {
+		var wEnv = e.warmExecEnv(wPayload, creds, executedImageDigest)
+		var wNet = e.warmNetworkFor(wPayload)
 		var ent, werr = e.warmAcquire(pipelineCtx, task.ID, task.TenantID, executedImageDigest,
-			payload, payload.WarmPolicy, wNet, wEnv)
+			wPayload, wPayload.WarmPolicy, wNet, wEnv)
 		if werr != nil {
 			// A warm INFRA failure never fails the task: mark cold-only (the
 			// retry under max_attempts 3 runs cold) and fall through to the
@@ -1446,7 +1450,19 @@ func (e *Executor) Run(ctx context.Context, task *transport.Task, creds *transpo
 			warmEnt = ent
 			e.log.Info("warm container reused", "node_kind", payload.NodeKind,
 				"digest", executedImageDigest, "calls", ent.calls+1)
-			logTail, exitCode, oomKilled, err = e.warmRunExec(pipelineCtx, warmEnt, payload, wEnv, timeout, cb)
+			// KEEPWARM-ANY-NODE-113: tasks WITH staged input files are warm
+			// eligible: the entry is ours (busy), so name the task volume the
+			// call's files are bridged through.
+			ent.io = &warmCallIO{taskVolume: volName, helperImage: ceStagingImage,
+				stageIn: hasInputStaging(payload)}
+			logTail, exitCode, oomKilled, err = e.warmRunExec(pipelineCtx, warmEnt, wPayload, wEnv, timeout, cb)
+			if err != nil && errors.Is(err, errWarmStageIn) {
+				// Input staging failed BEFORE the node ran (entry already
+				// retired): cool the key and run this attempt cold.
+				e.warmMarkColdOnly(task.TenantID, executedImageDigest)
+				e.log.Warn("warm input staging failed; running cold", "node_kind", payload.NodeKind, "reason", err)
+				warmEnt, err, logTail, exitCode = nil, nil, "", 0
+			}
 			if err != nil {
 				// T6/T7: a warm CALL failure (timeout, attach, OOM) retires the
 				// container (the defer below) AND cools the key, so the retry
@@ -1457,7 +1473,9 @@ func (e *Executor) Run(ctx context.Context, task *transport.Task, creds *transpo
 			// Post-call wipe + verify-empty + pid check on EVERY return path
 			// below (success, scan refusal, upload failure): a call's files can
 			// never reach the next call.
-			defer e.warmFinishCall(warmEnt)
+			if warmEnt != nil {
+				defer e.warmFinishCall(warmEnt)
+			}
 		}
 	}
 	if warmEnt == nil {
@@ -3378,9 +3396,28 @@ func (e *Executor) pullImage(ctx context.Context, imageName string, harbor trans
 			// empty-expectedDigest path above). A local image that DOES carry a
 			// RepoDigest keeps the digest check verbatim below — a real mismatch
 			// (stale local copy) still pulls.
-			if len(img.RepoDigests) == 0 {
+			// GPU-WORKER-PREFER-LOCAL-DIGEST (11-30, V111-GPU-WORKER-S1
+			// finding F-2): the no-RepoDigest branch above only fires when
+			// docker load left NOTHING to compare. On the real ship path
+			// (`docker save | ssh docker load` onto a box that ALREADY
+			// carries the tag) docker load KEEPS the old RepoDigests, so
+			// the guard never fires: the local copy carries a stale
+			// manifest digest, the per-task expectedDigest (NodeDefinition.
+			// image_digest, stamped from the registry the node was
+			// registered against) mismatches it, and the pull that follows
+			// dies `unauthorized` on a registry_kind=none tag -> job red.
+			// Under the CE no-registry posture (the API ships an EMPTY
+			// harbor block: no host AND no creds, 1665q Gap W) there is
+			// NO registry to pull the fresh image from - a digest
+			// mismatch can never be resolved by pulling, so with prefer-
+			// local ON the local copy is used as-is (same posture as the
+			// not-comparable branch above). A task that DOES carry
+			// registry creds (paid/Harbor) keeps the mismatch-pull
+			// verdict verbatim below: a real stale local copy still
+			// pulls the fresh image.
+			if len(img.RepoDigests) == 0 || noRegistryPosture(harbor) {
 				e.log.Info(
-					"prefer-local-images: using local image; no registry digest recorded for a loaded image, digest not comparable",
+					"prefer-local-images: using local image; no comparable registry digest (loaded image has none, or no-registry posture has nothing to pull from)",
 					"image", imageName, "expected", expectedDigest, "local_id", localDigest,
 				)
 				return nil
@@ -4534,7 +4571,12 @@ func (e *Executor) runContainerWithCredsInternal(ctx context.Context, taskID int
 	env = append(env, e.resumeCheckpointEnv(payload)...)
 
 	if payload.NeedsDockerSocket {
-		if bind, sok := e.dockerSocketBind(); sok {
+		// APP-HANDOFF-RUNTIME-113: the socket a task container gets is now
+		// payload-aware — an app-authored node is mounted the ENFORCE-mode
+		// policy proxy even while worker.docker_proxy_mode is off, so customer-
+		// authored code cannot reach the raw daemon (privileged / host-bind /
+		// cap-add all answer 403). Every other node keeps today's verdict.
+		if bind, sok := e.dockerSocketBindFor(payload); sok {
 			binds = append(binds, bind)
 			e.log.Info("bind-mounting docker socket for docker benchmark task",
 				"node_kind", payload.NodeKind, "image", imageName, "bind", bind)
@@ -5089,6 +5131,11 @@ func truncHash(h string) string {
 
 // Close releases the Docker client.
 func (e *Executor) Close() error {
+	// KEEP-WARM A3: a warm container must never outlive the worker that owns it.
+	// Nil-safe: a never-used pool is created empty and retires nothing.
+	if e.warmPoolRef != nil {
+		e.WarmPoolRetireAll("worker shutdown")
+	}
 	return e.docker.Close()
 }
 
@@ -5698,6 +5745,8 @@ func (e *Executor) StartBackgroundJobs(ctx context.Context) {
 		// before this instance can create its own, so an orphaned warm container
 		// never pins a pool volume or outlives the worker that made it.
 		e.warmSweepOrphans(ctx)
+		// KEEP-WARM A2: idle / max_calls / memory-pressure / kill-switch reaper.
+		go e.warmReaperLoop(ctx)
 		// Owner owner 11-12: the nft egress lockdown must be LIVE at CE launch.
 		// The host table is applied once per worker process, at start, when
 		// the platform setting names this worker (egress.host_lockdown_workers

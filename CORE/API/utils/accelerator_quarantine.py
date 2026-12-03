@@ -81,6 +81,38 @@ def is_unsupported_environment(error_message: Optional[str]) -> bool:
     return classify_accelerator_failure(error_message) == "unsupported"
 
 
+# Registry/image-pull failures. A benchmark whose container image could not be
+# pulled says nothing about the hardware: the card was never exercised. Marking
+# its kind dead withheld the very queue the benchmark task itself needs, so the
+# re-benchmark could never be claimed (12-02 GPU-PROFILE-QUARANTINE-DEADLOCK,
+# stale registry.example.com strategy ref). Real hardware/driver failures never
+# match these and stay quarantined.
+_PULL_FAILURE_PATTERNS = [
+    r"no\s+such\s+host",
+    r"pull\s+access\s+denied",
+    r"manifest\s+(for\s+\S+\s+)?(unknown|not\s+found)",
+    r"(failed|error)\s+(to\s+)?pull(ing)?\b",
+    r"error\s+response\s+from\s+daemon:\s+(get|head)\s+\"?https?://",
+    r"not\s+found\s+in\s+(the\s+)?registry",
+    r"repository\s+does\s+not\s+exist",
+    r"toomanyrequests",
+    r"\bimagepull",
+    r"lookup\s+\S+\s+on\s+\S+:\d+",
+    r"dial\s+tcp\b.*(timeout|refused|no\s+route)",
+    r"unauthorized:\s*(authentication|incorrect|requested\s+access)",
+]
+_PULL_FAILURE_RE = re.compile("|".join(_PULL_FAILURE_PATTERNS), re.IGNORECASE)
+
+
+def is_pull_failure(error_message: Optional[str]) -> bool:
+    """True when a benchmark failure is an image-pull/registry error (not a
+    hardware verdict). A terminal unsupported-environment message never counts,
+    even if it also mentions a pull."""
+    if not error_message or _UNSUPPORTED_RE.search(error_message):
+        return False
+    return bool(_PULL_FAILURE_RE.search(error_message))
+
+
 def is_schedulable(accel) -> bool:
     """A device may receive work only when it is neither operator-disabled nor
     failed/unsupported."""
@@ -89,37 +121,97 @@ def is_schedulable(accel) -> bool:
     return getattr(accel, "benchmark_status", None) not in UNSCHEDULABLE_STATUSES
 
 
-def quarantined_queues(db, hardware_profile_id) -> Set[str]:
-    """Uppercased queue names to WITHHOLD from a worker because every device of
-    that accelerator kind is dead (failed / unsupported / admin-disabled).
+def _device_is_dead(status, disabled, error_message) -> bool:
+    """Claim-queue verdict for one device.
 
-    Queue name == accelerator kind uppercased (CUDA, INTEL, NPU, ROCM), the same
-    convention _auto_dispatch_profiling and the worker's SupportedQueues() use.
-    A kind is quarantined only when it has ≥1 device AND none of them is
-    schedulable, so a partially-working kind (one dead card of several) still
-    gets work and the per-device VRAM fit guard sorts out placement. CPU is
-    never quarantined here — a worker always keeps its CPU queue.
+    Dead = operator-disabled, `unsupported`, or `failed` for a reason other
+    than an image pull. A pull-failed device stays claimable so its benchmark
+    can be re-run once the ref/registry is fixed (the deadlock escape); stack
+    placement still treats it as `failed` (UNSCHEDULABLE_STATUSES) until the
+    benchmark actually completes.
     """
-    if not hardware_profile_id:
-        return set()
+    if disabled:
+        return True
+    if status == "failed":
+        return not is_pull_failure(error_message)
+    return status in UNSCHEDULABLE_STATUSES
+
+
+def _kind_rows(db, hardware_profile_id) -> dict:
     import models
     rows = (
         db.query(
             models.AcceleratorProfile.kind,
             models.AcceleratorProfile.benchmark_status,
             models.AcceleratorProfile.admin_disabled,
+            models.AcceleratorProfile.error_message,
         )
         .filter(models.AcceleratorProfile.hardware_profile_id == hardware_profile_id)
         .all()
     )
-    by_kind: dict[str, list[bool]] = {}
-    for kind, status, disabled in rows:
+    by_kind: dict = {}
+    for kind, status, disabled, err in rows:
         k = (kind or "").strip().lower()
         if not k or k == "cpu":
             continue
-        dead = bool(disabled) or status in UNSCHEDULABLE_STATUSES
-        by_kind.setdefault(k, []).append(dead)
-    return {k.upper() for k, deads in by_kind.items() if deads and all(deads)}
+        by_kind.setdefault(k, []).append((status, bool(disabled), err))
+    return by_kind
+
+
+def quarantine_reasons(db, hardware_profile_id) -> dict:
+    """{QUEUE: human-readable reason} for every fully quarantined kind."""
+    if not hardware_profile_id:
+        return {}
+    out: dict = {}
+    for k, devs in _kind_rows(db, hardware_profile_id).items():
+        if devs and all(_device_is_dead(*d) for d in devs):
+            status, disabled, err = devs[0]
+            why = "disabled by an operator" if disabled else f"benchmark {status}"
+            if err and not disabled:
+                why += f": {err.strip()[:160]}"
+            out[k.upper()] = why
+    return out
+
+
+def quarantined_queues(db, hardware_profile_id) -> Set[str]:
+    """Uppercased queue names to WITHHOLD from a worker because every device of
+    that accelerator kind is dead (failed / unsupported / admin-disabled).
+
+    Queue name == accelerator kind uppercased (CUDA, INTEL, NPU, ROCM), the same
+    convention _auto_dispatch_profiling and the worker's SupportedQueues() use.
+    A kind is quarantined only when it has >=1 device AND none of them is
+    schedulable, so a partially-working kind (one dead card of several) still
+    gets work and the per-device VRAM fit guard sorts out placement. CPU is
+    never quarantined here - a worker always keeps its CPU queue.
+
+    Deadlock escape: a device `failed` only because the benchmark IMAGE could
+    not be pulled (is_pull_failure) is not dead here, so the benchmark task can
+    still be claimed through its own queue. Real hardware/driver failures and
+    `unsupported`/disabled devices stay quarantined.
+    """
+    return set(quarantine_reasons(db, hardware_profile_id))
+
+
+_LOGGED_AT: dict = {}
+_LOG_EVERY_SECS = 600.0
+
+
+def _log_quarantine(hardware_profile_id, reasons: dict) -> None:
+    """Admin-facing WARNING naming the queue and why, throttled per
+    (profile, queue, reason) - the claim path polls every few seconds."""
+    import time
+    now = time.monotonic()
+    for queue, why in reasons.items():
+        key = (hardware_profile_id, queue, why)
+        if now - _LOGGED_AT.get(key, -_LOG_EVERY_SECS) < _LOG_EVERY_SECS:
+            continue
+        _LOGGED_AT[key] = now
+        logger.warning(
+            "Accelerator queue %s withheld for hardware profile %s: %s. "
+            "Re-run the benchmark (Workers > Benchmark) once fixed, or "
+            "re-enable the device, to clear it.",
+            queue, hardware_profile_id, why,
+        )
 
 
 def filter_worker_queues(db, hardware_profile_id, queues) -> list:
@@ -131,7 +223,10 @@ def filter_worker_queues(db, hardware_profile_id, queues) -> list:
     same "withhold a queue name from the claim attempt server-side" job this
     function already does for a dead accelerator, reused so build tasks can
     be paused without touching the claim SQL in routers/worker_tasks.py."""
-    dropped = quarantined_queues(db, hardware_profile_id)
+    reasons = quarantine_reasons(db, hardware_profile_id)
+    if reasons:
+        _log_quarantine(hardware_profile_id, reasons)
+    dropped = set(reasons)
     try:
         from services.build_queue_settings import (
             BUILD_QUEUE_NAME,

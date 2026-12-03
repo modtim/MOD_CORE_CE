@@ -59,7 +59,13 @@ type warmFake struct {
 	nodeOut string
 	pidOut  string
 	wipeOut string
+	daemonOut string // output of the daemon readiness probe
 	nextID  int
+	// KEEPWARM-ANY-NODE-113: optional file-bridge hooks (nil = 404 as before).
+	onArchive func(method, path, ctrID string, body []byte) (int, []byte)
+	onExec    func(ctrID string, cmds []string)
+	execCtr   map[string]string // exec id -> container id
+	ctrVol    map[string]string // container id -> first bind's volume
 }
 
 // prepOKLine is the byte-identical `ls -ld` text the legacy prep helper printed
@@ -70,8 +76,8 @@ const prepOKLine = "prep OK: drwxrwxrwx    4 root     root          4096 Nov 25 
 	"drwxrwxrwx    2 root     root          4096 Nov 25 15:18 /data/output "
 
 func newWarmFake() *warmFake {
-	return &warmFake{wipeOut: prepOKLine, pidOut: "3", nodeOut: "", execExit: 0,
-		execCmd: map[string][]string{}}
+	return &warmFake{daemonOut: "DAEMON_READY", wipeOut: prepOKLine, pidOut: "3", nodeOut: "", execExit: 0,
+		execCmd: map[string][]string{}, execCtr: map[string]string{}, ctrVol: map[string]string{}}
 }
 
 func (f *warmFake) cmdsFor(exID string) []string {
@@ -86,6 +92,7 @@ func (f *warmFake) outFor(cmds []string) string {
 	defer f.mu.Unlock()
 	var j string = strings.Join(cmds, " ")
 	if strings.Contains(j, "ps -e -o pid=") { return f.pidOut }
+	if strings.Contains(j, "DAEMON_READY") { return f.daemonOut }
 	if strings.Contains(j, "rm -rf /data/input") { return f.wipeOut }
 	return f.nodeOut
 }
@@ -155,6 +162,8 @@ func newWarmExec(t *testing.T, f *warmFake, on bool) (*Executor, *bytes.Buffer) 
 			if herr != nil { return }
 			buf.WriteString("HTTP/1.1 101 UPGRADED\r\nContent-Type: application/vnd.docker.raw-stream\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
 			buf.Flush()
+			f.mu.Lock(); var hook = f.onExec; var hctr = f.execCtr[exID]; f.mu.Unlock()
+			if hook != nil { hook(hctr, f.cmdsFor(exID)) }
 			io.WriteString(conn, string(demuxFrame(f.outFor(f.cmdsFor(exID)))))
 			conn.Close()
 			return
@@ -169,13 +178,31 @@ func newWarmExec(t *testing.T, f *warmFake, on bool) (*Executor, *bytes.Buffer) 
 			io.WriteString(w, s)
 		}
 		switch {
+		case strings.HasSuffix(p, "/archive") && f.onArchive != nil:
+			var seg = strings.Split(p, "/")
+			var cid string
+			for i := range seg { if seg[i] == "containers" && i+1 < len(seg) { cid = seg[i+1] } }
+			var raw []byte
+			if r.Method == "PUT" { raw, _ = io.ReadAll(r.Body) }
+			var code, out = f.onArchive(r.Method, r.URL.Query().Get("path"), cid, raw)
+			if r.Method == "GET" {
+				w.Header().Set("X-Docker-Container-Path-Stat",
+					"eyJuYW1lIjoiZGF0YSIsInNpemUiOjAsIm1vZGUiOjIxNDc0ODQ2NDcsIm10aW1lIjoiMjAyNi0wMS0wMVQwMDowMDowMFoiLCJsaW5rVGFyZ2V0IjoiIn0=")
+				w.Header().Set("Content-Type", "application/x-tar")
+			}
+			w.WriteHeader(code)
+			w.Write(out)
 		case strings.HasSuffix(p, "/volumes/create"):
 			f.mu.Lock(); f.nextID++; var vol string = "poolvol"+strconv.Itoa(f.nextID)
 			f.volCreates = append(f.volCreates, body); f.mu.Unlock()
 			send(201, `{"Name":"`+vol+`","Driver":"local","Labels":{}}`)
 		case strings.HasSuffix(p, "/containers/create"):
 			f.mu.Lock(); f.nextID++; var id string = "ctr"+strconv.Itoa(f.nextID)
-			f.creates = append(f.creates, body); f.mu.Unlock()
+			f.creates = append(f.creates, body)
+			if hcm, ok := body["HostConfig"].(map[string]any); ok {
+				if bl := warmAsList(hcm["Binds"]); len(bl) > 0 { f.ctrVol[id] = strings.SplitN(bl[0], ":", 2)[0] }
+			}
+			f.mu.Unlock()
 			send(201, `{"Id":"`+id+`","Warnings":[]}`)
 		case strings.HasSuffix(p, "/exec"):
 			// failNodeExec fails ONLY the NODE exec (the wipe/pid housekeeping
@@ -192,6 +219,7 @@ func newWarmExec(t *testing.T, f *warmFake, on bool) (*Executor, *bytes.Buffer) 
 			var cmds []string
 			if c, ok := body["Cmd"]; ok { for _, x := range warmAsList(c) { cmds = append(cmds, x) } }
 			f.execCmd[ex] = cmds
+			f.execCtr[ex] = strings.Split(strings.SplitN(p, "/containers/", 2)[1], "/")[0]
 			f.execCreates = append(f.execCreates, body); f.mu.Unlock()
 			send(201, `{"Id":"`+ex+`","Start":false}`)
 		case strings.Contains(p, "/exec/") && strings.HasSuffix(p, "/json"):
@@ -323,7 +351,8 @@ func TestWarmConfigFingerprintCoversCreateTimeConfig(t *testing.T) {
 		q = basePayload(); q.PidsLimit = 128; variants = append(variants, q)
 		q = basePayload(); q.ShmSizeMB = 256; variants = append(variants, q)
 		q = basePayload(); q.TmpfsMB = 64; variants = append(variants, q)
-		q = basePayload(); q.ContainerEnv = map[string]string{"INPUT_DIR": "/data/input", "EXTRA": "1"}; variants = append(variants, q)
+		// KEEPWARM-ANY-NODE-113: an extra env KEY no longer forks an EXEC-mode
+		// container (env is per exec, TestWarmDifferentExtraVariablesReuseContainer).
 		q = basePayload(); q.ContainerEnv = map[string]string{"INPUT_DIR": "/data/input", "MOD_TASK_TOKEN_URL": "http://x"}; variants = append(variants, q)
 	}
 	for i, v := range variants {
@@ -577,15 +606,15 @@ func TestWarmEnvPerCallAndNoSecretsAtCreate(t *testing.T) {
 		t.Fatalf("call 1: %v", rerr)
 	}
 	e.warmFinishCall(a)
-	// call 2 with a DIFFERENT credential set: the env hash changes, so the
-	// entry is RETIRED and the call runs cold — never re-exec'd with stale
-	// creds, and never the same container.
+	// call 2 with a DIFFERENT credential set (KEEPWARM-ANY-NODE-113): EXEC mode
+	// applies env per `docker exec` (the container is created with none), so
+	// the same container IS reused and call 2's exec carries call 2's creds.
 	var env2 = e.warmExecEnv(p, &transport.Credentials{MinIO: transport.MinIOCredentials{
 		Endpoint: "http://minio:9000", AccessKey: "AKnonce2", SecretKey: "SKnonce2",
 		SessionToken: "STnonce2"}, ModelCacheToken: "MCnonce2"}, "sha256:aaa")
 	var b, berr = e.warmAcquire(context.Background(), 12, 1, "sha256:aaa", p, warmPol(), "net1", env2)
-	if berr == nil && b != nil && b.containerID == a.containerID {
-		t.Fatalf("env change must NOT reuse the same container")
+	if berr != nil || b == nil || b.containerID != a.containerID {
+		t.Fatalf("exec-mode env change must reuse the same container: %v", berr)
 	}
 	// create-time bodies carry no credential material at all
 	for _, c := range f.creates {

@@ -241,10 +241,25 @@ def _jti_row(db: Session, stack_id: int, jti: str):
 
 def _burn_jti(db: Session, tenant_id: int, stack_id: int, jti: str,
               req_hash: str, run_id: Optional[int]) -> None:
-    db.add(models.StackOboTokenUse(
-        tenant_id=tenant_id, stack_id=stack_id, jti=jti,
-        request_hash=req_hash, workflow_run_id=run_id))
-    db.commit()
+    """FIX-OBO-DEVICE-REVIEW-FINDINGS-113 (F-5): the burn INSERT sits inside
+    its OWN savepoint, so a concurrent UNIQUE(stack_id, jti) collision (two
+    requests burning the SAME jti after trigger_workflow_run started a run for
+    each) poisons ONLY the failed INSERT — pre-fix the bare add+commit raised
+    IntegrityError all the way to a 500 with the run already started and the
+    jti left UNBURNED. A collision means the OTHER request burned it: same
+    posture as the refresh claim's lost race, so swallow it and keep the
+    transaction usable for the caller's later writes (run stamping, audit)."""
+    try:
+        with db.begin_nested():
+            db.add(models.StackOboTokenUse(
+                tenant_id=tenant_id, stack_id=stack_id, jti=jti,
+                request_hash=req_hash, workflow_run_id=run_id))
+            db.flush()
+    except IntegrityError:
+        # The lost race: another request already burned this (stack_id, jti).
+        # The savepoint rolled the failed INSERT back; the row exists, so the
+        # burn's contract holds — nothing left to do.
+        pass
 
 
 def _update_burn(db: Session, row, run_id: int) -> None:
@@ -323,6 +338,22 @@ def _subject_eligibility(db: Session, claims: dict, user, deny) -> None:
         _check_api_key_expiry(db, key_row)
     except HTTPException:
         deny("key_expired", 403, "user_not_permitted")
+
+
+def _disallowed_parameter_names(obo_cfg: dict, workflow_id: int,
+                                parameters: Optional[dict]) -> list:
+    """Names in ``parameters`` that the opt-in does not allow for this
+    workflow. ``obo_cfg['allowed_parameter_names']`` is
+    ``{"<workflow_id>": ["NAME", ...]}``. Fails CLOSED: a missing map, a
+    missing/non-list entry for the workflow, or an empty list allows nothing.
+    Names match exactly (case-sensitive)."""
+    if not parameters:
+        return []
+    amap = obo_cfg.get("allowed_parameter_names")
+    entry = amap.get(str(int(workflow_id))) if isinstance(amap, dict) else None
+    ok = {n for n in entry if isinstance(n, str)} \
+        if isinstance(entry, list) else set()
+    return sorted(str(k) for k in parameters if k not in ok)
 
 
 @router.post("/{stack_id}/on-behalf-of/runs", summary="Start a run for the user (OBO)",
@@ -438,6 +469,17 @@ async def stack_obo_run(
         if not isinstance(allowed, list) or not allowed \
                 or int(db_version.workflow_id) not in [int(a) for a in allowed]:
             deny("workflow_not_allowed", 403, "workflow_not_allowed")
+
+        # OBO-ALLOWED-PARAMETER-NAMES (V:1.1.3): the run-start ``parameters``
+        # become ``extra_variables`` and override ANY node variable (incl. the
+        # Stack Service Call node's STACK_ID/SERVICE/METHOD/PATH). Only names
+        # in this workflow's allowed_parameter_names list pass; no list for the
+        # workflow (the default for every existing opt-in) = no parameters.
+        bad = _disallowed_parameter_names(
+            obo_cfg, int(db_version.workflow_id), body.parameters)
+        if bad:
+            deny("parameter_not_allowed", 422,
+                 "parameter_not_allowed: " + ", ".join(bad[:10]))
 
         req_hash = _request_hash(body.model_dump())
         result["idem_hash"] = req_hash
@@ -907,17 +949,22 @@ async def stack_obo_refresh(
         except (TypeError, ValueError):
             deny("chain_origin_unknown", 403, GENERIC_401)
         total_s, max_count = _refresh_limits(db)
-        now = int(time.time())
-        if now - origin_iat > total_s:
-            deny("chain_expired", 403,
-                 "The delegation chain exceeded its window.")
-        # FIX-OBO-REFRESH-REVIEW-1129 (I-5): the chain's identity is the
-        # ORIGINAL token's jti (resolved from the LEDGER), not the mint second.
+        # FIX-OBO-DEVICE-REVIEW-FINDINGS-113 (F-4, defensive reorder): the
+        # chain identity and the DEPTH cap are resolved BEFORE the window
+        # deny, so a chain that is BOTH expired AND over-deep answers with the
+        # depth refusal — the chain's identity is what the window is measured
+        # against, and a chain already over the count cap must never be
+        # reported as merely expired. Detail strings stay byte-identical
+        # (test_stack_obo_refresh_1129.py asserts the window string verbatim).
         origin_jti = _chain_origin_jti(db, int(stack.id), old_jti) or old_jti
         depth = _refresh_depth(db, int(stack.id), origin_jti)
         if depth >= max_count:
             deny("chain_too_long", 403,
                  "The delegation chain exceeded its refresh count.")
+        now = int(time.time())
+        if now - origin_iat > total_s:
+            deny("chain_expired", 403,
+                 "The delegation chain exceeded its window.")
 
         if not _refresh_rate_ok(db, int(stack.id), int(user.id)):
             deny("rate_limited", 429, "Too many on-behalf-of refreshes")

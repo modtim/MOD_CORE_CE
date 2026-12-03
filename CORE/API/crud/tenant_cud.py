@@ -30,6 +30,13 @@ from services.debug_mode import is_debug_mode
 # Capability table. Used for the Admin role.
 _ALL_CAPABILITIES = object()
 
+# FIX-CHATLOG-ADMIN-IMPLIES-113 [V:1.1.3]: capabilities that are NEVER part of a
+# default role grant, not even the Admin role's "everything". They are held only
+# through an explicit grant to a named user (the readers route) or a role an
+# operator built on purpose. Owner rule: tenant admin does not imply reading
+# conversation bodies. Keyed (ResourceType name, capability name).
+EXPLICIT_ONLY_CAPABILITIES = frozenset({("TENANT", "read_conversation_bodies")})
+
 # Ordered list of (name, description, capabilities-spec). Capabilities-spec is
 # either _ALL_CAPABILITIES (resolves to every Capability row) or a list of
 # (ResourceType, capability_name) tuples.
@@ -155,7 +162,7 @@ def ensure_tenant_system_roles(db: Session, tenant_id: int) -> dict:
 
     def _resolve_caps(spec):
         if spec is _ALL_CAPABILITIES:
-            return list(all_caps)
+            return [c for c in all_caps if _cap_key(c) not in EXPLICIT_ONLY_CAPABILITIES]
         out = []
         for resource_type_str, cap_name in spec:
             rt = getattr(models.ResourceType, resource_type_str, None)
@@ -226,6 +233,15 @@ def ensure_tenant_system_roles(db: Session, tenant_id: int) -> dict:
                     ]
                     if missing:
                         existing.capabilities = list(existing.capabilities) + missing
+            if existing.is_system_role and cap_spec is _ALL_CAPABILITIES:
+                # Reconcile (existing installs): Admin used to be auto-granted
+                # every catalogue row, including the explicit-only ones. Remove
+                # ONLY that role-level link; user-level ResourcePermission rows
+                # (the readers route) and other roles are never touched.
+                keep = [c for c in existing.capabilities
+                        if _cap_key(c) not in EXPLICIT_ONLY_CAPABILITIES]
+                if len(keep) != len(existing.capabilities):
+                    existing.capabilities = keep
             result[name] = existing
             continue
 

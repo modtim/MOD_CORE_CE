@@ -83,6 +83,7 @@ from . import (
     identity_tenancy as _d_identity_tenancy,
     stack_variables as _d_stack_variables,
     stack_seed as _d_stack_seed,
+    stack_call_grants as _d_stack_call_grants,
     persistent_stacks as _d_persistent_stacks,
     llm_governance as _d_llm_governance,
 )
@@ -115,6 +116,9 @@ router.include_router(_d_stack_variables.router, prefix="/stacks")
 # `persistent_stacks` sub-router so `/{stack_id}/seed...` tails are not
 # shadowed by anything that sub-router registers at the same depth.
 router.include_router(_d_stack_seed.router, prefix="/stacks")
+# BUILD-INGRESS-STACKCALL-GRANTS-113 — /stacks/{id}/call-grants (before the
+# `persistent_stacks` sub-router so its bare /{stack_id} tails never shadow it).
+router.include_router(_d_stack_call_grants.router, prefix="/stacks")
 # 27.6.s3 — the admin bench trigger + profile read-back. Included BEFORE the
 # `persistent_stacks` sub-router so its `/{stack_id}/bench(-profile)` tails are
 # matched ahead of anything that sub-router registers at the same depth

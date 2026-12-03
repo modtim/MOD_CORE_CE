@@ -5,7 +5,14 @@ import { apiUrl } from "@/lib/runtime-config";
 import { getApiUrl, getDashboardUrl } from "@/lib/urls";
 
 import React, { useState, useEffect, useCallback, useRef } from "react";
-import ReactFlow, { ReactFlowProvider, Background, Controls, MiniMap, Panel, Node, NodeMouseHandler } from "reactflow";
+import ReactFlow, { ReactFlowProvider, Background, Controls, MiniMap, Panel, Node, NodeMouseHandler, useReactFlow } from "reactflow";
+import {
+  CANVAS_MIN_ZOOM,
+  FIT_VIEW_OPTIONS,
+  configPanelWidth,
+  effectiveSidebarWidth,
+  legendStartsExpanded,
+} from "@/lib/canvas-layout";
 import "reactflow/dist/style.css";
 import { Button } from "@/components/ui/button";
 import { ArrowLeft, Loader2 } from "lucide-react";
@@ -272,6 +279,17 @@ const WorkflowBuilderContent = () => {
   // capability and HIDE the entry when it's absent (mega-qa-hardening).
   const [canStackAuthor, setCanStackAuthor] = useState(false);
   const [isLegendExpanded, setIsLegendExpanded] = useState(true);
+  // FIX-WB-SMALL-SCREEN-113 — viewport width drives the compact layout
+  // (narrower side panels, legend collapsed, wrapped toolbar). SSR-safe default.
+  const [viewportWidth, setViewportWidth] = useState<number>(1920);
+  const { fitView } = useReactFlow();
+  useEffect(() => {
+    const update = () => setViewportWidth(window.innerWidth);
+    update();
+    if (!legendStartsExpanded(window.innerWidth)) setIsLegendExpanded(false);
+    window.addEventListener("resize", update);
+    return () => window.removeEventListener("resize", update);
+  }, []);
   const [recommendedNodes, setRecommendedNodes] = useState<NodeDefinitionUI[]>([]);
   const [isLoadingNodes, setIsLoadingNodes] = useState(true);
 
@@ -357,6 +375,16 @@ const WorkflowBuilderContent = () => {
   // One fetch per workflow load, no polling: the label only changes when a
   // new run is triggered with differently-labelled inputs. Fail-OPEN — a
   // fetch/parse hiccup clears the marking, never blocks the builder.
+  // FIX-WB-SMALL-SCREEN-113 — the <ReactFlow fitView> prop only runs at mount,
+  // before a saved workflow's nodes arrive, so a loaded graph kept the
+  // default viewport and fell off a small canvas. Refit once per workflow load.
+  useEffect(() => {
+    if (!api.currentWorkflow?.id) return;
+    const t = setTimeout(() => fitView(FIT_VIEW_OPTIONS), 350);
+    return () => clearTimeout(t);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [api.currentWorkflow?.id]);
+
   const wfLabelKey = `${api.currentWorkflow?.id ?? ""}:${api.currentVersionNumber ?? ""}`;
   useEffect(() => {
     let cancelled = false;
@@ -1960,7 +1988,7 @@ const WorkflowBuilderContent = () => {
       <nav
         role="navigation"
         aria-label="Workflow builder node library"
-        style={{ width: sidebarWidth }}
+        style={{ width: effectiveSidebarWidth(sidebarWidth, viewportWidth) }}
         className="flex-shrink-0 border-r p-4 bg-sidebar text-sidebar-foreground flex flex-col overflow-hidden min-h-0"
       >
         <div className="flex-shrink-0">
@@ -2100,6 +2128,8 @@ const WorkflowBuilderContent = () => {
           nodeTypes={nodeTypes}
           edgeTypes={edgeTypes}
           fitView
+          fitViewOptions={FIT_VIEW_OPTIONS}
+          minZoom={CANVAS_MIN_ZOOM}
           // R-038 — make node wrappers keyboard-focusable (tabIndex=0) so Tab
           // reaches each node; React Flow then handles Enter/Space (select),
           // Delete (deleteKeyCode above) and arrow-key movement natively.
@@ -2273,7 +2303,7 @@ const WorkflowBuilderContent = () => {
             )}
         </ReactFlow>
         </NodeStackBindingsProvider>
-          <div style={{ position: 'absolute', top: 10, right: 10, zIndex: 5 }} className="flex items-center gap-2">
+          <div style={{ position: 'absolute', top: 10, right: 10, maxWidth: 'calc(100% - 20px)', zIndex: 5 }} className="flex items-center justify-end flex-wrap gap-2">
             {/* Standalone Workflow Builder (formerly "Wizard") button
                 removed — entry point is now the Functions menu on the
                 node-library bar, second-from-top. The panel itself
@@ -2647,7 +2677,7 @@ const WorkflowBuilderContent = () => {
       />
 
       {selectedNode && (
-        <div className="w-80 border-l p-4 bg-gray-50">
+        <div className="flex-shrink-0 border-l p-4 bg-gray-50 overflow-y-auto" style={{ width: configPanelWidth(viewportWidth) }}>
           <NodeConfigPanel
             node={selectedNode as WorkflowNode}
             updateNodeData={updateNodeData}

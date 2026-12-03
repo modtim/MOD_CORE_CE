@@ -102,6 +102,56 @@ It should appear as **Active** in **Dashboard → Workers** within a few
 seconds of its first heartbeat. A new worker waits as **Pending** until you click **Approve** on its row in **Dashboard > Workers** (or tick **Auto-approve** when you generate the command). An expired enrolment token is refused at setup: generate a new command.
 Enrollment status is also readable directly: `GET /v1/workers/enroll/status/{worker_name}`.
 
+### Bare `docker run` recipe (remote GPU worker, ad-hoc)
+
+Keep the standard path first: **Dashboard → Add Worker → Generate Setup Command**
+is the recommended way to run a remote worker. Use a bare `docker run` only for
+ad-hoc GPU work (testing a node against a GPU machine); it is not a full
+production deployment. A bare run with only `API_URL` and `BOOTSTRAP_TOKEN`
+does not work: the flags below are all needed.
+
+Copy the enrollment token into a file; never paste it into a shell command line.
+
+```bash
+mkdir -p /tmp/mod-gpu-state
+cat > /tmp/mod-gpu-worker.env <<'ENV'
+API_URL=http://<api-host>:<api-port>
+BOOTSTRAP_TOKEN=<token>
+WORKER_NAME=<worker-name>
+MOD_TASK_TOKEN_PORT=<free-port>
+MOD_TASK_TOKEN_HOST=127.0.0.1
+MOD_WORKER_STATE_DIR=/tmp/mod-gpu-state
+ENV
+docker run -d \
+  --network host \
+  --user 0 \
+  --gpus all \
+  --env-file /tmp/mod-gpu-worker.env \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v /tmp/mod-gpu-state:/tmp/mod-gpu-state \
+  <worker-image>
+```
+
+- `--network host`: the worker reaches the API over the host's own network. On a
+  bridge network, `host.docker.internal` resolves to a gateway that refuses the
+  token endpoint.
+- `MOD_TASK_TOKEN_PORT`: pick a port that no other worker on this machine uses.
+  A bare-metal worker already listens on its default token port, and a taken
+  port makes the container exit.
+- `MOD_TASK_TOKEN_HOST=127.0.0.1`: the token endpoint is reached over loopback.
+- `MOD_WORKER_STATE_DIR`: set it, and mount that same directory at the same
+  host path. The task credentials bind is resolved by the host daemon.
+- `--user 0`: the worker writes Docker credentials and runs node containers.
+- `--gpus all` passes NVIDIA GPUs. Use the vendor flag for AMD or Intel so the
+  worker detects the accelerator.
+- The docker socket mount lets the worker launch node containers.
+- Cleanup: `docker stop` and `docker rm` the container, remove the env file and
+  the state dir, and remove the worker image if nothing else uses it.
+
+> A worker that has the docker socket also runs its own disk cleanup: above
+> about 85% disk usage it light-prunes images on the machine's Docker daemon,
+> which can remove images that other jobs on a shared daemon still need.
+
 ## Hardware Tags
 
 Workers auto-detect their GPU type (CUDA, ROCm, Intel). You can add custom tags

@@ -258,7 +258,7 @@ def record_chunk(
         error = bool(verdict.get("error"))
 
     if not duplicate and not truncated and not blocked:
-        stored = _stored_bytes(client, bucket, prefix)
+        stored = job_stored_bytes(job.id, client, bucket, prefix)
         if stored + len(payload) > cap:
             job.output_truncated = True
             truncated = True
@@ -270,6 +270,12 @@ def record_chunk(
                 content_type="application/octet-stream",
             )
             accepted = True
+            if stored == _JOB_STORED_BYTES.get(job.id):
+                # Only carry the total forward when it came from our own cache
+                # (a fresh walk already reflects the true stored bytes; adding
+                # this chunk to it would double-count a chunk another request
+                # in this process had already stored).
+                _note_job_stored_bytes(job.id, stored + len(payload))
 
     closed = False
     if blocked and job.status in ("queued", "running"):
@@ -399,7 +405,16 @@ def _alert_blocked_chunk(db: Session, job: "models.WorkerHostExecJob",
 
 def _stored_bytes(client, bucket: str, prefix: str) -> int:
     """Total bytes of stored chunk objects under `prefix` (list is
-    bounded by the cap: we stop summing once it is reached)."""
+    bounded by the cap: we stop summing once it is reached).
+
+    WORKER-OUTPUT-CAP-6MB-113 (V:1.1.3) — this is the expensive half of the
+    ingest: one full LIST of the chunk prefix PER CHUNK made the live tail and
+    the ingest quadratic in stored bytes (measured: ~6 MB of output took ~80 s
+    of LIST round-trips, and past that the job stalled). `job_stored_bytes`
+    below answers the same number from a per-job cache that is seeded by ONE
+    LIST and then carried forward by the caller; this function stays the
+    single source of truth for a cache miss (and for a fresh process).
+    """
     total = 0
     for obj in client.list_objects(bucket, prefix=prefix):
         try:
@@ -407,6 +422,39 @@ def _stored_bytes(client, bucket: str, prefix: str) -> int:
         except (TypeError, ValueError):
             continue
     return total
+
+
+# WORKER-OUTPUT-CAP-6MB-113 — per-job running total of stored chunk bytes, so
+# the cap check costs ONE list per job per process instead of one per chunk.
+# A cache miss (first chunk, a restarted process, or the bounded reset below)
+# falls back to the exact `_stored_bytes` walk, so the cap is never guessed:
+# the cache only ever removes redundant LISTs, it never changes what the cap
+# decides. Bounded like `_CE_SCAN_UNAVAILABLE_WARNED` above: a long-lived
+# process must not keep one entry per host-exec job ever run.
+_JOB_STORED_BYTES: dict = {}
+_JOB_STORED_BYTES_MAX = 4096
+
+
+def job_stored_bytes(job_id, client, bucket: str, prefix: str) -> int:
+    """Stored chunk bytes for one job: the cached total when we have one,
+    else one exact walk (`_stored_bytes`) which also seeds the cache."""
+    cached = _JOB_STORED_BYTES.get(job_id)
+    if cached is not None:
+        return cached
+    total = _stored_bytes(client, bucket, prefix)
+    _note_job_stored_bytes(job_id, total)
+    return total
+
+
+def _note_job_stored_bytes(job_id, total: int) -> None:
+    if len(_JOB_STORED_BYTES) >= _JOB_STORED_BYTES_MAX:
+        _JOB_STORED_BYTES.clear()
+    _JOB_STORED_BYTES[job_id] = total
+
+
+def forget_job_stored_bytes(job_id) -> None:
+    """Drop one job's cached total (a test/restart seam; a miss is fine)."""
+    _JOB_STORED_BYTES.pop(job_id, None)
 
 
 def list_chunks(job: "models.WorkerHostExecJob") -> list:
@@ -441,6 +489,173 @@ def next_chunks(job: "models.WorkerHostExecJob", seen: set) -> list:
     is (seq, stream), so `seen` keeps emission monotonic)."""
     return [c for c in list_chunks(job)
             if (c["seq"], c["stream"]) not in seen]
+
+
+# ---------------------------------------------------------------------------
+# BUILD-BINARY-OUTPUT-DOWNLOAD-113 (V:1.1.3) — the BINARY download half.
+#
+# `list_chunks` above is the snapshot shape the Scarecrow ask is about: it
+# base64-encodes every chunk into one JSON list, so a caller that wants the
+# bytes pays a 4/3 expansion plus a JSON parse (measured ~13 s per MB). The
+# download route instead streams the SAME stored chunk objects back
+# untransformed as application/octet-stream. These helpers never base64 and
+# never build the whole object in memory: ONE LIST gives the manifest (sizes
+# come off the LIST itself, no per-object HEAD), then bytes are streamed
+# chunk-by-chunk, so an 8 MB output costs one list + one GET per chunk.
+# ---------------------------------------------------------------------------
+
+
+def chunk_index(job: "models.WorkerHostExecJob", stream: str = "stdout") -> list:
+    """Manifest of the stored chunks a download would serve:
+    [{seq, stream, key, size}] in the order the bytes are concatenated.
+
+    `stream` picks which stream's bytes the route serves: "stdout" or
+    "stderr" (ONE stream) or "both" (every stdout chunk in seq order, then
+    every stderr chunk in seq order — a stable, documented concatenation,
+    NOT an interleaved merge, because the ingest has no cross-stream clock).
+
+    Sizes come from the LIST response, so the manifest costs ONE list and
+    no extra round-trips; that total is what Content-Length and the Range
+    arithmetic use.
+    """
+    client = get_output_client()
+    bucket = _bucket_for_job(job)
+    prefix = _prefix_for(job.id)
+    rows = []
+    for obj in client.list_objects(bucket, prefix=prefix):
+        seq = _seq_from_key(obj.key)
+        if seq is None:
+            continue
+        st = _stream_from_key(obj.key)
+        if st not in ("stdout", "stderr"):
+            continue
+        if stream != "both" and st != stream:
+            continue
+        try:
+            size = int(getattr(obj, "size", 0) or 0)
+        except (TypeError, ValueError):
+            size = 0
+        rows.append({"seq": seq, "stream": st, "key": obj.key, "size": size})
+    rows.sort(key=lambda r: (0 if r["stream"] == "stdout" else 1, r["seq"]))
+    return rows
+
+
+def output_total_bytes(rows: list) -> int:
+    """Concatenated size of a manifest (the Content-Length of the download)."""
+    return sum(int(r["size"]) for r in rows)
+
+
+def _close_object(resp) -> None:
+    """Return one fetched object's connection. The storage client is SHARED
+    across requests, so a connection leaked per chunk would exhaust its pool
+    on a multi-MB download. Both minio closers are tried; neither may raise
+    out of a generator that is already on its way to the client."""
+    for name in ("release_conn", "close"):
+        fn = getattr(resp, name, None)
+        if callable(fn):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001 - closing must not mask the stream
+                pass
+
+
+def iter_output_bytes(job: "models.WorkerHostExecJob", rows: list):
+    """Yield the stored chunk bytes in manifest order, untransformed.
+
+    A chunk that vanished between the LIST and its GET is skipped (same
+    posture as `list_chunks`); any other storage error propagates so the
+    response is visibly broken rather than silently short.
+    """
+    client = get_output_client()
+    bucket = _bucket_for_job(job)
+    for row in rows:
+        try:
+            resp = client.get_object(bucket, row["key"])
+        except Exception as e:  # noqa: BLE001 -- absent mid-stream: skip
+            if not _object_absent(e):
+                raise
+            continue
+        try:
+            yield resp.read()
+        finally:
+            _close_object(resp)
+
+
+def iter_output_range_bytes(job: "models.WorkerHostExecJob", rows: list,
+                            start: int, end: int):
+    """Yield the inclusive byte slice [start, end] of the concatenated output.
+
+    Walks the manifest so a range that spans a chunk boundary crosses it
+    correctly, and stops as soon as the manifest passes `end` — a 1 KB range
+    at the head of an 8 MB output reads ONE chunk, not the whole object.
+    """
+    client = get_output_client()
+    bucket = _bucket_for_job(job)
+    pos = 0
+    for row in rows:
+        size = int(row["size"])
+        if size <= 0:
+            continue
+        chunk_start, chunk_end = pos, pos + size - 1
+        if chunk_end >= start and chunk_start <= end:
+            lo = max(start, chunk_start) - chunk_start
+            hi = min(end, chunk_end) - chunk_start
+            try:
+                resp = client.get_object(bucket, row["key"])
+            except Exception as e:  # noqa: BLE001 -- absent mid-range: skip
+                if not _object_absent(e):
+                    raise
+                pos = chunk_end + 1
+                continue
+            try:
+                yield resp.read()[lo:hi + 1]
+            finally:
+                _close_object(resp)
+        pos = chunk_end + 1
+        if pos > end:
+            break
+
+
+def parse_range(header: str, total: int) -> tuple:
+    """Interpret ONE `Range: bytes=...` header against a `total`-byte object.
+
+    Returns ("range", start, end) with both ends INCLUSIVE, or
+    ("unsatisfiable", None, None) when the range is syntactically a byte
+    range but lies outside the object (the caller answers 416 +
+    `Content-Range: bytes */total`), or ("full", None, None) when the header
+    is not something this route should honour (a multi-range header, a
+    non-bytes unit, or malformed syntax) — per RFC that is a plain 200 with
+    the whole body, NOT an error, so a client sending a range we do not
+    parse still gets correct bytes.
+    """
+    raw = (header or "").strip()
+    if "," in raw or "=" not in raw:
+        return ("full", None, None)
+    unit, _, spec = raw.partition("=")
+    if unit.strip().lower() != "bytes":
+        return ("full", None, None)
+    spec = spec.strip()
+    if not spec or "-" not in spec:
+        return ("unsatisfiable", None, None)
+    first, _, last = spec.partition("-")
+    first, last = first.strip(), last.strip()
+    try:
+        if first == "":
+            # suffix form: last N bytes
+            n = int(last)
+            if n <= 0:
+                return ("unsatisfiable", None, None)
+            if total == 0:
+                return ("unsatisfiable", None, None)
+            start = max(0, total - n)
+            return ("range", start, total - 1)
+        start = int(first)
+        end = (total - 1) if last == "" else int(last)
+    except ValueError:
+        return ("unsatisfiable", None, None)
+    if start < 0 or start >= total or end < start:
+        return ("unsatisfiable", None, None)
+    return ("range", start, min(end, total - 1))
 
 
 async def stream_events(db: Session, job: "models.WorkerHostExecJob"):

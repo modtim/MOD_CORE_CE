@@ -28,7 +28,6 @@ FORBIDDEN_PATHS = [
     "/.license/",
     "license_key",
     "installation_id",
-    "Dockerfile.protected",
     "CORE/API/routers/billing.py",
     "CORE/API/utils/stripe_api.py",
     "vault-init.sh",

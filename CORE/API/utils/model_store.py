@@ -252,7 +252,7 @@ def _redis_client():
         import redis as _redis
         return _redis.Redis.from_url(os.getenv("REDIS_URL", "redis://redis:6379/2"))
     except Exception as e:  # noqa: BLE001 — cache is best-effort
-        logger.debug("model_store: redis unavailable (%s); using process cache", e)
+        logger.debug("model_store: Valkey unavailable (%s); using process cache", e)
         return None
 
 

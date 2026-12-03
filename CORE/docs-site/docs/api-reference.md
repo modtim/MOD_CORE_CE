@@ -309,7 +309,47 @@ These follow the same patterns; see `/docs` for full schemas:
 
 ## Calling a stack service through MOD
 
+Send the request with your key in the `X-API-Key` header:
+
+```bash
+curl -s -X POST "$BASE/v1/stacks/<stack-id>/services/<service>/call/echo" \
+  -H "X-API-Key: sk_xxxxxxxxxxxxxxxxxxxxxxxx" \
+  -H "Content-Type: application/json" \
+  -d '{"ping": "pong"}'
+```
+
+- **Use `X-API-Key`, not `Authorization: Bearer`.** On this route the raw key goes in the `X-API-Key` header. `Authorization: Bearer <api key>` is **not** an API-key spelling: the bearer slot takes an OAuth token from the exchange above, and a raw `sk_` key sent there returns `401`.
+- **A stack-pinned (deploy) key is refused on `/call`.** Those keys act only on their own stack's operational routes (deploy/revert/logs/backups/seed); a call route answers `403`.
+- **An app key may call only its own App's target stack and service.** Any other stack (or another service of it) answers `403` with the sentence "this key is bound to an app and cannot call this stack; use a personal user key". A personal user key (no app bound) calls any service of a stack its tenant owns.
+
 Identity-style request headers (`x-user*`, `x-tenant*`, `x-auth*`, `x-forwarded-*`, `x-mod-*`, `x-actor*`, `x-caller*`, `x-owner*`, `x-permission*`, `x-uid*`, `x-sub*`, `x-whoami*` and similar) sent by callers are removed before MOD forwards a stack call; use an app-prefixed header name for your own tokens (for example `X-<yourapp>-Token`). Identity of the caller, when enabled by the platform setting `stacks.call_identity_claim_enabled` (default off), is in the signed stack-call token (the `Authorization: Bearer` MOD adds), not in headers.
+
+**Find the stacks you may call.** `GET /v1/me/callable-stacks` lists the stacks in your own tenant that you may call through MOD, so a plain member (who cannot list `/v1/stacks`, which needs the `stack:author` capability) can still discover them. It accepts the same credentials as `/call` (user token, user API key, app key, stack identity) and only ever answers for the caller's own tenant. Each entry has `id`, `name`, `status`, `services` (the names of the HTTP services you can call) and `granted`. While the platform setting `stacks.call_grants_enforce` is `observe` (the default) every stack with a callable service is listed and `granted` shows whether `enforce` would allow the call; when it is `enforce` only stacks with a matching call grant are listed. The reply carries no addresses, ports, worker names, compose spec, environment or secrets. The top-level `mode` field says which setting is active.
+
+## Discovering the API base
+
+MOD publishes a small, unauthenticated **discovery document** — the same `.well-known` convention the JSON Web Key Set lives under:
+
+```bash
+curl -s "$BASE/.well-known/mod-configuration"
+```
+
+```json
+{
+  "product": "MOD",
+  "version": "1.1.2",
+  "api_base": "https://api.your-domain",
+  "llm_base": "https://api.your-domain/v1/llm",
+  "stack_call_base_template": "https://api.your-domain/v1/stacks/{stack_id}/services/{service}/call/{path}",
+  "auth": { "header": "X-API-Key", "token_url": "https://api.your-domain/v1/api-keys/token" },
+  "docs_url": "https://api.your-domain/docs"
+}
+```
+
+- `api_base` is the origin this API is being served from; `llm_base` and `stack_call_base_template` hang off it, so one fetch gives every base URL an integration needs.
+- The document only names itself when the host is a **public** address. On a local or LAN install (`localhost`, an IP, an internal name) `api_base` comes back as an empty string — nothing private is ever printed. To pin the public origin on a hosted install, set the platform setting `platform.public_api_url` to your `https://<your-api-host>` origin (Dashboard → Gearworks - Settings → Platform Settings); the document then reports exactly that, for every caller.
+- `docs_url` is present only when the origin is known (the example above is a hosted install; a local install omits it).
+- Replace `https://api.your-domain` with your own API origin — on a local install (`localhost:8000`, an IP, an internal name) the document cannot tell a public address from a private one, so it leaves the URLs empty instead of guessing. The route is rate limited per client IP; a caller that hits the cap gets `429`.
 
 ## Rate limits
 

@@ -192,6 +192,14 @@ class BuildPlan(BaseModel):
     # the I/O entrypoint patch + non-root USER injection.
     passthrough_dockerfile: Optional[str] = None
 
+    # Git mode: the repo to check out INTO the image. The build context
+    # holds only the rendered Dockerfile + entrypoint.sh, never the repo,
+    # so the renderer clones it (bounded) instead of `COPY . <workdir>`.
+    # repo_url is a clean clone URL (web /tree/<ref> forms already split
+    # into url + ref by node_builder.git_url).
+    repo_url: Optional[str] = None
+    repo_ref: Optional[str] = None
+
     # Script mode: the user's pasted body (python/bash/node/etc.)
     # and the on-disk filename the renderer should embed it as.
     # Renderer base64-decodes the body into `<workdir>/<script_filename>`

@@ -41,9 +41,26 @@ from cog_grants import (  # Gate 30: sharing-grant read model
     set_cog_grant_invitation_context, CogShareSpec)
 from resource_permissions import sync_cog_permission_grants, revoke_stale_cog_share_caps
 from services._base import ServiceError
+from services import outbound_webhooks as owb
 import crud.bulk_permissions as crud
 
 logger = logging.getLogger(__name__)
+
+
+def _emit_access_event(db, tenant_id: int, primary_event: str, changes) -> None:
+    """Fire one signed `access.*` webhook event for a batch of grant changes
+    (12-01.DOROTHY-3 — revocations must reach an app's index quickly).
+
+    Called after the bulk operation's single atomic commit, on the webhook
+    module's background thread + session, and swallowed: a webhook failure
+    must never turn a committed bulk grant/revoke into an error.
+    """
+    if not changes:
+        return
+    try:
+        owb.dispatch_access_event_background(tenant_id, primary_event, changes)
+    except Exception:  # noqa: BLE001 — notification must not break the batch
+        pass
 
 
 def _check_user_capability_on_cog(db: Session, user_id: int, cog_id: int, capability: str) -> bool:
@@ -82,6 +99,7 @@ def bulk_grant_permissions(
     results = []
     successful = 0
     failed = 0
+    access_rows: list = []  # 12-01.DOROTHY-3: batched into one webhook event
 
     # Check that user has can_share on all target folders
     for cog_id in request.cog_ids:
@@ -190,6 +208,15 @@ def bulk_grant_permissions(
                         "permission_id": (new_perm.id if new_perm else None),
                     })
                     successful += 1
+                    # 12-01.DOROTHY-3: collect for the single post-commit
+                    # `access.granted` webhook event (one POST per endpoint for
+                    # the whole batch, not one per grant).
+                    access_rows.append({
+                        "resource_type": "cog", "resource_id": cog_id,
+                        "target_user_id": user_id,
+                        "permission_id": (new_perm.id if new_perm else None),
+                        "level": request.permission_level,
+                    })
 
                 except Exception as e:
                     db.rollback()
@@ -252,6 +279,12 @@ def bulk_grant_permissions(
         logger.error("Failed to commit bulk operation: %s", e)
         raise ServiceError("Failed to commit bulk operation", code="internal_error")
 
+    # 12-01.DOROTHY-3: one signed access.granted event for the whole batch,
+    # fired AFTER the atomic commit so a subscriber never indexes a grant that
+    # rolled back.
+    _emit_access_event(db, current_user.tenant_id,
+                       owb.EVENT_ACCESS_GRANTED, access_rows)
+
     return {
         "total_requested": len(results),
         "successful": successful,
@@ -272,6 +305,7 @@ def bulk_revoke_permissions(
 ) -> Dict[str, Any]:
     """Revoke multiple permissions at once. See router docstring for contract."""
     results = []
+    access_rows: list = []  # 12-01.DOROTHY-3: batched into one webhook event
     successful = 0
     failed = 0
 
@@ -340,6 +374,16 @@ def bulk_revoke_permissions(
             # audit trail preserved). commit=False — the bulk op commits once.
             revoke_cog_grant_by_id(db, permission_id,
                                    revoked_by_user_id=current_user.id, commit=False)
+            # 12-01.DOROTHY-3: collect for the single post-commit access.revoked
+            # event — this is the line's point: the app's index must drop these
+            # files as soon as the revoke commits.
+            access_rows.append({
+                "resource_type": perm.target_type.value, "resource_id": perm.target_id,
+                "target_user_id": perm.user_id,
+                "team_id": perm.team_id,
+                "keycloak_group_id": perm.keycloak_group_id,
+                "permission_id": perm.id, "level": perm.level.value,
+            })
 
             results.append({
                 "permission_id": permission_id,
@@ -363,6 +407,11 @@ def bulk_revoke_permissions(
         logger.error("Failed to commit bulk revoke: %s", e)
         raise ServiceError("Failed to commit bulk revoke", code="internal_error")
 
+    # 12-01.DOROTHY-3: one signed access.revoked event for the whole batch,
+    # post-commit, so an app's index drops these files immediately.
+    _emit_access_event(db, current_user.tenant_id,
+                       owb.EVENT_ACCESS_REVOKED, access_rows)
+
     return {
         "total_requested": len(request.permission_ids),
         "successful": successful,
@@ -385,6 +434,7 @@ def bulk_extend_expiration(
         raise ServiceError("extend_by_days must be positive", code="bad_request")
 
     results = []
+    access_rows: list = []  # 12-01.DOROTHY-3: batched into one webhook event
     successful = 0
     failed = 0
 
@@ -463,6 +513,13 @@ def bulk_extend_expiration(
                 "status": "extended",
             })
             successful += 1
+            # 12-01.DOROTHY-3: an expiry change is an access change (the grant
+            # lapses at a new moment, which is a future revocation).
+            access_rows.append({
+                "resource_type": perm.target_type.value, "resource_id": perm.target_id,
+                "target_user_id": perm.user_id,
+                "permission_id": perm.id, "level": perm.level.value,
+            })
 
         except Exception as e:
             results.append({
@@ -479,6 +536,10 @@ def bulk_extend_expiration(
         db.rollback()
         logger.error("Failed to commit bulk extend: %s", e)
         raise ServiceError("Failed to commit bulk extend", code="internal_error")
+
+    # 12-01.DOROTHY-3: post-commit access.updated event for the batch.
+    _emit_access_event(db, current_user.tenant_id,
+                       owb.EVENT_ACCESS_UPDATED, access_rows)
 
     return {
         "total_requested": len(request.permission_ids),
@@ -515,6 +576,7 @@ def bulk_update_capabilities(
         raise ServiceError("At least one capability must be specified", code="bad_request")
 
     results = []
+    access_rows: list = []  # 12-01.DOROTHY-3: batched into one webhook event
     successful = 0
     failed = 0
 
@@ -597,6 +659,15 @@ def bulk_update_capabilities(
                 "status": "updated",
             })
             successful += 1
+            # 12-01.DOROTHY-3: a capability flip (e.g. can_share off) changes
+            # what the grantee may do, so the app's index needs the event.
+            access_rows.append({
+                "resource_type": perm.target_type.value, "resource_id": perm.target_id,
+                "target_user_id": perm.user_id,
+                "team_id": perm.team_id,
+                "keycloak_group_id": perm.keycloak_group_id,
+                "permission_id": perm.id, "level": perm.level.value,
+            })
 
         except Exception as e:
             results.append({

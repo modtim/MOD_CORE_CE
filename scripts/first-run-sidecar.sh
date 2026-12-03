@@ -5,13 +5,15 @@
 # it"). Called by scripts/first-run-secrets.sh on every run; it can also be run on
 # its own from open-core/overlay/.
 #
-# The CE compose (open-core/overlay/docker-compose.yml, services `versitygw` and
-# `redis`) binds exactly THREE host paths that nothing else in CE creates:
+# The CE compose (open-core/overlay/docker-compose.yml, services `versitygw`, `redis`
+# and - since CE-QDRANT-ENCRYPT-AT-REST [V:1.1.3] - `qdrant-user`) binds the host
+# ciphertext dirs and the ONE key file that nothing else in CE creates:
 #   ${VERSITYGW_CIPHER_PATH:-/var/lib/mod/versitygw-ciphertext}/<slug>  -> /ciphertext-raw (rw)
 #   ${VALKEY_CIPHER_PATH:-/var/lib/mod/valkey-ciphertext}/data          -> /ciphertext-raw (rw)
+#   ${QDRANT_CIPHER_PATH:-/var/lib/mod/qdrant-ciphertext}/data          -> /ciphertext-raw (rw)
 #   /var/lib/mod/gocryptfs-pass (HOST file)     -> /run/secrets/gocryptfs-pass :ro (container target)
-# Valkey has no tenant slug: the compose binds a fixed `data` leaf under its base,
-# and it shares the ONE passphrase file with versitygw.
+# Valkey and Qdrant have no tenant slug: the compose binds a fixed `data` leaf under
+# each base, and all three stores share the ONE passphrase file with versitygw.
 #
 # There is NO decrypted host dir any more. Each store mounts gocryptfs at /data
 # INSIDE its own container (CORE/DockerContainers/encrypted-store/entrypoint-enc.sh),
@@ -98,6 +100,10 @@ resolve() { # resolve <KEY> <default> -> value
 
 CIPHER_BASE="$(resolve VERSITYGW_CIPHER_PATH /var/lib/mod/versitygw-ciphertext)"
 VALKEY_CIPHER_BASE="$(resolve VALKEY_CIPHER_PATH /var/lib/mod/valkey-ciphertext)"
+# CE-QDRANT-ENCRYPT-AT-REST [V:1.1.3]: the third self-encrypting store. Same shape as
+# Valkey: a fixed `data` leaf under the base, NO tenant slug (the compose binds
+# ${QDRANT_CIPHER_PATH:-/var/lib/mod/qdrant-ciphertext}/data).
+QDRANT_CIPHER_BASE="$(resolve QDRANT_CIPHER_PATH /var/lib/mod/qdrant-ciphertext)"
 SLUG="$(resolve CE_TENANT_SLUG t1)"
 PASS_FILE="/run/secrets/gocryptfs-pass"
 # Persistent source of truth: PINNED to the compose bind source /var/lib/mod/gocryptfs-pass
@@ -128,13 +134,16 @@ fi
 if [[ ! "$SLUG" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]]; then
   die "CE_TENANT_SLUG='$SLUG' is not a safe directory name (letters/digits/_/- only, not starting with -). Set CE_TENANT_SLUG in overlay/.env to a valid slug, then run scripts/first-run-sidecar.sh again."
 fi
-for base in "$CIPHER_BASE" "$VALKEY_CIPHER_BASE"; do
+for base in "$CIPHER_BASE" "$VALKEY_CIPHER_BASE" "$QDRANT_CIPHER_BASE"; do
   [ -n "$base" ] && [ "${base#/}" != "$base" ] && [ "$base" != "/" ] || die "path base '$base' is not an absolute path other than /. Set the base in overlay/.env to an absolute path, then run scripts/first-run-sidecar.sh again."
 done
 
 CIPHER_DIR="$CIPHER_BASE/$SLUG"
 # Valkey has no tenant slug: the compose binds a fixed `data` leaf under its base.
 VALKEY_CIPHER_DIR="$VALKEY_CIPHER_BASE/data"
+# Qdrant (CE-QDRANT-ENCRYPT-AT-REST [V:1.1.3]) is the same shape as Valkey: a fixed
+# `data` leaf, NO tenant slug.
+QDRANT_CIPHER_DIR="$QDRANT_CIPHER_BASE/data"
 
 # --- privilege: root owns these paths; a non-root run says the exact fix -----
 writable_p() { # writable_p <path> -> 0 if we can create it without privilege
@@ -150,7 +159,7 @@ writable_p() { # writable_p <path> -> 0 if we can create it without privilege
 }
 
 if [ "$(id -u)" -ne 0 ]; then
-  for p in "$CIPHER_DIR" "$VALKEY_CIPHER_DIR" "$PASS_FILE" "$PERSIST_FILE"; do
+  for p in "$CIPHER_DIR" "$VALKEY_CIPHER_DIR" "$QDRANT_CIPHER_DIR" "$PASS_FILE" "$PERSIST_FILE"; do
     [ -e "$p" ] && continue
     writable_p "$p" && continue
     echo "first-run-sidecar: needs root: $p"
@@ -212,25 +221,25 @@ cipher_virgin() { # cipher_virgin <dir> -> 0 ONLY when the dir is proven absent 
   local s; s="$(cipher_state "$1")"
   [ "$s" = absent ] || [ "$s" = empty ]
 }
-cipher_dirs_virgin() { # both stores' cipher dirs proven absent/empty (nothing depends on a key)
-  cipher_virgin "$CIPHER_DIR" && cipher_virgin "$VALKEY_CIPHER_DIR"
+cipher_dirs_virgin() { # all three stores' cipher dirs proven absent/empty (nothing depends on a key)
+  cipher_virgin "$CIPHER_DIR" && cipher_virgin "$VALKEY_CIPHER_DIR" && cipher_virgin "$QDRANT_CIPHER_DIR"
 }
 refuse_new_key() { # refuse_new_key <what-would-be-written> -> fail closed unless BOTH dirs are proven virgin
   local act="$1"
   if cipher_unknown "$CIPHER_DIR" || cipher_unknown "$VALKEY_CIPHER_DIR"; then
-    need_sudo_die "cannot list a cipher dir ($CIPHER_DIR, $VALKEY_CIPHER_DIR): cannot tell whether encrypted data is already there, so $act is refused. The key files are NOT touched. Re-run as root (sudo) so the dirs can be listed, then run this script again."
+    need_sudo_die "cannot list a cipher dir ($CIPHER_DIR, $VALKEY_CIPHER_DIR, $QDRANT_CIPHER_DIR): cannot tell whether encrypted data is already there, so $act is refused. The key files are NOT touched. Re-run as root (sudo) so the dirs can be listed, then run this script again."
   fi
-  if ! cipher_virgin "$CIPHER_DIR" || ! cipher_virgin "$VALKEY_CIPHER_DIR"; then
-    die "refusing to $act: encrypted data already exists ($CIPHER_DIR or $VALKEY_CIPHER_DIR). Generating or replacing a passphrase would make that data unreadable forever. Restore the passphrase file the data was created with (mode 0600, root-owned) and run this script again. Nothing was created or changed."
+  if ! cipher_virgin "$CIPHER_DIR" || ! cipher_virgin "$VALKEY_CIPHER_DIR" || ! cipher_virgin "$QDRANT_CIPHER_DIR"; then
+    die "refusing to $act: encrypted data already exists ($CIPHER_DIR, $VALKEY_CIPHER_DIR or $QDRANT_CIPHER_DIR). Generating or replacing a passphrase would make that data unreadable forever. Restore the passphrase file the data was created with (mode 0600, root-owned) and run this script again. Nothing was created or changed."
   fi
 }
 if [ -e "$PERSIST_FILE" ] && [ ! -f "$PERSIST_FILE" ]; then die "$PERSIST_FILE exists but is not a regular file. Remove it or restore the passphrase file (mode 0600, root-owned), then run scripts/first-run-sidecar.sh again. Nothing was created or changed."; fi
 if [ ! -s "$PERSIST_FILE" ] && [ ! -s "$PASS_FILE" ]; then
   if cipher_unknown "$CIPHER_DIR" || cipher_unknown "$VALKEY_CIPHER_DIR"; then
-    need_sudo_die "a cipher dir exists but this user cannot list it ($CIPHER_DIR, $VALKEY_CIPHER_DIR): cannot tell whether encrypted data is already there, so no new key can be generated."
+    need_sudo_die "a cipher dir exists but this user cannot list it ($CIPHER_DIR, $VALKEY_CIPHER_DIR, $QDRANT_CIPHER_DIR): cannot tell whether encrypted data is already there, so no new key can be generated."
   fi
-  if cipher_has_data "$CIPHER_DIR" || cipher_has_data "$VALKEY_CIPHER_DIR"; then
-    die "the encrypted data already exists ($CIPHER_DIR or $VALKEY_CIPHER_DIR) but its key file is missing: expected $PERSIST_FILE (or the copy $PASS_FILE). Restore that passphrase file from your backup (mode 0600, root-owned) and run this script again. Do NOT generate a new one: a new passphrase would make the existing encrypted data unreadable forever. Nothing was created or changed."
+  if cipher_has_data "$CIPHER_DIR" || cipher_has_data "$VALKEY_CIPHER_DIR" || cipher_has_data "$QDRANT_CIPHER_DIR"; then
+    die "the encrypted data already exists ($CIPHER_DIR, $VALKEY_CIPHER_DIR or $QDRANT_CIPHER_DIR) but its key file is missing: expected $PERSIST_FILE (or the copy $PASS_FILE). Restore that passphrase file from your backup (mode 0600, root-owned) and run this script again. Do NOT generate a new one: a new passphrase would make the existing encrypted data unreadable forever. Nothing was created or changed."
   fi
 fi
 
@@ -269,8 +278,8 @@ if [ -s "$PERSIST_FILE" ] && [ -s "$PASS_FILE" ]; then
     # may hold ciphertext - fail closed and touch nothing. Only a proven-data case gets
     # the DIFFERENT-passphrases refusal.
     if ! cipher_dirs_virgin; then
-      if cipher_unknown "$CIPHER_DIR" || cipher_unknown "$VALKEY_CIPHER_DIR"; then
-        need_sudo_die "the two key files differ but a cipher dir ($CIPHER_DIR, $VALKEY_CIPHER_DIR) cannot be LISTED by this user: it is unknown whether encrypted data is already there, so NEITHER key may be replaced. The key files are NOT touched. Re-run as root (sudo) so the dirs can be listed, then run this script again."
+      if cipher_unknown "$CIPHER_DIR" || cipher_unknown "$VALKEY_CIPHER_DIR" || cipher_unknown "$QDRANT_CIPHER_DIR"; then
+        need_sudo_die "the two key files differ but a cipher dir ($CIPHER_DIR, $VALKEY_CIPHER_DIR, $QDRANT_CIPHER_DIR) cannot be LISTED by this user: it is unknown whether encrypted data is already there, so NEITHER key may be replaced. The key files are NOT touched. Re-run as root (sudo) so the dirs can be listed, then run this script again."
       fi
       die "$PERSIST_FILE and $PASS_FILE both exist but hold DIFFERENT passphrases. Refusing to pick one: only the passphrase the data was created with can unlock it. Restore the right file from your backup (remove the wrong one) and run this script again. Nothing was changed."
     fi
@@ -291,6 +300,7 @@ create_dir() { # create_dir <path> <mode> — never chmods an existing dir
 }
 create_dir "$CIPHER_DIR" 0700
 create_dir "$VALKEY_CIPHER_DIR" 0700
+create_dir "$QDRANT_CIPHER_DIR" 0700
 
 # --- the passphrase: persistent file is the truth, /run copy follows it ------
 write_secret() { # write_secret <src|-> <dest>: 0600 AT CREATION; the value never touches stdout
@@ -340,6 +350,6 @@ case "$pass_note" in
   persisted) echo "sidecar: passfile $PASS_FILE already exists - left byte-identical. Saved a persistent copy of the key at $PERSIST_FILE (mode 0600) - until now it lived only on /run, which a reboot wipes. Value never printed." ;;
   generated) echo "sidecar: generated the passphrase into $PERSIST_FILE (mode 0600) and copied it to $PASS_FILE. Its value is never printed and is NOT in .env." ;;
 esac
-echo "sidecar: versitygw cipher $CIPHER_DIR ($(stat -c %a "$CIPHER_DIR")) | valkey cipher $VALKEY_CIPHER_DIR ($(stat -c %a "$VALKEY_CIPHER_DIR")) | passfile $PASS_FILE ($(stat -c %a "$PASS_FILE")) | persistent key $PERSIST_FILE ($(stat -c %a "$PERSIST_FILE"))"
+echo "sidecar: versitygw cipher $CIPHER_DIR ($(stat -c %a "$CIPHER_DIR")) | valkey cipher $VALKEY_CIPHER_DIR ($(stat -c %a "$VALKEY_CIPHER_DIR")) | qdrant cipher $QDRANT_CIPHER_DIR ($(stat -c %a "$QDRANT_CIPHER_DIR")) | passfile $PASS_FILE ($(stat -c %a "$PASS_FILE")) | persistent key $PERSIST_FILE ($(stat -c %a "$PERSIST_FILE"))"
 echo "sidecar: do NOT run 'gocryptfs -init' yourself — the store entrypoint inits once, over a virgin cipher dir only."
-echo "back this up (contents never printed here): the PERSISTENT passphrase file $PERSIST_FILE (the $PASS_FILE copy is rebuilt from it) and the gocryptfs.conf inside EACH cipher dir — the versitygw one (e.g. $CIPHER_DIR/gocryptfs.conf) and the Valkey one (e.g. $VALKEY_CIPHER_DIR/gocryptfs.conf). Losing either means that store never starts and its data is unrecoverable."
+echo "back this up (contents never printed here): the PERSISTENT passphrase file $PERSIST_FILE (the $PASS_FILE copy is rebuilt from it) and the gocryptfs.conf inside EACH cipher dir — the versitygw one (e.g. $CIPHER_DIR/gocryptfs.conf), the Valkey one (e.g. $VALKEY_CIPHER_DIR/gocryptfs.conf) and the Qdrant one (e.g. $QDRANT_CIPHER_DIR/gocryptfs.conf). Losing either means that store never starts and its data is unrecoverable."

@@ -3,6 +3,30 @@
 All notable changes to MOD Core Community Edition (CE) are documented here.
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
+## [1.1.3] - 2026-12-03
+
+### Added
+
+- Apps can list and download the contents of files inside their allowed folders, using their app key.
+- Keep-warm daemon mode (off by default): a node can keep a long-lived server running inside its warm container instead of starting fresh for each call. The node author must declare the node stateless, name the server command and may add a reset command that runs after every call. A tenant admin must also switch on worker.warm_daemon_enabled, in addition to worker.warm_pool_enabled. A daemon container never serves another tenant, its files are wiped and verified empty between calls, and it is stopped if the server dies or a call leaves extra processes running. Process memory is kept between calls, so only enable it for nodes you trust to keep no per-call data.
+- Apps can run a bulk access check and read each file's effective access, combining folder, team, role and group rights.
+- Apps receive webhook events when permissions or files change, so revoked access reaches them quickly.
+- A one-call install bundle creates an app's nodes, workflow versions and scope together.
+- Apps can register and share their own nodes; these capabilities are off until an admin turns them on.
+- Runs started on behalf of a person carry that person's verified identity, which nodes can read.
+- Apps can look up users and groups in their tenant's directory by subject or email.
+- Apps can sign users in with a device login (the Keycloak device authorization grant), enabled per app.
+- The LLM chat endpoint now requires authentication, and the LLM API adds embeddings and rerank routes.
+- The knowledge-base vector store's data volume is encrypted at rest.
+- Traffic between stacks and the API can use TLS on the internal network; it is off by default.
+- Two different accounts never share a GPU card.
+- The sandbox node image now includes git, so read-only git commands work inside sandbox nodes.
+
+### Fixed
+
+- Workflow export nodes no longer fail with an authorization error when run-time variables are passed into the workflow.
+- Remote workers can now run export nodes without requiring the manager's Docker network.
+
 ## [1.1.2] - 2026-12-01
 
 Fix release over 1.1.0, plus the brokered-git and on-behalf-of routes, which are

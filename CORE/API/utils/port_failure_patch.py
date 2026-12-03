@@ -76,7 +76,7 @@ def _get_redis():
             )
             _redis.ping()
         except Exception as e:  # noqa: BLE001
-            logger.warning("port_failure_patch: Redis unavailable: %s", e)
+            logger.warning("port_failure_patch: Valkey unavailable: %s", e)
             _redis = None
     return _redis
 

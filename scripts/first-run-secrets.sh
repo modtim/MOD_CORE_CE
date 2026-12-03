@@ -135,6 +135,22 @@ note_sidecar_paths() {
   bash "$SCRIPT_DIR/first-run-sidecar.sh" || echo "first-run-secrets: WARN: the sidecar host paths are not ready — run the sudo line it printed, then re-run this script."
 }
 
+# 11-30.INTERNAL-API-TLS (1.1.3): the internal-TLS material (install-local CA
+# + the api leaf the api-tls sidecar serves) is created here, BEFORE any
+# `docker compose up`, because the api-tls sidecar refuses to boot without
+# /etc/mod-tls/api/{fullchain.pem,key.pem}. Same WARN-not-abort contract as the
+# sidecar above: a failure leaves stacks on http://api:80 (services/stack_identity
+# .py falls back whenever the CA bundle is unreadable) and only the sidecar
+# stays stopped — it never takes the API down. Idempotent, so re-running this
+# script renews a leaf that is near expiry.
+note_internal_tls() {
+  [ -f "$SCRIPT_DIR/first-run-internal-tls.sh" ] || {
+    echo "first-run-secrets: WARN: scripts/first-run-internal-tls.sh is missing — the internal-TLS material (CA bundle + api leaf) will not be created; copy the whole scripts/ tree."
+    return 0
+  }
+  bash "$SCRIPT_DIR/first-run-internal-tls.sh" || echo "first-run-secrets: WARN: the internal-TLS material is not ready — stacks stay on http://api:80 and the api-tls sidecar will not start; re-run: scripts/first-run-internal-tls.sh install"
+}
+
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 OVERLAY_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 ENV_FILE="$OVERLAY_DIR/.env"
@@ -424,6 +440,7 @@ if [ -z "$missing_keys" ]; then
   note_docker_gid
   note_host_ports
   note_sidecar_paths
+  note_internal_tls
   ensure_gate_key
   echo "first-run-secrets: $ENV_FILE already has every infra key — nothing generated."
   echo "first-run-secrets: kept (never rewritten):$kept_keys"
@@ -522,6 +539,7 @@ apply_sizing
 note_docker_gid
 note_host_ports
 note_sidecar_paths
+note_internal_tls
 ensure_gate_key
 
 if [ -z "$kept_keys" ]; then

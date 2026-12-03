@@ -18,6 +18,40 @@ from scheduler.timeline_simulator import TimelineSimulator, PlannedTask, Resourc
 
 logger = themed_logger(__name__, 'scheduler')
 
+# KEEP-WARM-1.1.3 (c): weight of the warm-slot term in the interactive score
+# (image_hit 0.5, model_warmth 0.3, load -0.2). Stronger than image_hit: the
+# container is already running. Isolation wins over warmth: warm_slot_hit only
+# ever matches the exact (tenant, image digest, node) key.
+WARM_SLOT_WEIGHT = 0.6
+
+
+def warm_slot_key(tenant_id, image_digest, node_kind) -> str:
+    """Canonical string for one warm-pool slot: "<tenant>|<digest>|<node>".
+
+    Workers report the keys of their live idle warm containers in
+    worker_metadata[<worker>]["warm_slots"]; tasks carry warm_tenant_id,
+    warm_image_digest and node_kind. Tenant 0 (platform) is its own value,
+    never a wildcard."""
+    return f"{int(tenant_id)}|{image_digest}|{node_kind}"
+
+
+def warm_slot_hit(meta: Optional[Dict], task_info: Dict) -> float:
+    """1.0 when the worker holds a warm slot for exactly this task's key, else 0.0.
+
+    Missing worker field, missing task field, or a non-integer tenant -> 0.0
+    (fall back to cold placement). Never matches for another tenant or another digest."""
+    slots = (meta or {}).get("warm_slots")
+    digest = task_info.get("warm_image_digest")
+    node = task_info.get("node_kind")
+    tenant = task_info.get("warm_tenant_id")
+    if not slots or not digest or not node or tenant is None:
+        return 0.0
+    try:
+        want = warm_slot_key(tenant, digest, node)
+    except (TypeError, ValueError):
+        return 0.0
+    return 1.0 if want in slots else 0.0
+
 TIMEOUT_SECONDS = 30
 
 # Adaptive 2-opt budget (Bucket E §5). Below SKIP_BELOW_UTIL_PCT the
@@ -418,6 +452,12 @@ class QueuePacker:
                 load_pct = float(meta.get("current_load_pct", 0.0))
 
                 score = w1 * image_hit + w2 * model_warmth - w3 * load_pct
+                # KEEP-WARM-1.1.3 (c): a worker that already holds a live warm
+                # container for EXACTLY this (tenant, image digest, node) gets
+                # a bonus. Reported separately from image_hit so measurements
+                # can tell them apart; 0 when the metadata or the task key is
+                # missing, so non-opted tasks place exactly as before.
+                score += WARM_SLOT_WEIGHT * warm_slot_hit(meta, task_info)
 
                 if score > best_score:
                     best_score = score

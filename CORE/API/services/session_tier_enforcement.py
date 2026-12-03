@@ -125,7 +125,7 @@ def _get_redis():
         _redis_url = url
         return _redis_client
     except Exception as exc:  # noqa: BLE001 — cache failure is not a request failure
-        logger.warning("FX.54: Redis unavailable for session-activity tracking "
+        logger.warning("FX.54: Valkey unavailable for session-activity tracking "
                        "(in-process fallback only): %s", exc)
         _redis_client = None
         _redis_url = None

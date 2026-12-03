@@ -119,6 +119,15 @@ type HostBoundPortsProvider func() map[string][]int
 // fixed-port conflict check.
 type HostBoundPortsByProjectProvider func() map[string]map[string][]int
 
+// WarmSlotsProvider returns the keep-warm slot keys this worker can serve
+// right now ("<tenant>|<image digest>|<node>", idle slots only; see
+// executor.WarmSlotKeys). KEEP-WARM-1.1.3: reported as `warm_slots` so the
+// manager's placement can prefer a worker that already holds a warm container
+// for exactly that key. A nil provider omits the field. A non-nil provider
+// always reports: an empty (non-nil) slice is sent as [] so the manager
+// forgets slots that were retired (a stale slot hint is worse than none).
+type WarmSlotsProvider func() []string
+
 // ModelDownloadsProvider returns weight downloads in flight on this host.
 // Nil means "this worker cannot observe"; an empty slice means "nothing is
 // downloading" — opposite claims, and the manager renders them differently.
@@ -301,6 +310,7 @@ type Heartbeat struct {
 	stackLoop        bool // worker-controlled stack start is on (review2 L6)
 	hostBoundPorts   HostBoundPortsProvider
 	hostBoundByProj  HostBoundPortsByProjectProvider
+	warmSlots        WarmSlotsProvider
 	siteMesh         SiteMesh
 	modelDownloads   ModelDownloadsProvider
 	cachedModels     CachedModelsProvider
@@ -461,6 +471,12 @@ func (h *Heartbeat) SetStackLoop(on bool) {
 // HostBoundPortsProvider for the nil contract.
 func (h *Heartbeat) OnHostBoundPorts(fn HostBoundPortsProvider) {
 	h.hostBoundPorts = fn
+}
+
+// OnWarmSlots registers the provider whose result is reported as `warm_slots`
+// on every beat (KEEP-WARM-1.1.3). See WarmSlotsProvider.
+func (h *Heartbeat) OnWarmSlots(fn WarmSlotsProvider) {
+	h.warmSlots = fn
 }
 
 // OnHostBoundPortsByProject registers the provider whose result is reported
@@ -1287,6 +1303,17 @@ func (h *Heartbeat) send(ctx context.Context) {
 		if bp := h.hostBoundByProj(); bp != nil {
 			data["host_bound_ports_by_project"] = bp
 		}
+	}
+
+	// Keep-warm slots (KEEP-WARM-1.1.3): idle slot keys only, never container
+	// or volume ids. Always sent when the provider exists ([] when none) so a
+	// retired slot disappears from the manager's copy on the next beat.
+	if h.warmSlots != nil {
+		ws := h.warmSlots()
+		if ws == nil {
+			ws = []string{}
+		}
+		data["warm_slots"] = ws
 	}
 
 	// Weight downloads in flight. Omitted when this worker has no provider so

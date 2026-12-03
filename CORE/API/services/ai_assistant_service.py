@@ -152,8 +152,7 @@ def dispatch_ai_task(db: Session, conversation_id: Any, message: str, tenant_id:
     if gov_reason is not None:
         raise ForbiddenError(gov_reason)
 
-    from utils.registries import platform_registry
-    registry = platform_registry()
+    from utils.registries import platform_image
 
     # GY.V4b — the prompt leaves this process for a worker container as
     # NEW_MESSAGE, so it is redacted before enqueueing under the
@@ -180,7 +179,7 @@ def dispatch_ai_task(db: Session, conversation_id: Any, message: str, tenant_id:
         priority=3,
         task_payload={
             "node_kind": "ai_conversation",
-            "processing_image": f"{registry}/modtim/ai-assistant:latest",
+            "processing_image": platform_image("ai-assistant:latest"),
             "container_env": container_env,
             "source_file_location": "",
             "minio_bucket": get_tenant_bucket_name(tenant_id, db),

@@ -97,6 +97,8 @@ async function runInit(admin, tenantId, fetchPlan) {
         + ` return _initKeepWarmSubTab();`;
     const runner = new Function('__env', body);
     await runner(env);
+    // init fires _kwLoadRows without awaiting it (WARM-DAEMON adds a third GET): let it settle.
+    await new Promise((r) => setImmediate(r));
     return { fetched, hidden: (id) => el(id).hidden, checked: (id) => el(id).checked };
 }
 

@@ -17,18 +17,48 @@ Imports: `models` + stdlib only. No denied module is imported here.
 """
 from __future__ import annotations
 
+import logging
+import socket
+import threading
 from typing import List, Optional
 
 import models
+
+logger = logging.getLogger(__name__)
+
+_MESH_RESOLVE_BUDGET_S = 1.0
+
+
+def _serve_name_flags(cmd) -> Optional[str]:
+    """The name a serve command declares for the model it loads.
+
+    `--served-model-name` (vLLM) and `--alias` / `-a` (llama-server) are the
+    two engines' SERVE-name flags: both name exactly what the OpenAI-compatible
+    endpoint accepts in the `model` field, so both are join keys. The engines'
+    model-source flags are NOT: `--model` is vLLM's repo id, which it serves
+    under ONLY when it declares no served name, and llama's `-m` is a
+    filesystem path, never a name a caller could send.
+    """
+    for flag in ("--served-model-name", "--alias", "-a"):
+        if flag in cmd:
+            i = cmd.index(flag)
+            if i + 1 < len(cmd):
+                return str(cmd[i + 1])
+    return None
 
 
 def served_models(stack) -> List[str]:
     """Model names a stack serves, from its compose command.
 
-    Parsed from `--served-model-name`, which is exactly what the API sends as
-    the `model` field, so this is the join key to the usage signal by
-    construction. Falls back to `--model` (the HF repo) when no served name is
-    declared, because vLLM then serves under the repo id.
+    Per service, in precedence order: a serve-name flag (`--served-model-name`
+    for vLLM, `--alias`/`-a` for llama-server — what
+    `services/llm_serving_render.py` renders for llama.cpp stacks), else
+    `--model` (vLLM serves under the HF repo id when it declares no served
+    name), else the explicit `x-mod.served.model` the compose declares (the
+    same field `served_model_ref` reads) for engines whose name appears in no
+    flag at all. A stack that declares none of these serves NO name: it stays
+    invisible to `/v1/llm/chat/completions`, which 404s with the tenant's
+    available-model list rather than guessing a name.
     """
     out: List[str] = []
     services = ((stack.compose_spec or {}).get("services") or {})
@@ -36,12 +66,15 @@ def served_models(stack) -> List[str]:
         cmd = (svc or {}).get("command") or []
         if isinstance(cmd, str):
             cmd = cmd.split()
-        for flag in ("--served-model-name", "--model"):
-            if flag in cmd:
-                i = cmd.index(flag)
-                if i + 1 < len(cmd):
-                    out.append(str(cmd[i + 1]))
-                    break
+        name = _serve_name_flags(cmd)
+        if name is None and "--model" in cmd:
+            i = cmd.index("--model")
+            if i + 1 < len(cmd):
+                name = str(cmd[i + 1])
+        if name is None:
+            name = served_model_ref({"services": {"_": svc or {}}})
+        if name:
+            out.append(str(name))
     return out
 
 
@@ -72,6 +105,69 @@ def _service_port(spec) -> int:
     return 8000
 
 
+def _name_resolves(host: str, budget: float = _MESH_RESOLVE_BUDGET_S) -> bool:
+    """True when `host` resolves within `budget` seconds. `getaddrinfo` has no
+    timeout knob, so it runs on a daemon thread we stop waiting for. Evaluated
+    once per `custom_base_url` call (no cross-call cache)."""
+    verdict: dict = {}
+
+    def _probe() -> None:
+        try:
+            socket.getaddrinfo(host, None)
+            verdict["ok"] = True
+        except OSError:
+            verdict["ok"] = False
+
+    t = threading.Thread(target=_probe, daemon=True)
+    t.start()
+    t.join(budget)
+    return bool(verdict.get("ok"))
+
+
+def _fixed_host_port(spec: Optional[dict], svc: str, target: int) -> Optional[int]:
+    """The HOST port for `svc` from the compose's top-level
+    `x-mod.host_ports` (integer `host` only; `host: "any"` is allocated at
+    deploy and read from the recorded mappings instead), else the service's
+    own `x-mod.ports`."""
+    xmod = (spec or {}).get("x-mod")
+    entries = [e for e in ((xmod or {}).get("host_ports") or [])
+               if isinstance(e, dict) and e.get("service") == svc]
+    entries.sort(key=lambda e: 0 if e.get("target") == target else 1)
+    for e in entries:
+        host = e.get("host")
+        if isinstance(host, int) and not isinstance(host, bool) and 1 <= host <= 65535:
+            if e.get("target") in (None, target) or len(entries) == 1:
+                return host
+    svc_ports = (((spec or {}).get("services") or {}).get(svc) or {}) \
+        .get("x-mod", {}) or {}
+    for v in (svc_ports.get("ports") or []):
+        try:
+            host = int(v.get("host") if isinstance(v, dict) else str(v).split(":")[0])
+        except (TypeError, ValueError):
+            continue
+        if 1 <= host <= 65535:
+            return host
+    return None
+
+
+def _lan_fallback_url(st, db, svc: str, container_port: int) -> Optional[str]:
+    """`http://<worker LAN ip>:<published host port>` for a stack on a remote
+    same-site (network_zone local) worker, else None. The address gate is
+    `app_routing.worker_lan_address` (private IPs only; the same helper the
+    stack-call LAN dial uses)."""
+    from services import app_routing  # lazy: keeps this module's import light
+
+    ip = app_routing.worker_lan_address(st, db)
+    if not ip:
+        return None
+    port = (app_routing._published_host_port(st, svc, container_port)
+            or _fixed_host_port(st.compose_spec, svc, container_port)
+            or container_port)
+    logger.info("llm lan fallback: stack=%s worker=%s address=%s port=%s",
+                getattr(st, "id", None), st.target_worker, ip, port)
+    return f"http://{ip}:{port}"
+
+
 def custom_base_url(st, db) -> Optional[str]:
     """A reachable base URL for a NON-managed stack: the mesh MagicDNS name of
     the service that serves the model, else the legacy published port, else
@@ -81,6 +177,7 @@ def custom_base_url(st, db) -> Optional[str]:
     served = served_models(st)
     mesh = st.mesh_endpoints or {}
     chosen = None
+    chosen_svc = None
     port = 8000
     for svc, spec in ((st.compose_spec or {}).get("services") or {}).items():
         ep = mesh.get(svc)
@@ -89,12 +186,22 @@ def custom_base_url(st, db) -> Optional[str]:
         if served_model_ref({"services": {svc: spec}}) or \
                 any(n in ((spec or {}).get("command") or []) for n in served):
             chosen = ep["magicdns_name"]
+            chosen_svc = svc
             port = _service_port(spec)
             break
         if chosen is None:
             chosen = ep["magicdns_name"]
+            chosen_svc = svc
             port = _service_port(spec)
     if chosen:
+        # The mesh name wins when it resolves. A dev/LAN site has no mesh
+        # relay, so the name is unresolvable from the API: dial the same-site
+        # worker's LAN address + the service's published host port instead.
+        # No LAN candidate -> keep the mesh URL (verdict unchanged).
+        if not _name_resolves(str(chosen)):
+            lan = _lan_fallback_url(st, db, chosen_svc, port)
+            if lan:
+                return lan
         return f"http://{chosen}:{port}"
     # Legacy: published port on the worker host.
     if st.lb_endpoint:

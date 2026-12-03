@@ -168,6 +168,10 @@ class CallerIdentityOnBehalfOf(BaseModel):
     model_config = ConfigDict(extra="forbid")
     enabled: StrictBool = False
     allowed_workflow_ids: Optional[list[int]] = None
+    # OBO-ALLOWED-PARAMETER-NAMES (V:1.1.3): {"<workflow_id>": ["NAME", ...]}
+    # — the run-start parameter names an OBO call may set per allowed
+    # workflow. Absent/missing entry = NO parameters allowed (fail closed).
+    allowed_parameter_names: Optional[dict[str, list[str]]] = None
     enabled_by_user_id: Optional[int] = None
     enabled_at: Optional[str] = None
 
@@ -270,10 +274,27 @@ def set_caller_identity(stack_id: int,
                 status_code=422,
                 detail=f"allowed_workflow_ids reference unknown or foreign-tenant workflow ids: {missing}")
 
+    names_map = None
+    if obo.allowed_parameter_names:
+        names_map = {}
+        for k, v in obo.allowed_parameter_names.items():
+            if not str(k).isdigit() or int(k) not in (ids or []):
+                raise HTTPException(
+                    status_code=422,
+                    detail="allowed_parameter_names keys must be workflow ids in allowed_workflow_ids")
+            clean = list(dict.fromkeys(v))
+            if any((not n) or len(n) > 128 or n != n.strip() for n in clean):
+                raise HTTPException(
+                    status_code=422,
+                    detail="allowed_parameter_names entries must be non-empty names (max 128 chars)")
+            names_map[str(int(k))] = clean
+
     old_cfg = stack.caller_identity_config if isinstance(
         stack.caller_identity_config, dict) else None
     old_obo = (old_cfg or {}).get("on_behalf_of") or {}
     new_obo = {"enabled": bool(obo.enabled), "allowed_workflow_ids": ids}
+    if names_map is not None:
+        new_obo["allowed_parameter_names"] = names_map
     if obo.enabled and not old_obo.get("enabled"):
         new_obo["enabled_by_user_id"] = user.id
         new_obo["enabled_at"] = datetime.now(timezone.utc).isoformat()

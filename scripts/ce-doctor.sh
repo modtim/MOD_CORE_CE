@@ -288,9 +288,11 @@ case "$pf_kind" in
     "run: sudo scripts/ce-doctor.sh (or make its parent dir readable)" ;;
 esac
 
-# (b) the two host CIPHER dirs the compose binds at /ciphertext-raw.
+# (b) the host CIPHER dirs the compose binds at /ciphertext-raw (three stores since
+# CE-QDRANT-ENCRYPT-AT-REST [V:1.1.3]: versitygw, valkey, qdrant).
 VGW_CIPHER_DIR="$(compose_var VERSITYGW_CIPHER_PATH /var/lib/mod/versitygw-ciphertext)/$(compose_var CE_TENANT_SLUG t1)"
 VALKEY_CIPHER_DIR="$(compose_var VALKEY_CIPHER_PATH /var/lib/mod/valkey-ciphertext)/data"
+QDRANT_CIPHER_DIR="$(compose_var QDRANT_CIPHER_PATH /var/lib/mod/qdrant-ciphertext)/data"
 cipher_check() { # cipher_check <label> <dir>
   local label="$1" dir="$2" kind mode
   read -r kind mode <<<"$(stat_probe "$dir")"
@@ -307,6 +309,7 @@ cipher_check() { # cipher_check <label> <dir>
 }
 cipher_check versitygw "$VGW_CIPHER_DIR"
 cipher_check valkey "$VALKEY_CIPHER_DIR"
+cipher_check qdrant "$QDRANT_CIPHER_DIR"
 
 # (f) the PERSISTENT key file (FIX-SIDECAR-PASSFILE-GUARD, compose side 7689f4f5e):
 # /run is tmpfs, so the passphrase the stores read (block (a), /run/secrets/
@@ -428,19 +431,21 @@ case "$kf_kind" in
   missing)
     vgw_state="$(cipher_dir_state "$VGW_CIPHER_DIR")"
     valkey_state="$(cipher_dir_state "$VALKEY_CIPHER_DIR")"
-    if [ "$vgw_state" = entries ] || [ "$valkey_state" = entries ]; then
+    qdrant_state="$(cipher_dir_state "$QDRANT_CIPHER_DIR")"
+    if [ "$vgw_state" = entries ] || [ "$valkey_state" = entries ] || [ "$qdrant_state" = entries ]; then
       enc_line FAIL "key file" "encrypted data exists but the key file $KEY_FILE is missing: restore it from your backup; do not generate a new one" \
         "restore $KEY_FILE (mode 0600, root-owned) from your backup, then scripts/first-run-sidecar.sh rebuilds the /run copy"
-    elif [ "$vgw_state" = denied ] || [ "$valkey_state" = denied ]; then
+    elif [ "$vgw_state" = denied ] || [ "$valkey_state" = denied ] || [ "$qdrant_state" = denied ]; then
       # R15: never call an unreadable store "fresh box" - a lost key plus
       # ciphertext is data loss, and "fresh box" would tell the user to just
       # re-run first-run-secrets.sh and overwrite nothing. Say what is unknown.
       unread="$VGW_CIPHER_DIR"
-      [ "$vgw_state" != denied ] && unread="$VALKEY_CIPHER_DIR"
+      if [ "$vgw_state" != denied ]; then unread="$VALKEY_CIPHER_DIR"; fi
+      if [ "$vgw_state" != denied ] && [ "$valkey_state" != denied ]; then unread="$QDRANT_CIPHER_DIR"; fi
       enc_line WARN "key file" "cannot read $unread (re-run with sudo): cannot tell if it holds data — with $KEY_FILE missing, ciphertext there cannot be unlocked" \
         "run: sudo scripts/ce-doctor.sh (a proven-data case is a FAIL: restore $KEY_FILE from your backup, never generate a new one)"
     else
-      enc_line WARN "key file" "$KEY_FILE missing and both cipher dirs are empty — nothing encrypted yet (fresh box)" \
+      enc_line WARN "key file" "$KEY_FILE missing and all cipher dirs are empty — nothing encrypted yet (fresh box)" \
         "first-run-secrets.sh creates $KEY_FILE (0600) on the first run; until then the key lives only on /run, which a reboot wipes"
     fi ;;
   other) enc_line FAIL "key file" "$KEY_FILE exists but is not a regular file" \
@@ -454,22 +459,23 @@ esac
 running_out="$("$DOCKER_BIN" ps --format '{{.Names}}' \
   --filter "label=com.docker.compose.project=$CE_PROJECT" 2>/dev/null)"
 running="$(printf '%s\n' "$running_out" | sed 's|^/||' | grep -v '^$' || true)"
-enc_store() { # enc_store <container> <label>
-  local ctr="$1" label="$2"
+enc_store() { # enc_store <container> <label> [mount path] (default /data; qdrant uses /qdrant/storage)
+  local ctr="$1" label="$2" mnt="${3:-/data}"
   if ! printf '%s\n' "$running" | grep -q "^${ctr}$"; then
     enc_line SKIP "mount $label" "container ${ctr} is not running — nothing is serving"
     return
   fi
-  if "$DOCKER_BIN" exec "$ctr" mountpoint -q /data >/dev/null 2>&1; then
-    enc_line PASS "mount $label" "/data is a mountpoint inside ${ctr}"
+  if "$DOCKER_BIN" exec "$ctr" mountpoint -q "$mnt" >/dev/null 2>&1; then
+    enc_line PASS "mount $label" "$mnt is a mountpoint inside ${ctr}"
   else
     enc_line FAIL "mount $label" "encrypted mount is not up: store must not be serving" \
-      "the gocryptfs mount inside ${ctr} is down. Run: cd ${OVERLAY_DIR} && docker compose restart versitygw (or redis for the Valkey store), then re-run scripts/ce-doctor.sh (entrypoint-enc.sh mounts /data before the store starts); never let it serve an unmounted /data"
+      "the gocryptfs mount inside ${ctr} is down. Run: cd ${OVERLAY_DIR} && docker compose restart versitygw (or redis for the Valkey store, or qdrant-user for the Knowledge Base store), then re-run scripts/ce-doctor.sh (entrypoint-enc.sh mounts $mnt before the store starts); never let it serve an unmounted $mnt"
   fi
   return 0
 }
 enc_store my_versitygw versitygw
 enc_store my_redis valkey
+enc_store mod_qdrant_user qdrant /qdrant/storage
 
 # (e) ENC-PROOF-LINUX: a store whose cwd is the UNDERLYING dir (the writable
 # layer beneath the gocryptfs mount) writes plaintext straight into the
@@ -477,27 +483,28 @@ enc_store my_redis valkey
 # does NOT appear in `docker diff` (it is a separate mount), so any Added/Changed
 # path under /data in docker diff IS leaked plaintext in the layer. Only the
 # PATHS are printed, never contents.
-layer_leak() { # layer_leak <container> <label>
-  local ctr="$1" label="$2" hits
+layer_leak() { # layer_leak <container> <label> [mount path] (default /data; qdrant uses /qdrant/storage)
+  local ctr="$1" label="$2" mnt="${3:-/data}" hits
   if ! printf '%s\n' "$running" | grep -q "^${ctr}$"; then
     enc_line SKIP "layer $label" "container ${ctr} is not running — nothing wrote into the layer"
     return
   fi
   # `docker diff` prints A (added), C (changed) or D (deleted) per path; an A
-  # or C under /data is leaked plaintext. The regex also accepts the +/- form
+  # or C under the store's data dir is leaked plaintext. The regex also accepts the +/- form
   # some diff-style outputs use: real docker diff never prints it, so that
   # branch is dead but harmless, and the encrypted-mounts test fixture feeds it.
-  hits="$("$DOCKER_BIN" diff "$ctr" 2>/dev/null | grep -E '^([AC+-])[[:space:]]+/data(/|$)' | cut -d' ' -f2- || true)"
+  hits="$("$DOCKER_BIN" diff "$ctr" 2>/dev/null | grep -E "^([AC+-])[[:space:]]+${mnt}(/|\$)" | cut -d' ' -f2- || true)"
   if [ -n "$hits" ]; then
-    enc_line FAIL "layer $label" "plaintext written outside the encrypted mount (container layer holds /data files): $(printf '%s' "$hits" | tr '\n' ' ')" \
+    enc_line FAIL "layer $label" "plaintext written outside the encrypted mount (container layer holds ${mnt} files): $(printf '%s' "$hits" | tr '\n' ' ')" \
       "recreate the container: cd ${OVERLAY_DIR} && docker compose rm -sf <service> && docker compose up -d <service>; keep this output for support (the layer holds plaintext the encrypted mount never saw)"
   else
-    enc_line PASS "layer $label" "no /data files in the container layer"
+    enc_line PASS "layer $label" "no ${mnt} files in the container layer"
   fi
   return 0
 }
 layer_leak my_versitygw versitygw
 layer_leak my_redis valkey
+layer_leak mod_qdrant_user qdrant /qdrant/storage
 
 # (d) the host has the FUSE device the compose passes through to both stores.
 # CE_FUSE_DEV is the same kind of test hook as CE_PASS_FILE (the device path is

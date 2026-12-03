@@ -17,6 +17,7 @@ from dependencies import get_db, require_bearer_or_api_key, require_active_and_o
 from utils.http_errors import internal_http_error
 from utils.run_task_auth import node_or_service_principal, pin_run_task_tenant
 from database import SessionLocal
+import re
 import crud.worker_management as worker_management_crud
 import crud.worker_tasks_lifecycle as worker_tasks_lifecycle_crud
 import crud.worker_tasks_status as worker_tasks_status_crud
@@ -48,7 +49,7 @@ import redis as redis_lib
 from typing import List, Optional, Dict, Any, Tuple
 from datetime import datetime, timedelta, timezone
 from sqlalchemy.orm.attributes import flag_modified
-from utils.registries import tenant_registry, platform_registry
+from utils.registries import tenant_registry, platform_image
 from utils.usage_enforcement import _is_saas
 from utils.paid_import import optional_paid
 from utils.task_pinning import benchmark_target_worker as _benchmark_target_worker
@@ -305,6 +306,49 @@ def _fail_run_dispatch_loop(db: Session, run_id, node_id, count: int) -> None:
             db.rollback()
         except Exception:  # noqa: BLE001
             pass
+
+
+def _fail_run_if_node_app_revoked(db: Session, workflow_run, task, node_data,
+                                  node_id) -> bool:
+    """True (run already FAILED + its active tasks cancelled) when the node's
+    definition was soft-disabled by an App revoke. Tenant-scoped lookup;
+    never raises (a lookup error lets dispatch proceed as before)."""
+    try:
+        from services.workflow_orchestrator import (
+            _check_removed_node_definitions, _emit_run_event)
+        try:
+            _check_removed_node_definitions(
+                db, [{"data": node_data or {}}],
+                tenant_id=task.tenant_id, only_app_disabled=True)
+            return False
+        except ValueError as exc:
+            msg = str(exc)
+        now = datetime.now(timezone.utc)
+        if workflow_run.status not in (TaskStatus.COMPLETED, TaskStatus.FAILED):
+            workflow_run.status = TaskStatus.FAILED
+            workflow_run.error_message = msg
+            workflow_run.completed_at = now
+        from sqlalchemy import update as _sa_update
+        db.execute(
+            _sa_update(models.ApiTaskQueue)
+            .where(models.ApiTaskQueue.workflow_run_id == workflow_run.id,
+                   models.ApiTaskQueue.status.in_(
+                       (models.ApiTaskStatus.PENDING,
+                        models.ApiTaskStatus.ASSIGNED)))
+            .values(status=models.ApiTaskStatus.CANCELLED, completed_at=now))
+        db.commit()
+        _emit_run_event(db, workflow_run.id, "orchestrator", "error", msg,
+                        {"node_id": node_id, "reason": "app_revoked"})
+        return True
+    except Exception:  # noqa: BLE001
+        logger.warning("app-revoked node check failed for run=%s node=%s",
+                       getattr(workflow_run, "id", None), node_id,
+                       exc_info=True)
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        return False
 
 
 def _dispatch_guard(db: Session, request, payload):
@@ -1565,11 +1609,15 @@ def _assign_stack_service_gpu_cards(db: Session, worker: WorkerLicense,
         except Exception:  # noqa: BLE001 — malformed compose = no pin
             pins = None
     refusal: Dict[str, str] = {}
+    # FIX-UNPLACEABLE-REASON-113 — sink for WHICH resource did not fit (vram /
+    # slot count / accelerator kind / cards busy); the hand-back log below
+    # prints it instead of the bare "a service's cards don't fit".
+    why: Dict[str, str] = {}
     try:
         per_service = gpu_reservation.plan_service_gpu_assignments(
             db, worker, node_kind=payload.get('node_kind') or '',
             tenant_id=task.tenant_id, services=services,
-            pins=pins, refusal=refusal)
+            pins=pins, refusal=refusal, reason=why)
     except Exception as e:  # noqa: BLE001 — never wedge a claim over placement
         logger.warning("Per-service GPU planning failed for task %s: %s", task.id, e)
         db.rollback()
@@ -1602,8 +1650,12 @@ def _assign_stack_service_gpu_cards(db: Session, worker: WorkerLicense,
             + timedelta(seconds=backoff_s)).isoformat()
         task.task_payload = payload
         db.commit()
-        logger.info("Stack task %s unplaceable on %s now (a service's cards "
-                    "don't fit); back to %s for %ss", task.id, worker.worker_name,
+        # FIX-UNPLACEABLE-REASON-113 — name the resource that did not fit
+        # instead of the bare "a service's cards don't fit"; neutral wording,
+        # no internal ids, same log shape for existing readers.
+        logger.info("Stack task %s unplaceable on %s now (%s); back to %s for %ss",
+                    task.id, worker.worker_name,
+                    why.get('detail') or "a service's cards don't fit",
                     task.status.value, backoff_s)
         return False
 
@@ -1649,12 +1701,17 @@ def _assign_gpu_cards(db: Session, worker: WorkerLicense, task: ApiTaskQueue) ->
     if need is None:
         return True
     kind, gpu_count, declared_min_mb = need
+    # FIX-UNPLACEABLE-REASON-113 — sink for WHICH resource did not fit (vram /
+    # slot count / accelerator kind / cards busy); the hand-back log below
+    # prints it instead of the bare "all cards full".
+    why: Dict[str, str] = {}
     try:
         plan = gpu_reservation.plan_gpu_assignment(
             db, worker, node_kind=payload.get('node_kind') or '',
             tenant_id=task.tenant_id, gpu_count=gpu_count,
             declared_min_mb=declared_min_mb,
-            exclusive=bool(payload.get('gpu_exclusive')), kind=kind)
+            exclusive=bool(payload.get('gpu_exclusive')), kind=kind,
+            reason=why)
     except Exception as e:  # noqa: BLE001 — never wedge a claim over placement
         logger.warning("GPU card planning failed for task %s: %s", task.id, e)
         db.rollback()
@@ -1676,8 +1733,12 @@ def _assign_gpu_cards(db: Session, worker: WorkerLicense, task: ApiTaskQueue) ->
             + timedelta(seconds=_GPU_UNPLACEABLE_BACKOFF_S)).isoformat()
         task.task_payload = payload
         db.commit()
-        logger.info("GPU task %s unplaceable on %s now (all cards full); "
-                    "back to %s for %ss", task.id, worker.worker_name,
+        # FIX-UNPLACEABLE-REASON-113 — name the resource that did not fit
+        # instead of the bare "all cards full"; neutral wording, no internal
+        # ids, same log shape for existing readers.
+        logger.info("GPU task %s unplaceable on %s now (%s); back to %s for %ss",
+                    task.id, worker.worker_name,
+                    why.get('detail') or "all cards full",
                     task.status.value, _GPU_UNPLACEABLE_BACKOFF_S)
         return False
     payload['gpu_assignment'] = plan
@@ -1776,7 +1837,11 @@ def _warm_policy_payload_fields(custom_metadata, db, tenant_id):
     wp = custom_metadata.get("warm_policy")
     if not isinstance(wp, dict) or wp.get("enabled") is not True:
         return {}
-    if wp.get("mode", "exec") != "exec":
+    mode = wp.get("mode", "exec")
+    if mode not in ("exec", "daemon"):
+        return {}
+    if mode == "daemon" and (wp.get("stateless") is not True
+                             or not wp.get("daemon_cmd")):
         return {}
     if tenant_id is None:
         return {}
@@ -1787,14 +1852,22 @@ def _warm_policy_payload_fields(custom_metadata, db, tenant_id):
         if not _psr_warm.get_setting(
                 "worker.warm_pool_enabled", db, tenant_id=tenant_id):
             return {}
+        if mode == "daemon" and not _psr_warm.get_setting(
+                "worker.warm_daemon_enabled", db, tenant_id=tenant_id):
+            return {}
     except Exception:
         logger.debug("warm_policy: setting read failed; cold path", exc_info=True)
         return {}
-    out = {"protocol": "exec"}
+    out = {"protocol": mode}
     for _k in ("idle_seconds", "max_calls", "max_memory_mb"):
         _v = wp.get(_k)
         if isinstance(_v, int) and not isinstance(_v, bool) and _v > 0:
             out[_k] = _v
+    if mode == "daemon":
+        out["stateless"] = True
+        out["daemon_cmd"] = [str(a) for a in wp["daemon_cmd"]]
+        if isinstance(wp.get("reset_cmd"), list) and wp["reset_cmd"]:
+            out["reset_cmd"] = [str(a) for a in wp["reset_cmd"]]
     return {"warm_policy": out}
 
 
@@ -2794,9 +2867,29 @@ def _try_claim_task(
             # ever returns memory a stack currently holds AND is about to
             # stop holding, and a genuinely new stack holds nothing, so the
             # exclusion is a no-op for it.
+            # FIX-NO-CROSS-TENANT-GPU-SHARING-113 (owner 12-01 HARD: two
+            # tenants never share a card, in every mode). The claim-time
+            # planner (`_assign_gpu_cards` below) is the authority and now
+            # refuses any join of a card another tenant holds, so the
+            # totals-credited SQL guard above must not advertise room on
+            # such a card either: when this worker serves exactly ONE
+            # tenant, pass it and accelerator_fit charges every OTHER
+            # tenant's stack as WHOLE cards (the asking tenant's own stacks
+            # keep their packing demand, so same-tenant sharing is
+            # unchanged). A shared pool authorised for many tenants has no
+            # single asking tenant — it keeps today's vector, and the
+            # planner's UNPLACEABLE hand-back (with the existing
+            # `gpu_backoff_until` lease) is what closes the join there.
+            _ask_tenant = (authorized_tenants[0]
+                           if (len(authorized_tenants) == 1
+                               and isinstance(authorized_tenants[0], int)
+                               and authorized_tenants[0] != ALL_TENANTS_AUTHORIZED)
+                           else None)
             worker_accel_map = available_devices(
                 db, worker,
-                exclude_stack_id=_stacks_being_redeployed_on(db, worker.worker_name))
+                exclude_stack_id=_stacks_being_redeployed_on(
+                    db, worker.worker_name),
+                tenant_id=_ask_tenant)
             # VRAM-rounding slack, mirroring the mover. hardware_gap() (the
             # placement/eligibility check) accepts a device when
             # `size + _VRAM_SLACK_GB >= demand`, because a card marketed as
@@ -3951,14 +4044,6 @@ async def report_task_complete(
     # NIM back to sleep immediately (freeing the GPU) unless a sibling job still
     # needs it. No-op for every non-NIM node kind. Post-commit + wrapped so it
     # can never roll back the completion above.
-    try:
-        from services import nim_ephemeral as _nim
-        _nk = (task.task_payload or {}).get("node_kind")
-        if _nim.spec_for(_nk) is not None:
-            _nim.sleep_back(db, _nk, task.tenant_id, exclude_task_id=task.id)
-            db.commit()
-    except Exception as _nim_exc:  # noqa: BLE001
-        logger.warning("NIM sleep-back failed after task %d: %s", task.id, _nim_exc)
 
     # Universal stack release for non-NIM kinds (GA.GSW.1). Best-effort.
     _release_stack_best_effort(db, task, (task.task_payload or {}).get("node_kind"))
@@ -4208,6 +4293,21 @@ async def report_task_complete(
 RUN_FAILURE_TAIL_MAX_CHARS = 2000
 
 
+_DISK_FULL_RE = re.compile(
+    r"no\s+space\s+left\s+on\s+device|disk\s+quota\s+exceeded|\benospc\b", re.IGNORECASE)
+DISK_FULL_HINT = (
+    "The build ran out of disk space on the worker host (\"no space left on "
+    "device\"). Free space in the worker's Docker storage (remove unused images "
+    "and build cache) and retry.")
+
+
+def _disk_full_hint(text: Optional[str]) -> str:
+    """NB-DISKFULL-MESSAGE: a plain-language sentence when a failure's output
+    shows the host ran out of disk, else "". Image pulls/builds die with
+    ``ResourceExhausted ... no space left on device`` buried in a long trace."""
+    return DISK_FULL_HINT if text and _DISK_FULL_RE.search(text) else ""
+
+
 def _build_run_failure_tail(log_tail: Optional[str], error_message: Optional[str]) -> Optional[str]:
     """Bounded, secret-redacted tail of the last build/test error, for a run
     that just failed terminally.
@@ -4231,7 +4331,49 @@ def _build_run_failure_tail(log_tail: Optional[str], error_message: Optional[str
         return None
     from utils.secret_redaction import redact
     tail = redact(raw).strip()[-RUN_FAILURE_TAIL_MAX_CHARS:]
-    return tail or None
+    if not tail:
+        return None
+    # NB-DISKFULL-MESSAGE: say plainly that the host ran out of disk.
+    hint = _disk_full_hint(raw)
+    if hint:
+        tail = hint + "\n" + tail[-(RUN_FAILURE_TAIL_MAX_CHARS - len(hint) - 1):]
+    return tail
+
+
+NODE_FAILURE_TAIL_LINES = 20
+NODE_FAILURE_MAX_CHARS = 2000
+
+
+def _node_failure_text(log_tail: Optional[str], error_message: Optional[str],
+                       error_detail: Optional[str] = None) -> str:
+    """Always-non-empty, bounded, secret-redacted failure text for a failed
+    NodeRun (NB-NODE-FAILURE-ERROR-TEXT): the worker's headline (which carries
+    the exit code, e.g. "container exited with code 1") followed by the last
+    NODE_FAILURE_TAIL_LINES lines of stdout/stderr. NodeRun.error_message used
+    to stay NULL on a normal worker failure, so node-status showed errors=[]
+    and the UI had no reason to display. Never returns an empty string.
+    """
+    from utils.secret_redaction import redact
+    parts: List[str] = []
+    head = (error_message or "").strip()
+    if head:
+        parts.append(head)
+    detail = (error_detail or "").strip()
+    if detail and detail not in head:
+        parts.append(detail)
+    tail_lines = [ln for ln in (log_tail or "").strip().splitlines() if ln.strip()]
+    if tail_lines:
+        parts.append("Last output:\n" + "\n".join(tail_lines[-NODE_FAILURE_TAIL_LINES:]))
+    text = redact("\n".join(parts)).strip() if parts else ""
+    _hint = _disk_full_hint(text)
+    if _hint:
+        text = _hint + "\n" + text
+    if not text:
+        text = ("The node's task failed and the worker reported no error text "
+                "(no exit code or output was captured).")
+    if len(text) > NODE_FAILURE_MAX_CHARS:
+        text = text[:200].rstrip() + "\n...\n" + text[-(NODE_FAILURE_MAX_CHARS - 205):]
+    return text
 
 
 # ---------------------------------------------------------------------------
@@ -4711,6 +4853,12 @@ async def _report_task_failed_impl(
             if node_run:
                 node_run.status = TaskStatus.FAILED
                 node_run.completed_at = datetime.now(timezone.utc)
+                _nr_text = _node_failure_text(
+                    request.log_tail, request.error_message, request.error_detail)
+                if _fx117_vals:
+                    from utils.secret_redaction import mask_exact_values
+                    _nr_text = mask_exact_values(_nr_text, _fx117_vals)
+                node_run.error_message = _nr_text
 
         # GB.EGR.11b — record on the final-failure path too, with the
         # NodeRun when one was loaded above.
@@ -4722,7 +4870,28 @@ async def _report_task_failed_impl(
 
         workflow_run = worker_tasks_lifecycle_crud.get_workflow_run_by_id(db, task.workflow_run_id)
         is_profiling = (workflow_run.parameters or {}).get("is_profiling", False) if workflow_run else False
-        if workflow_run and workflow_run.status in (TaskStatus.QUEUED, TaskStatus.RUNNING) and not is_profiling:
+
+        # 12-02.NB-IMAGE-FANOUT-TERMINAL — a NON-hero GPU-variant stage that
+        # fails terminally must NOT fail the whole build run. The wizard's DAG
+        # gates every non-hero variant behind the hero's test-and-repair PASS,
+        # so an optional task only ever exists once the primary variant is
+        # already built and verified; its failure is per-variant information
+        # (the NodeRun above stays FAILED and node-status shows it), never a
+        # run verdict. The hero stages and every non-build DAG carry no
+        # `optional` marker, so a primary failure — and any failure in a
+        # tenant workflow / hero-only / CPU-only / single-variant-rebuild run
+        # — still takes the legacy FAILED path below verbatim.
+        _optional_failed_here = False
+        if (workflow_run and workflow_run.status in (TaskStatus.QUEUED, TaskStatus.RUNNING)
+                and not is_profiling):
+            _run_plan = (workflow_run.parameters or {}).get("execution_plan")
+            if task.node_id and task.node_id in _optional_node_ids_for_run(
+                    db, task.workflow_run_id, _run_plan):
+                _optional_failed_here = True
+
+        if (not _optional_failed_here
+                and workflow_run and workflow_run.status in (TaskStatus.QUEUED, TaskStatus.RUNNING)
+                and not is_profiling):
             workflow_run.status = TaskStatus.FAILED
             workflow_run.completed_at = datetime.now(timezone.utc)
             # Persist the last build/test error so a failed run isn't just a
@@ -4924,14 +5093,6 @@ async def _report_task_failed_impl(
     # nothing (the "connection refused -> DNS resolution failed" death spiral
     # that killed Studio Voice mid-workflow). On the final failure we free the
     # GPU. No-op for every non-NIM node kind.
-    try:
-        from services import nim_ephemeral as _nim
-        _nk_nim = (task.task_payload or {}).get("node_kind")
-        if _nim.spec_for(_nk_nim) is not None and not requeued:
-            _nim.sleep_back(db, _nk_nim, task.tenant_id, exclude_task_id=task.id)
-            db.commit()
-    except Exception as _nim_exc:  # noqa: BLE001
-        logger.warning("NIM sleep-back failed after failed task %d: %s", task.id, _nim_exc)
 
     # Universal stack release for non-NIM kinds (GA.GSW.2) — terminal failure
     # only, same reasoning as the NIM guard above. Best-effort.
@@ -5556,6 +5717,7 @@ async def get_task_credentials(
     # mint_build_task_token runs in the external phase below.
     _emit_build_token = False
     _build_spec_id = None
+    _build_token_ttl = None
     try:
         from utils.build_task_token import is_configured as _bt_is_configured
         if _bt_is_configured() and tenant_id and _task_is_system_build(db, task):
@@ -5566,6 +5728,14 @@ async def get_task_credentials(
             if _spec_raw is not None and str(_spec_raw).strip().isdigit():
                 _emit_build_token = True
                 _build_spec_id = int(str(_spec_raw).strip())
+                # The token must outlive the stage container (90 min for the
+                # build-DAG stages), else the stage's own callbacks (e.g.
+                # /wizard/repair-artifacts) 401 mid-stage.
+                from utils.build_task_token import ttl_for_container_timeout as _bt_ttl
+                _build_token_ttl = _bt_ttl(
+                    _tp.get("container_timeout")
+                    or (_tp.get("node_data") or {}).get("container_timeout")
+                )
     except Exception as _bt_err:  # pragma: no cover — never block creds on this
         logger.warning("Task %d: build-task token gating skipped: %s", task_id, _bt_err)
 
@@ -5860,6 +6030,7 @@ async def get_task_credentials(
                 tenant_id=int(tenant_id),
                 build_spec_id=int(_build_spec_id),
                 task_id=int(task_id),
+                ttl_seconds=int(_build_token_ttl),
             )
             logger.info("Task %d: minted scoped build_token (spec=%s tenant=%s)",
                         task_id, _build_spec_id, tenant_id)
@@ -6937,7 +7108,7 @@ async def get_container_logs(
             lines = [line.decode("utf-8", errors="replace") for line in raw_lines]
             source = "redis"
     except Exception as e:
-        logger.debug("Redis log read failed for task %d: %s", task_id, e)
+        logger.debug("Valkey log read failed for task %d: %s", task_id, e)
 
     # Fallback to stored log_tail in result_payload
     if not lines and task.result_payload:
@@ -7017,7 +7188,7 @@ async def get_workflow_run_container_logs(
         import redis
         r = redis.Redis.from_url(os.getenv("REDIS_URL", "redis://redis:6379/2"))
     except Exception as e:
-        logger.debug("Redis client init failed for workflow_run %d: %s", workflow_run_id, e)
+        logger.debug("Valkey client init failed for workflow_run %d: %s", workflow_run_id, e)
         r = None
 
     for t in child_tasks:
@@ -7037,7 +7208,7 @@ async def get_workflow_run_container_logs(
                     lines = [line.decode("utf-8", errors="replace") for line in raw_lines]
                     source = "redis"
             except Exception as e:
-                logger.debug("Redis log read failed for child task %d: %s", t.id, e)
+                logger.debug("Valkey log read failed for child task %d: %s", t.id, e)
 
         # Fallback to stored log_tail on the child row (completed tasks).
         if not lines and t.result_payload:
@@ -7482,6 +7653,12 @@ TENANT_RESERVED_CONTAINER_ENV = frozenset({
     "MOD_STACK_NETWORK",
     "NEEDS_INTERNET",
     "MOD_GOV_UNDECLARED_INTERNAL_ONLY",
+    # APP-HANDOFF-RUNTIME-113 [V:1.1.3]: the app-authored-node stamp the
+    # dispatch choke point writes (_stamp_app_authored_node). Like the marker
+    # above it can only ever RESTRICT a container (the worker pins the hardened
+    # profile + ENFORCE socket proxy for it); a tenant or a graph must never
+    # be able to set or clear it.
+    "MOD_APP_AUTHORED_NODE",
     "MOD_NEEDS_API_TOKEN",
     "MOD_TASK_NONCE",
 })
@@ -7574,6 +7751,26 @@ def _enforce_tenant_enqueue_scope(
             status_code=403,
             detail=f"container_env key {hit!r} is reserved by the platform.",
         )
+
+    # (c2) GRAPH-NODEDATA-EGRESS-APPROVAL-113: a tenant caller can never
+    #      self-grant container egress through this route. A top-level
+    #      allowed_egress (which would win over every approval path) is
+    #      stripped from the body and the attempt audited; the nested
+    #      node_data copy is stripped (and audited) at the dispatch choke
+    #      point. Admins keep their override (returned above).
+    _tp = request.task_payload
+    if isinstance(_tp, dict) and 'allowed_egress' in _tp:
+        _attempt = _tp.pop('allowed_egress', None)
+        if _attempt:
+            try:
+                from services import node_egress_approval as _se
+                _se.record_stripped_graph_egress(
+                    db, tenant_id=caller.tenant_id,
+                    node_ref=_tp.get('node_kind') or _tp.get('node_name'),
+                    attempted=_attempt,
+                    workflow_run_id=getattr(request, 'workflow_run_id', None))
+            except Exception:  # noqa: BLE001
+                logger.debug("stripped egress audit failed", exc_info=True)
 
     # (d) B108: is_root_node is platform-internal — set only by the
     #     orchestrator's in-process _start_workflow call. A tenant calling
@@ -8127,7 +8324,63 @@ def _fx91_node_ref(request, payload) -> Optional[str]:
             or getattr(request, "node_id", None))
 
 
-def _node_egress_approval_gate(db: Session, request, payload) -> Optional[str]:
+def _stamp_app_authored_node(db: Session, request,
+                             payload: Dict[str, Any]):
+    """APP-HANDOFF-RUNTIME-113 [V:1.1.3] — stamp the app-authored-node marker.
+
+    Resolves the node about to dispatch and, when it is APP-AUTHORED (created
+    through POST /v1/node-authoring/app-nodes; ownership is the reserved
+    custom_metadata["app_id"] stamp read by services.node_egress_approval),
+    writes the platform-reserved container_env key MOD_APP_AUTHORED_NODE into
+    the payload's TOP-LEVEL container_env — the one key the Go worker
+    deserialises into TaskPayload.ContainerEnv, exactly like
+    _stamp_gov_internal_only above. The nested node_data copy is left alone:
+    the worker never reads it, and writing it there would put a platform marker
+    inside the tenant-authored half of the payload.
+
+    Returns ``(node_definition_id, failure)`` — the ONE resolved id the egress
+    gate below reviews WITHOUT re-resolving it (one identity for stamp and gate,
+    so they can never disagree about which row ran), and the plain-words
+    sentence when the verdict could NOT be resolved (DB blip or an ambiguous
+    kind/name ref matching several rows). A failure is never swallowed here:
+    the CALLER refuses dispatch on it, because "unknown ownership" must not
+    open the hardened profile or the app egress gate (the review's fail-closed
+    finding — a swallowed blip used to run the node unstamped and ungated).
+    ``(None, None)`` means the node resolved cleanly and is NOT app-authored.
+    """
+    try:
+        from services import node_egress_approval as _nea
+        _nd_ref = ((payload.get('node_data') or {}).get('nodeDefinitionId')
+                   if isinstance(payload.get('node_data'), dict) else None)
+        if not (isinstance(_nd_ref, int) and not isinstance(_nd_ref, bool)):
+            _nd_ref = _fx91_node_ref(request, payload)
+        nd, failure = _nea._app_authored_lookup(
+            db, _nd_ref, getattr(request, 'tenant_id', None))
+        if failure is not None:
+            # Ownership unknown: no stamp (the marker would be a guess) and the
+            # caller refuses; the sentence names WHY.
+            return None, failure
+        if nd is None:
+            return None, None
+        env = payload.get("container_env")
+        if not isinstance(env, dict):
+            env = {}
+            payload["container_env"] = env
+        env[_nea.APP_NODE_MARKER] = "1"
+        return int(nd.id), None
+    except Exception as _exc:  # noqa: BLE001 — the blip becomes a FAILURE
+        logger.warning("app-authored node stamp lookup failed (ownership unknown)",
+                       exc_info=True)
+        return None, (
+            "node egress approval: the app-authored-node ownership lookup raised "
+            f"({_exc}), so the platform cannot tell whether this node needs an "
+            "approval — refusing dispatch"
+        )
+
+
+def _node_egress_approval_gate(db: Session, request,
+                               payload: Optional[dict] = None, *,
+                               resolved_node_id: Optional[int] = None) -> Optional[str]:
     """FX.91 p2c (tenant-admin one-time egress approval) — the dispatch line.
 
     Asks services/node_egress_approval.gate_reason whether the node about to
@@ -8147,6 +8400,12 @@ def _node_egress_approval_gate(db: Session, request, payload) -> Optional[str]:
     vertical on cannot change what runs. The hard refusal is FX.91 p3a's
     (gov profile: declared domains blocked unless allowlisted); flipping the
     setting False opts a tenant into refusing at the gate.
+
+    ``resolved_node_id`` is the node definition id the app-node stamp already
+    resolved for THIS dispatch; the app gate reviews that int id instead of
+    re-resolving the queue's string ref, so the marker the worker reads and the
+    approval this gate enforces are about the SAME row (one identity, no
+    second resolution that could land on a different one).
     """
     try:
         from services import node_egress_approval as _node_egress_approval
@@ -8155,6 +8414,36 @@ def _node_egress_approval_gate(db: Session, request, payload) -> Optional[str]:
             getattr(request, "tenant_id", None),
             _fx91_node_ref(request, payload),
         )
+        # APP-HANDOFF-RUNTIME-113 [V:1.1.3] — the egress approval gate is
+        # ENFORCED (never report-only, and independent of
+        # nodes.egress_approval_required) for an APP-AUTHORED node. Tim's 12-02
+        # decision keeps EXPLICIT approval as an opt-in for ordinary tenant
+        # nodes (the nodes.egress_approval_report_only default stands); customer-
+        # authored code is the case where "logged but allowed to run" is not
+        # acceptable, so an app node whose declared egress has no live approval
+        # is REFUSED at dispatch. A node declaring NOTHING external still passes
+        # (default-deny: nothing to grant, nothing to approve) and runs with no
+        # network. Returns None immediately for platform and ordinary tenant
+        # nodes, so their behaviour is byte-identical to today.
+        _app_reason = _node_egress_approval.app_node_egress_gate(
+            db, getattr(request, "tenant_id", None),
+            _fx91_node_ref(request, payload),
+            resolved_node_id=resolved_node_id)
+        if _app_reason is not None:
+            try:
+                _record_egress_block(
+                    db, request,
+                    _node_egress_approval.approval_gate_fields(
+                        db, getattr(request, "tenant_id", None),
+                        getattr(request, "node_id", None)),
+                    gate=_node_egress_approval.APPROVAL_GATE_LABEL,
+                    report_only=False,
+                )
+            except Exception as _emit_exc:  # noqa: BLE001 — emit must not move the gate
+                logger.warning(
+                    "APP-HANDOFF-RUNTIME approval-block emit failed "
+                    "(decision unchanged): %s", _emit_exc)
+            return _app_reason
         if reason is None:
             return None
         from services import platform_settings as _psr
@@ -8186,7 +8475,8 @@ def _node_egress_approval_gate(db: Session, request, payload) -> Optional[str]:
             )
         if _report_only:
             logger.warning(
-                "FX.91 p2c egress approval REPORT (not blocking): %s", reason,
+                "%s (report-only: the node was allowed to run)",
+                _node_egress_approval.log_line(reason),
             )
             return None
         return reason
@@ -8518,6 +8808,41 @@ def _apply_deterministic_seed(db, request, payload, node_data) -> None:
         )
 
 
+def _auto_convert_converter_image(file_ext: str, target_format: str) -> str:
+    """Converter image ref for an auto-convert step (`<x>-converter:latest`).
+
+    Built through platform_image() so the registry PROJECT survives
+    (CE_IMAGE_REGISTRY=host/project) and CE_IMAGE_TAG pins the release tag.
+    The old f"{platform_registry()}/modtim/..." kept only the host, which
+    broke custom and air-gapped registries that carry a project path.
+    """
+    IMAGE_FMTS = {'jpg', 'jpeg', 'png', 'tif', 'tiff', 'bmp', 'gif', 'webp', 'exr', 'hdr', 'webm'}
+    VIDEO_FMTS = {'mp4', 'mov', 'avi', 'webm', 'mkv'}
+    MESH_FMTS = {'obj', 'fbx', 'glb', 'gltf', 'ply', 'stl'}
+    AUDIO_FMTS = {'mp3', 'wav', 'flac', 'ogg', 'aac', 'm4a'}
+    CAD_FMTS = {'step', 'stp'}
+    HDR_FMTS = {'exr', 'hdr'}
+    USD_FMTS = {'usd', 'usda', 'usdc'}
+
+    if file_ext in USD_FMTS:
+        repo = "usd-converter:latest"
+    elif file_ext in HDR_FMTS:
+        repo = "hdr-converter:latest"
+    elif file_ext in CAD_FMTS:
+        repo = "cad-converter:latest"
+    elif target_format in AUDIO_FMTS or file_ext in AUDIO_FMTS:
+        repo = "audio-converter:latest"
+    elif target_format in IMAGE_FMTS or file_ext in IMAGE_FMTS:
+        repo = "image-converter:latest"
+    elif target_format in VIDEO_FMTS:
+        repo = "video-converter:latest"
+    elif target_format in MESH_FMTS:
+        repo = "mesh-converter:latest"
+    else:
+        repo = "image-converter:latest"
+    return platform_image(repo)
+
+
 def enqueue_task_internal(request: TaskEnqueueRequest, db: Session) -> dict:
     """
     Core enqueue logic shared by the HTTP endpoint, orchestrator, and downstream dispatch.
@@ -8595,9 +8920,35 @@ def enqueue_task_internal(request: TaskEnqueueRequest, db: Session) -> dict:
     # ApiTaskQueue.task_payload here; the Go worker ignores unknown keys).
     for key in ('node_kind', 'node_name', 'output_schema', 'cost_in_credits',
                 'gpu_required', 'container_timeout', 'executable_path',
-                'image_pull_policy', 'category', 'allowed_egress', 'dp'):
+                'image_pull_policy', 'category', 'dp'):
         if key not in payload and key in node_data:
             payload[key] = node_data[key]
+
+    # GRAPH-NODEDATA-EGRESS-APPROVAL-113 [V:1.1.3] — `allowed_egress` is NOT
+    # flattened from the workflow graph any more. node_data is authored by
+    # workflow editors / install-bundles / imports; honouring it let a tenant
+    # author grant a container network access with no approval. Egress now
+    # reaches the task ONLY from (a) approved_def_egress (tenant-admin
+    # approval over the node DEFINITION), (b) system_def_egress (platform-
+    # owned definition), or (c) the kind-specific platform branches below.
+    # A graph-supplied value is dropped (from the nested copy too, so no later
+    # reader sees it) and the attempt is audited best-effort.
+    _stripped_egress = None
+    if isinstance(node_data, dict) and 'allowed_egress' in node_data:
+        _stripped_egress = node_data.get('allowed_egress')
+        node_data = {k: v for k, v in node_data.items() if k != 'allowed_egress'}
+        payload['node_data'] = node_data
+        if _stripped_egress:
+            try:
+                from services import node_egress_approval as _stripped_svc
+                _stripped_svc.record_stripped_graph_egress(
+                    db, tenant_id=getattr(request, 'tenant_id', None),
+                    node_ref=_fx91_node_ref(request, payload),
+                    attempted=_stripped_egress,
+                    workflow_run_id=getattr(request, 'workflow_run_id', None),
+                    node_run_id=getattr(request, 'node_run_id', None))
+            except Exception:  # noqa: BLE001 — audit must not move dispatch
+                logger.debug("stripped graph egress audit failed", exc_info=True)
 
     # NodeDefinition is authoritative for gpu_variants. Always copy from
     # it unless the caller explicitly set gpu_variants in the enqueue
@@ -9362,6 +9713,49 @@ def enqueue_task_internal(request: TaskEnqueueRequest, db: Session) -> dict:
             payload['source_file_location'] = ''
             payload['skip_download'] = True
 
+        # 12-01.EXPORT-NODES-REMOTE-WORKER [V:1.1.3] — the three file-push
+        # export kinds (Return Assets Export / Unity export / Unreal export,
+        # orchestrator.EXPORT_CLIENT_NODE_KINDS) upload their output through
+        # the per-task storage credentials. get_task_credentials hands a REMOTE
+        # worker the external/presigned endpoint only when one is configured
+        # and non-loopback (the BUG-1027k override at :5486); otherwise it
+        # keeps the internal compose name (versitygw:7070), which resolves
+        # ONLY on the manager's docker network — PROOF-GPU3-WORKER-1201 F-6:
+        # the remote-worker upload died exactly there. When the tenant has no
+        # endpoint a remote worker can resolve (no BYO-S3, external endpoint
+        # unset or loopback), route the task to the on-manager embedded worker
+        # via the SAME assign_to_embedded_worker channel the platform-
+        # maintenance pin below honours — never a refusal, never a licence
+        # gate, never a quantity cap: the task is always enqueued, and with no
+        # embedded row present + LICENSED the pin guard leaves today's
+        # behaviour byte-for-byte (a remote worker may still claim it, and a
+        # tenant whose BYO/external endpoint IS reachable keeps free claiming).
+        if node_kind_value in ("return_assets_export", "unity_export", "unreal_export"):
+            _remote_storage_ok = False
+            try:
+                from utils import storage as _st_mod
+                _scfg = _st_mod.resolve_backend(request.tenant_id, db)
+                _sext = (getattr(_scfg, "external_endpoint", "") or "").strip()
+                # BYO-S3: the tenant's own endpoint serves both fields and is
+                # reachable from any worker; house: the non-loopback external
+                # endpoint is what the credential override would hand out.
+                _remote_storage_ok = bool(getattr(_scfg, "is_byo", False)) or (
+                    bool(_sext)
+                    and not _is_loopback_endpoint(_sext)
+                    # A bare compose name (versitygw:7070) is not reachable
+                    # from a remote worker either — utils/storage._is_compose_
+                    # internal_host is the semantic guard for that class.
+                    and not _st_mod._is_compose_internal_host(_sext)
+                )
+            except Exception as _sexc:  # noqa: BLE001 — unknown reachability pins (fail closed)
+                logger.warning(
+                    "export-node storage reachability check failed for task "
+                    "kind %s: %s; pinning to the embedded worker",
+                    node_kind_value, _sexc,
+                )
+            if not _remote_storage_ok:
+                payload["assign_to_embedded_worker"] = True
+
     # Auto-inject platform-owned secrets for specific system nodes — no user
     # wiring needed. The mobile_build node signs the APK with the durable
     # platform keystore (seeded env→DB+Vault as platform-tenant secrets by
@@ -9479,6 +9873,13 @@ def enqueue_task_internal(request: TaskEnqueueRequest, db: Session) -> dict:
         # Pure API/web node — no MinIO input to download.
         payload['source_file_location'] = ''
         payload['skip_download'] = True
+
+    # REMOVE-EBAY-FROM-CORE-AND-HANDOFF-113 [V:1.1.3]: the ebay_verify_account
+    # dispatch-time egress grant is gone — MOD core carries no eBay node
+    # specifics. An app-authored node (POST /v1/node-authoring/app-nodes)
+    # carries its own allowed_egress / egress_domains on its NodeDefinition
+    # row; the generic grant path is the node_data flatten below (plus the
+    # FX.91 p2c tenant-admin approval gate over declared egress_domains).
 
     # external-executor-nodes — Kubernetes/Qube/Deadline submit nodes. They are
     # CONNECTED nodes: allow-list egress to exactly the endpoint(s) the node must
@@ -9792,8 +10193,7 @@ def enqueue_task_internal(request: TaskEnqueueRequest, db: Session) -> dict:
     # stack binding further down.
     _awaiting_stack = None
     try:
-        from services import nim_ephemeral as _nim
-        _nim_spec = _nim.spec_for(node_kind_value)
+        _nim_spec = None  # CE: ephemeral NIM is paid-only
         # Only manage when the user did NOT point the node at their own NIM.
         if (_nim_spec is not None
                 and 'NIM_ENDPOINT' not in payload['container_env']):
@@ -9868,34 +10268,9 @@ def enqueue_task_internal(request: TaskEnqueueRequest, db: Session) -> dict:
             if nd and nd.accepted_formats and file_ext not in nd.accepted_formats:
                 # File format not accepted — auto-insert conversion
                 target_format = nd.accepted_formats[0]  # Convert to first accepted format
-                registry = platform_registry()
 
                 # Pick the right converter based on format categories
-                IMAGE_FMTS = {'jpg', 'jpeg', 'png', 'tif', 'tiff', 'bmp', 'gif', 'webp', 'exr', 'hdr', 'webm'}
-                VIDEO_FMTS = {'mp4', 'mov', 'avi', 'webm', 'mkv'}
-                MESH_FMTS = {'obj', 'fbx', 'glb', 'gltf', 'ply', 'stl'}
-                AUDIO_FMTS = {'mp3', 'wav', 'flac', 'ogg', 'aac', 'm4a'}
-                CAD_FMTS = {'step', 'stp'}
-
-                HDR_FMTS = {'exr', 'hdr'}
-                USD_FMTS = {'usd', 'usda', 'usdc'}
-
-                if file_ext in USD_FMTS:
-                    converter_image = f"{registry}/modtim/usd-converter:latest"
-                elif file_ext in HDR_FMTS:
-                    converter_image = f"{registry}/modtim/hdr-converter:latest"
-                elif file_ext in CAD_FMTS:
-                    converter_image = f"{registry}/modtim/cad-converter:latest"
-                elif target_format in AUDIO_FMTS or file_ext in AUDIO_FMTS:
-                    converter_image = f"{registry}/modtim/audio-converter:latest"
-                elif target_format in IMAGE_FMTS or file_ext in IMAGE_FMTS:
-                    converter_image = f"{registry}/modtim/image-converter:latest"
-                elif target_format in VIDEO_FMTS:
-                    converter_image = f"{registry}/modtim/video-converter:latest"
-                elif target_format in MESH_FMTS:
-                    converter_image = f"{registry}/modtim/mesh-converter:latest"
-                else:
-                    converter_image = f"{registry}/modtim/image-converter:latest"
+                converter_image = _auto_convert_converter_image(file_ext, target_format)
 
                 logger.info(
                     "Auto-converting %s → %s for %s (task will chain after conversion)",
@@ -10043,6 +10418,42 @@ def enqueue_task_internal(request: TaskEnqueueRequest, db: Session) -> dict:
         if _pinned:
             _ckpt_host = _pin
 
+    # NODE-DEF-EGRESS-BACKFILL-113 [V:1.1.3]: a tenant-authored node (incl. an
+    # app-key node) keeps its egress on the NodeDefinition row; it reaches the
+    # task ONLY when a tenant admin approved the node's current egress_domains
+    # (services/node_egress_approval.approved_def_egress: approval-bound,
+    # tenant-owned, hostnames only, default ports). Unapproved / edited-after-
+    # approval / foreign-tenant = nothing added (default-deny unchanged).
+    # Granted hosts are APPENDED to whatever the task already carries; nothing
+    # existing is removed or widened. Placed ahead of the tailnet/C7/gov gates
+    # so every later gate sees the FINAL list.
+    try:
+        from services import node_egress_approval as _def_egress_svc
+        _nd_now = payload.get('node_data') or {}
+        _def_ref = _nd_now.get('nodeDefinitionId')
+        if not (isinstance(_def_ref, int) and not isinstance(_def_ref, bool)):
+            _def_ref = _fx91_node_ref(request, payload)
+        _def_hosts, _def_info = _def_egress_svc.approved_def_egress(
+            db, getattr(request, 'tenant_id', None), _def_ref,
+            executable_path=payload.get('executable_path')
+            or _nd_now.get('executable_path'))
+        if not _def_hosts:
+            # Alert (log only): a tenant node that declared outside access but
+            # has no live approval gets NO network; say so in plain words.
+            _def_egress_svc.warn_unapproved_def_egress(
+                getattr(request, 'tenant_id', None), _def_ref, _def_info,
+                node_name=_def_info.get('node_name'))
+            _def_hosts, _def_info = _def_egress_svc.system_def_egress(
+                db, getattr(request, 'tenant_id', None),
+                _fx91_node_ref(request, payload))
+        if _def_hosts:
+            _cur = payload.get('allowed_egress') or []
+            _cur = list(_cur) if isinstance(_cur, (list, tuple)) else []
+            payload['allowed_egress'] = _cur + [
+                h for h in _def_hosts if h not in _cur]
+    except Exception:  # noqa: BLE001 — a backfill blip must never open egress
+        logger.warning("node-def egress backfill failed (no grant)", exc_info=True)
+
     # GB.EGR.D.9d: a task whose allowed_egress names a tailnet peer (raw
     # 100.64.0.0/10 IP or *.example.com -- e.g. switchyard_llm's
     # BASE_URL above, or an executor's EXECUTOR_EGRESS_HOSTS) cannot dial it
@@ -10164,7 +10575,33 @@ def enqueue_task_internal(request: TaskEnqueueRequest, db: Session) -> dict:
             "reason": _mod_built_reason,
         }
 
-    _approval_reason = _node_egress_approval_gate(db, request, payload)
+    # APP-HANDOFF-RUNTIME-113 [V:1.1.3] — stamp the app-authored-node marker
+    # BEFORE the egress gate reads the payload, so the worker's hardened profile
+    # (node_lockdown.go appAuthored) and its ENFORCE socket proxy (dockproxy.go)
+    # see the SAME verdict the API resolved from the node's ownership stamp.
+    # Platform-reserved key: a tenant/graph cannot set it (TENANT_RESERVED_
+    # CONTAINER_ENV + the orchestrator's RESERVED_CONTAINER_ENV_KEYS scrub), and
+    # its absence means "not an app node" — platform and ordinary tenant nodes
+    # are byte-identical to today.
+    # FAIL CLOSED (the review's hardening finding): when the ownership verdict
+    # cannot be resolved (DB blip, or a kind/name ref matching several rows) the
+    # node is neither stamped nor allowed — an unknown verdict must not open the
+    # hardened profile or the app egress gate. The resolved id rides into the
+    # gate below so stamp and gate review ONE row.
+    _app_stamp_id, _app_stamp_failure = _stamp_app_authored_node(db, request, payload)
+    if _app_stamp_failure is not None:
+        logger.warning(
+            "APP-HANDOFF-RUNTIME ownership unknown — dispatch refused: %s",
+            _app_stamp_failure,
+        )
+        return {
+            "task_id": None,
+            "status": "app_node_ownership_unresolved",
+            "reason": _app_stamp_failure,
+        }
+
+    _approval_reason = _node_egress_approval_gate(
+        db, request, payload, resolved_node_id=_app_stamp_id)
     if _approval_reason is not None:
         return {
             "task_id": None,
@@ -10462,9 +10899,8 @@ def _maybe_asr_passthrough(db: Session, request, payload: dict):
     is enabled and a recording really must be transcribed).
     """
     try:
-        from services import nim_ephemeral as _nim
         node_kind = (payload or {}).get("node_kind") or ""
-        _spec = _nim.spec_for(node_kind)
+        _spec = None  # CE: ephemeral NIM is paid-only
         # Scoped to the SPEECH-TO-TEXT NIM only — Studio Voice / VSR clients
         # never see a transcript, so they keep their existing dispatch path.
         if _spec is None or node_kind != "nim_asr_local":
@@ -10827,15 +11263,6 @@ def _maybe_cache_short_circuit(db: Session, request, payload: dict):
         # every non-NIM node kind. Post-dispatch + wrapped so it can never roll
         # back the cache completion. Runs AFTER downstream dispatch so the
         # lookahead sees any sibling NIM task the cascade just enqueued.
-        try:
-            from services import nim_ephemeral as _nim
-            _nk = (payload or {}).get("node_kind")
-            if _nim.spec_for(_nk) is not None:
-                _nim.sleep_back(db, _nk, request.tenant_id, exclude_task_id=task.id)
-                db.commit()
-        except Exception as _nim_exc:  # noqa: BLE001
-            logger.warning("cache_hit: NIM sleep-back failed for task %d: %s",
-                           task.id, _nim_exc)
 
         # Universal stack release for non-NIM kinds (GA.GSW.2). Best-effort,
         # post-dispatch so the lookahead sees any sibling the cascade enqueued.
@@ -13278,6 +13705,80 @@ def _apply_debug_override(run, node_id: str, node_data, node_conf=None):
     return node_data, node_conf
 
 
+def _lock_node_run_for_dispatch(db: Session, workflow_run, run_id,
+                                downstream_id: str):
+    """FIX-SWEEP-IDLE-AND-DOUBLE-DISPATCH-113-1202 — SELECT ... FOR UPDATE on the
+    NodeRun for (run, graph node), or None when the row does not exist.
+
+    The per-run advisory lock alone does NOT make the cascade's enqueue idempotent
+    across the nets: the dedup right below it is a plain check-then-act, and the
+    lock is deliberately skipped (acquire returns False) for a DB-level failure of
+    the SELECT itself, so two dispatchers for one run can both read "no task row
+    yet" and both insert one (observed: duplicate process-21 on runs 1178/1179).
+    With the wedged-run grace now at 120 s instead of 30 min, a sweep tick and a
+    lagging worker `/complete` routinely overlap, so the window is no longer
+    theoretical.
+
+    Locking the node_run row closes it: the second dispatcher blocks on this row
+    until the first one's insert is committed (the cascade commits per node), then
+    reads the row and skips. Every dispatch net — the normal completion cascade,
+    the frontier re-drive, the prompt re-drive after a skip, and the wedged-run
+    sweep — funnels through this function, so they all take the SAME lock and the
+    re-drive is idempotent by construction. Never raises: a lock failure falls
+    back to the pre-existing advisory-lock-only behaviour.
+    """
+    try:
+        from models import WorkflowNode
+        _wn = db.query(WorkflowNode).filter(
+            WorkflowNode.workflow_id == workflow_run.workflow_id,
+            WorkflowNode.graph_node_id == downstream_id,
+        ).first()
+        if _wn is None:
+            return None
+        # r5-lock-ok: SELECT ... FOR UPDATE on the node_run row; order-sensitive (1431)
+        return db.query(NodeRun).filter(
+            NodeRun.workflow_run_id == run_id,
+            NodeRun.workflow_node_id == _wn.id,
+        ).with_for_update().first()
+    except Exception:  # noqa: BLE001 — advisory lock stays the backstop
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+        return None
+
+
+def _optional_node_ids_for_run(db: Session, run_id: int, plan) -> set:
+    """12-02.NB-IMAGE-FANOUT-TERMINAL — graph node ids of a build DAG that are
+    BEST-EFFORT (optional) work: the wizard's non-hero accelerator-variant
+    stages (test-and-repair-{cuda,rocm,intel,npu}, push-{variant},
+    sample-test-{variant}).
+
+    The hero path (build -> verify -> register) owns the run's verdict; the
+    remaining GPU variants are background work that may attach to the
+    registered Node later (the /variant-verified callback updates gpu_variants
+    retroactively) or never finish at all. The generator marks them with
+    ``optional: true`` in node.data (node_builder/build_dag/generator.py
+    OPTIONAL_NODE_DATA_KEY); nothing else in the codebase sets that key, so a
+    run without it keeps the legacy "every node must finish" semantics
+    byte-identically (hero-only DAGs, CPU-only plans, single-variant rebuilds
+    and every tenant workflow are unaffected).
+
+    Read-only, defensive: any failure means "no optional nodes" = the old
+    behaviour.
+    """
+    try:
+        nodes = (plan or {}).get("nodes") or {}
+        found = {
+            nid for nid, nd in nodes.items()
+            if isinstance(nd, dict)
+            and (nd.get("data") or {}).get("optional") is True
+        }
+        return found
+    except Exception:  # noqa: BLE001 — best-effort; absence keeps legacy rules
+        return set()
+
+
 def _check_and_dispatch_downstream(db: Session, completed_task: ApiTaskQueue):
     """
     After a task completes, dispatch ready downstream nodes.
@@ -13442,6 +13943,18 @@ def _check_and_dispatch_downstream(db: Session, completed_task: ApiTaskQueue):
                     except Exception:
                         pass
 
+        # 12-02.NB-IMAGE-FANOUT-TERMINAL — the wizard's non-hero GPU-variant
+        # stages are BEST-EFFORT: once the hero built, verified and the node
+        # registered, the run must reach a terminal state even while the
+        # remaining variant builds are still in flight, and a variant that
+        # FAILS must not fail a run whose hero succeeded. `_optional_ids` is
+        # empty for every DAG that does not carry the generator's `optional`
+        # marker (tenant workflows, hero-only builds, CPU-only plans,
+        # single-variant rebuilds), so all the rules below below degrade to
+        # the pre-existing behaviour verbatim.
+        _optional_ids = _optional_node_ids_for_run(
+            db, completed_task.workflow_run_id, plan)
+
         # --- If task failed, mark downstream nodes as BLOCKED ---
         is_profiling_run = (workflow_run.parameters or {}).get("is_profiling", False)
 
@@ -13578,7 +14091,23 @@ def _check_and_dispatch_downstream(db: Session, completed_task: ApiTaskQueue):
                 # as a fresh manual_rerun attempt, in dependency order.
                 _rerun_nodes = list(workflow_run.rerun_nodes or [])
                 _is_rerun = downstream_id in _rerun_nodes
-                # r5-lock-ok: dedup check before dispatch; order-sensitive (1431)
+                # FIX-SWEEP-IDLE-AND-DOUBLE-DISPATCH-113-1202 — the dedup below is
+                # a non-atomic check-then-act: its ONLY prior protection is the per-run
+                # advisory lock, and that lock is deliberately skipped (acquire returns
+                # False) when the SELECT itself fails, and the sweep now fires at a
+                # 120 s grace instead of 30 min, so a sweep tick and a lagging worker
+                # /complete can both reach this node. Serialize the CHECK ITSELF on the
+                # node_run row: take SELECT ... FOR UPDATE on the NodeRun for this
+                # (run, node) BEFORE reading the task rows, so the second dispatcher
+                # blocks until the first one's insert is committed and then SEES it.
+                # This is what makes the re-drive idempotent — the sweep and the
+                # normal cascade can no longer both create a task row for one node_run
+                # (the advisory lock stays as the coarse per-run serialization; this
+                # row lock closes the window the lock alone does not).
+                _dn_locked = _lock_node_run_for_dispatch(
+                    db, workflow_run, completed_task.workflow_run_id,
+                    downstream_id)
+                # r5-lock-ok: dedup check under the node_run row lock; order-sensitive (1431)
                 existing = db.query(ApiTaskQueue).filter(
                     ApiTaskQueue.workflow_run_id == completed_task.workflow_run_id,
                     ApiTaskQueue.node_id == downstream_id,
@@ -13687,6 +14216,15 @@ def _check_and_dispatch_downstream(db: Session, completed_task: ApiTaskQueue):
                         node_data = dict(node_data)
                         node_data["nodeDefinitionId"] = _pre_swap_definition_id
                 node_kind = node_data.get("node_kind")
+
+                # 12-02.FIX-REVIEW-REVOKE-113 (M3) — a node tombstoned by an
+                # App revoke must not dispatch mid-graph either (the start-of-
+                # run check only covers the first wave). Fail the node's run
+                # with the same plain sentence and stop enqueueing.
+                if _fail_run_if_node_app_revoked(
+                        db, workflow_run, completed_task, node_data,
+                        downstream_id):
+                    break
 
                 if not node_kind:
                     # A canvas "output" (sink) node carries no node_kind: it has
@@ -13819,25 +14357,12 @@ def _check_and_dispatch_downstream(db: Session, completed_task: ApiTaskQueue):
                     _fm(workflow_run, "rerun_nodes")
                     db.commit()
 
-                # Get node_run_id
-                node_run_id = None
-                try:
-                    from models import WorkflowNode
-                    # r5-lock-ok: inside dispatch-lock cascade; order-sensitive (1431)
-                    wn = db.query(WorkflowNode).filter(
-                        WorkflowNode.workflow_id == workflow_run.workflow_id,
-                        WorkflowNode.graph_node_id == downstream_id,
-                    ).first()
-                    if wn:
-                        # r5-lock-ok: same cascade frame; order-sensitive (1431)
-                        nr = db.query(NodeRun).filter(
-                            NodeRun.workflow_run_id == completed_task.workflow_run_id,
-                            NodeRun.workflow_node_id == wn.id,
-                        ).first()
-                        if nr:
-                            node_run_id = nr.id
-                except Exception:
-                    pass
+                # Get node_run_id — FIX-SWEEP-IDLE-AND-DOUBLE-DISPATCH-113-1202:
+                # reuse the row _lock_node_run_for_dispatch already took FOR UPDATE
+                # on (same (run, graph node) pair), so the cascade pays one lookup
+                # for the lock AND the id instead of two, and the id it stamps is
+                # read under the same lock that guarded the dedup above.
+                node_run_id = _dn_locked.id if _dn_locked is not None else None
 
                 # Build-DAG variant children (test-and-repair-cuda, push-rocm,
                 # sample-test-intel, …) carry their accelerator target in
@@ -14123,6 +14648,40 @@ def _check_and_dispatch_downstream(db: Session, completed_task: ApiTaskQueue):
             ]),
         ).count()
 
+        # 12-02.NB-IMAGE-FANOUT-TERMINAL — split the count into REQUIRED work
+        # (the hero path: generate -> test-and-repair-hero -> push-hero ->
+        # sample-test-hero -> register) and BEST-EFFORT GPU-variant work.
+        # `_required_active` is what decides the run's verdict: once the hero
+        # path has nothing left, the run is finished even while variant builds
+        # are still in flight (they may still complete and attach to the
+        # registered Node later). `_optional_failed` keeps a variant's failure
+        # from failing a run whose hero succeeded. Both are 0 for every DAG
+        # without the generator's `optional` marker, so every other run keeps
+        # the pre-existing verdict logic byte-for-byte.
+        _optional_active = 0
+        _optional_failed = 0
+        if _optional_ids:
+            _optional_active = db.query(ApiTaskQueue).filter(
+                ApiTaskQueue.workflow_run_id == completed_task.workflow_run_id,
+                ApiTaskQueue.node_id.in_(_optional_ids),
+                ApiTaskQueue.status.in_([
+                    ApiTaskStatus.PENDING, ApiTaskStatus.ASSIGNED,
+                    ApiTaskStatus.CLAIMED, ApiTaskStatus.RUNNING,
+                ]),
+            ).count()
+        _required_active = active_tasks - _optional_active
+        # A build run already finalised on the hero path must not be re-
+        # verdicted or re-driven when a best-effort variant finishes later: its
+        # later results attach through the /variant-verified callback, and
+        # re-running the verdict would fire the completion triggers + webhooks
+        # a second time. False for every run whose DAG has no optional marker.
+        _run_already_terminal = str(
+            getattr(workflow_run.status, "value", workflow_run.status)
+        ).lower() in ("completed", "succeeded", "success")
+        if _optional_ids and _run_already_terminal:
+            db.commit()
+            return
+
         # A run WAITING ON A PERSON is not a finished run. Gate 5 parks an
         # approval node without enqueuing anything, so the instant it parks the
         # run has zero active tasks — and the finalisation below then reads
@@ -14183,7 +14742,11 @@ def _check_and_dispatch_downstream(db: Session, completed_task: ApiTaskQueue):
         # is still in progress — do not finalize. This is the fix for run 1122:
         # the audio branch finished ~60s before the video branch dispatched, and
         # the orphan guard failed the run in that window, wedging VideoCombine.
-        if active_tasks == 0 and plan and not is_failure:
+        # 12-02.NB-IMAGE-FANOUT-TERMINAL — keyed on the REQUIRED count so a
+        # build run whose hero path is done still gets its undispatched variant
+        # stages a chance to start; identical to `active_tasks` when the DAG
+        # has no optional nodes.
+        if _required_active == 0 and plan and not is_failure:
             _readied = _redrive_ready_frontier(db, workflow_run, plan)
             if _readied:
                 logger.info(
@@ -14203,16 +14766,37 @@ def _check_and_dispatch_downstream(db: Session, completed_task: ApiTaskQueue):
         # That is the "FAILED, then COMPLETED 0.06 s later" blip on run 86 and it
         # also hid genuine orphans. One finalisation per completion: the outer
         # pass owns it.
-        if active_tasks == 0 and getattr(_redrive_active, "on", False):
+        if _required_active == 0 and getattr(_redrive_active, "on", False):
             db.commit()
             return
 
-        if active_tasks == 0:
+        if _required_active == 0:
             # r5-lock-ok: same completion check; commit-boundary critical (1431)
-            failed_tasks = db.query(ApiTaskQueue).filter(
+            # 12-02.NB-IMAGE-FANOUT-TERMINAL — the verdict counts REQUIRED work
+            # only: a FAILED/CANCELLED non-hero variant stage is per-variant
+            # information (its NodeRun + node-status card carry it), never a
+            # run verdict, and it is reported separately below so the Node card
+            # can say "CUDA verified / ROCm skipped".
+            # A build run already finalised on the hero path must NOT be
+            # re-verdicted when a best-effort variant finishes later (that
+            # would fire the completion triggers + webhooks twice); its later
+            # results still attach through the /variant-verified callback.
+            if _optional_ids and _run_already_terminal:
+                db.commit()
+                return
+            _optional_ids_sql = set(_optional_ids)
+            failed_tasks = 0
+            _optional_failed = 0
+            for _tstatus, _tnode in db.query(
+                ApiTaskQueue.status, ApiTaskQueue.node_id,
+            ).filter(
                 ApiTaskQueue.workflow_run_id == completed_task.workflow_run_id,
                 ApiTaskQueue.status.in_([ApiTaskStatus.FAILED, ApiTaskStatus.CANCELLED]),
-            ).count()
+            ).all():
+                if _tnode in _optional_ids_sql:
+                    _optional_failed += 1
+                else:
+                    failed_tasks += 1
 
             # Orphan-NodeRun guard. The ApiTaskQueue active/failed counts
             # only see nodes that were actually enqueued — if the
@@ -14242,11 +14826,27 @@ def _check_and_dispatch_downstream(db: Session, completed_task: ApiTaskQueue):
                             _q.append(_d)
 
             # r5-lock-ok: same completion check; commit-boundary critical (1431)
+            # Optional stages that still have CLAIMABLE work are in flight —
+            # they stay as they are (their task result attaches to the Node
+            # later through the /variant-verified callback); one that never
+            # got a task is marked BLOCKED with the reason the Node card shows.
+            _optional_inflight_nodes = {
+                r[0] for r in db.query(ApiTaskQueue.node_id).filter(
+                    ApiTaskQueue.workflow_run_id == completed_task.workflow_run_id,
+                    ApiTaskQueue.node_id.in_(_optional_ids_sql),
+                    ApiTaskQueue.status.in_([
+                        ApiTaskStatus.PENDING, ApiTaskStatus.ASSIGNED,
+                        ApiTaskStatus.CLAIMED, ApiTaskStatus.RUNNING,
+                    ]),
+                ).all()
+            }
             orphan_node_runs = db.query(NodeRun).filter(
                 NodeRun.workflow_run_id == completed_task.workflow_run_id,
                 NodeRun.status.in_([TaskStatus.QUEUED, TaskStatus.RUNNING]),
             ).all()
             orphan_ids: List[str] = []
+            _skipped_optional_ids: List[str] = []
+            _inflight_optional_ids: List[str] = []
             if orphan_node_runs:
                 _now = datetime.now(timezone.utc)
                 for _nr in orphan_node_runs:
@@ -14255,6 +14855,32 @@ def _check_and_dispatch_downstream(db: Session, completed_task: ApiTaskQueue):
                         if _nr.workflow_node and _nr.workflow_node.graph_node_id
                         else f"node_run_{_nr.id}"
                     )
+                    if _graph_id in _optional_ids:
+                        # 12-02.NB-IMAGE-FANOUT-TERMINAL — an unfinished
+                        # best-effort variant stage is NOT an orphan: the hero
+                        # path owns the verdict. A stage still in flight stays
+                        # in flight (it may complete and attach to the Node
+                        # later — the /variant-verified callback updates
+                        # gpu_variants retroactively); one that never started
+                        # is marked BLOCKED with the reason the Node card shows.
+                        # Neither can fail the run.
+                        if (_graph_id in _optional_inflight_nodes
+                                or _nr.status == TaskStatus.RUNNING):
+                            # Still building (a claimable task of its own is
+                            # in the queue) — leave it exactly as it is.
+                            _inflight_optional_ids.append(_graph_id)
+                            continue
+                        _skipped_optional_ids.append(_graph_id)
+                        _nr.status = TaskStatus.BLOCKED
+                        if not _nr.error_message:
+                            _nr.error_message = (
+                                "Optional GPU-variant stage not built — the run "
+                                "finalised on the primary variant (best-effort "
+                                "background work)."
+                            )
+                        if not _nr.completed_at:
+                            _nr.completed_at = _now
+                        continue
                     if _graph_id in _intentional:
                         # Intentionally stopped (pause / drain) — not an orphan.
                         if _nr.status != TaskStatus.BLOCKED:
@@ -14287,6 +14913,34 @@ def _check_and_dispatch_downstream(db: Session, completed_task: ApiTaskQueue):
                     f"{workflow_run.error_message}\n{_orphan_msg}"
                     if workflow_run.error_message
                     else _orphan_msg
+                )
+            if _optional_failed or _skipped_optional_ids:
+                # Best-effort variants are reported, never fatal: the Node card
+                # / node-status surface them as skipped/failed-optional.
+                _opt_note = (
+                    f"Optional GPU-variant stages did not complete: "
+                    f"{_optional_failed} failed-optional, "
+                    f"{len(_skipped_optional_ids)} skipped "
+                    f"({', '.join(_skipped_optional_ids)})"
+                    if _skipped_optional_ids else
+                    f"{_optional_failed} optional GPU-variant stage(s) failed "
+                    "(best-effort; the primary variant succeeded)"
+                )
+                workflow_run.parameters = {
+                    **(workflow_run.parameters or {}),
+                    "optional_variant_outcome": {
+                        "failed_optional": _optional_failed,
+                        "skipped": _skipped_optional_ids,
+                        "note": _opt_note,
+                    },
+                }
+                from sqlalchemy.orm.attributes import flag_modified
+                flag_modified(workflow_run, "parameters")
+                logger.info(
+                    "Workflow run %s finalised COMPLETED with %d optional GPU-variant "
+                    "stage(s) not completed (%d failed-optional, %d skipped)",
+                    workflow_run.id, _optional_failed + len(_skipped_optional_ids),
+                    _optional_failed, len(_skipped_optional_ids),
                 )
             workflow_run.completed_at = datetime.now(timezone.utc)
             db.commit()
@@ -15548,11 +16202,42 @@ def cleanup_expired_task_claims(db):
 # run RUNNING with completed_at NULL, every ApiTaskQueue row for it terminal (nothing
 # claimable left), and a node the cascade should have enqueued that has no row at all.
 # Idle window: no existing setting fits (workflows.paused_run_timeout_s is for PAUSED
-# runs, worker.lost_report_hold_grace_seconds is a per-claim hold), so a module
-# constant — 30 min is far past any normal between-node gap (a dispatched node's
-# next task lands within seconds of its parent completing) yet short enough that
-# an install recovers on its own.
-_WEDGED_RUN_IDLE_SECONDS = 1800
+# runs, worker.lost_report_hold_grace_seconds is a per-claim hold), so this is a
+# module default that an operator can override through the platform-settings
+# registry (FIX-SWEEP-IDLE-AND-DOUBLE-DISPATCH-113-1202, owner Tim 12-02: "30
+# minutes is a lifetime"). A dispatched node's next task lands within SECONDS of
+# its parent completing, so 120 s is still ~20x past any normal between-node gap
+# while being short enough that a wedged run recovers in about two minutes
+# instead of half an hour. Lowering the grace is only safe because the re-drive
+# is idempotent (_frontier_node_run_is_still_pending below: the sweep and a
+# normal completion cascade take the SAME per-run advisory lock AND re-check the
+# node_run under SELECT ... FOR UPDATE, so two nets firing at once cannot create
+# a second task row for one node_run). Clamped below at _WEDGED_RUN_IDLE_MIN_S
+# so a mis-set value can never turn the sweep into a per-tick re-drive loop.
+_WEDGED_RUN_IDLE_SECONDS = 120
+_WEDGED_RUN_IDLE_MIN_S = 30
+_WEDGED_RUN_IDLE_SETTING_KEY = "dispatch.wedged_run_idle_seconds"
+
+
+def _wedged_run_idle_seconds(db=None) -> int:
+    """Resolve the sweep's idle grace: platform setting > env > module default.
+
+    Registered in services/platform_settings.py as `dispatch.wedged_run_idle_seconds`
+    (int, default 120, env_fallback MOD_WEDGED_RUN_IDLE_SECONDS), so the knob is
+    an admin-visible tunable rather than an env-only one. A resolved value below
+    _WEDGED_RUN_IDLE_MIN_S is REJECTED and the module default used instead: a
+    0/1-second grace would make every tick re-enter the cascade for runs that are
+    merely mid-flight. Any failure in the setting read also falls back to the
+    module default (a settings error must never change what the sweep protects).
+    """
+    try:
+        from services.platform_settings import get_setting
+        v = int(get_setting(_WEDGED_RUN_IDLE_SETTING_KEY, db=db))
+        if v >= _WEDGED_RUN_IDLE_MIN_S:
+            return v
+    except Exception:  # noqa: BLE001 — settings read failure: module default
+        pass
+    return max(_WEDGED_RUN_IDLE_MIN_S, int(_WEDGED_RUN_IDLE_SECONDS))
 # Bounded per tick: the sweep re-enters the full cascade, so one tick must never
 # try to re-drive a whole fleet's wedged runs at once.
 _WEDGED_RUN_SWEEP_CAP = 20
@@ -15577,7 +16262,10 @@ def _sweep_wedged_runs(db) -> List[int]:
     Returns the run ids it re-drove.
     """
     now = datetime.now(timezone.utc)
-    cutoff = now - timedelta(seconds=_WEDGED_RUN_IDLE_SECONDS)
+    # FIX-SWEEP-...-113: the grace is the platform setting (default 120 s),
+    # resolved through _wedged_run_idle_seconds so an admin can dial it without
+    # an env redeploy; clamped so it can never collapse into a per-tick loop.
+    cutoff = now - timedelta(seconds=_wedged_run_idle_seconds(db))
 
     claimable = [ApiTaskStatus.PENDING, ApiTaskStatus.ASSIGNED,
                  ApiTaskStatus.CLAIMED, ApiTaskStatus.RUNNING]

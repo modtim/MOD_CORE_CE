@@ -29,7 +29,7 @@ from sqlalchemy.orm import Session
 
 import crud
 import models
-from utils.registries import tenant_registry, platform_registry, join_image_ref
+from utils.registries import tenant_registry, platform_image, join_image_ref
 
 logger = logging.getLogger(__name__)
 
@@ -244,7 +244,6 @@ def _dispatch_react_email(db: Session, tenant_id: int, template_content: str,
         "SMTP_PASSWORD": email_config.get("smtp_password", ""),
     }
 
-    registry = platform_registry()
     local_registry = tenant_registry()
     if not local_registry:
         # FIX-IMGREF-2: no tenant registry (LAN CE: BASE_DOMAIN is an IP,
@@ -900,9 +899,7 @@ def _dispatch_email_container(db: Session, tenant_id: int, env: dict, provider: 
     from models import ApiTaskQueue, ApiTaskStatus
     from utils.minio_client import get_tenant_bucket_name
 
-    registry = platform_registry()
-    image_name = _get_email_image(provider)
-    full_image = f"{registry}/modtim/{image_name}"
+    full_image = platform_image(_get_email_image(provider))
 
     task = ApiTaskQueue(
         workflow_run_id=None,

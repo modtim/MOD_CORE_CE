@@ -313,18 +313,97 @@ def _card_free_mb(card: Card, reservations: List[Reservation]) -> float:
 
 def _card_joinable(card_id: str, reservations: List[Reservation], tenant_id: Optional[int],
                    cross_tenant_ok: bool) -> bool:
-    """True when a new tenant's reservation can be placed on this card."""
+    """True when a new tenant's reservation can be placed on this card.
+
+    FIX-NO-CROSS-TENANT-GPU-SHARING-113 (owner 12-01 HARD): the cross-tenant
+    half is now UNCONDITIONAL — ``cross_tenant_ok`` is kept in the signature
+    (every caller still passes it, and the setting/env name stays readable)
+    but never re-opens sharing: a card holding ANY named other tenant's work
+    is never joinable, in every deployment mode. Documented choice kept as
+    the dedicated-GPU rule states it (FX.80 p4c, Q63=A): a tenant-less
+    (platform/system) holder is not "another tenant", and a tenant-less task
+    is not "another tenant" either, so platform maintenance still shares a
+    card — a named tenant never does.
+    """
     if not reservations:
         # Empty cards are always joinable (a fit is chosen below separately).
         return True
     # An existing exclusive reservation makes the card non-joinable.
     if any(r.mode == "exclusive" for r in reservations):
         return False
-    # Cross-tenant enforcement.
-    if not cross_tenant_ok:
-        if any(r.tenant_id != tenant_id for r in reservations):
-            return False
+    # Cross-tenant enforcement: never a named tenant on another named
+    # tenant's card, regardless of ``cross_tenant_ok``.
+    if tenant_id is not None and any(
+            r.tenant_id is not None and r.tenant_id != tenant_id
+            for r in reservations):
+        return False
     return True
+
+
+def unplaceable_reason(
+    pool: Sequence[Card],
+    in_use: Mapping[str, Sequence[Union[Reservation, Mapping[str, Any]]]],
+    need_count: int,
+    need_mb: int,
+    kind: Optional[str],
+    tenant_id: Optional[int],
+    cross_ok: bool,
+    exclusive: bool = False,
+) -> str:
+    """FIX-UNPLACEABLE-REASON-113 — one clause naming WHICH resource did not
+    fit on THIS worker (vram / slot count / accelerator kind / cards busy).
+
+    The claim-side hand-back used to log only "all cards full" / "a service's
+    cards don't fit", which is not actionable when the real cause is e.g. a
+    rocm service on a cuda-only box or a 2-card request against one empty
+    card. This reads the SAME data the planner already computed (the
+    candidate pool after the exclusive/dedicated/scrub filters, the in-use
+    ledger, need count/MB and kind) and phrases it like the placement-side
+    sweep's `unrunnable_reason` (services/scheduler._accel_shortfall:
+    "needs N cuda device(s) [48 GB] — largest cuda device seen: 24 GB"),
+    so the log and the Dashboard banner read alike. Pure: no DB reads,
+    never raises, and the caller keeps a neutral fallback when it passes
+    no reason sink at all.
+    """
+    label = (kind or "any").strip().lower()
+    need_count = max(1, int(need_count or 1))
+    if not pool:
+        # An exclusive request already dropped held cards from the pool, so an
+        # empty pool there means "no EMPTY card", not "no card of that kind".
+        if exclusive:
+            return f"no empty {label} card on this worker"
+        return f"no {label} card on this worker"
+    fits = [c for c in pool
+            if c.total_vram_mb + _VRAM_SLACK_MB >= need_mb]
+    if not fits:
+        largest = max(c.total_vram_mb for c in pool)
+        return (f"needs {need_count} {label} device(s) of {need_mb} MB "
+                f"— largest {label} card here is {largest:g} MB")
+    if need_count > 1:
+        empty = [c for c in fits if not in_use.get(_card_id(c))]
+        return (f"needs {need_count} empty {label} cards of {need_mb} MB; "
+                f"only {len(empty)} of {len(fits)} are empty right now")
+    # single card: pick_cards failed despite a size fit, so every candidate
+    # that is big enough is held (exclusive holder / another tenant — FIX-NO-
+    # CROSS-TENANT-GPU-SHARING-113 made that refusal unconditional) or has
+    # too little free VRAM left — an empty card with room would have been
+    # picked, so "full/held" is the only cause left.
+    def _holder_tenant(res: Any) -> Optional[int]:
+        if isinstance(res, Mapping):
+            return res.get("tenant_id")
+        return getattr(res, "tenant_id", None)
+
+    tenant_clause = ""
+    if tenant_id is not None:
+        held_foreign = [c for c in fits
+                        if any((_holder_tenant(r) is not None
+                                and _holder_tenant(r) != tenant_id)
+                               for r in in_use.get(_card_id(c), ()))]
+        if held_foreign:
+            tenant_clause = (f"; card held by another tenant "
+                             f"({len(held_foreign)} of {len(fits)})")
+    return (f"{label} cards are big enough but every one is held by other "
+            f"work or refused by tenant isolation/scrub" + tenant_clause)
 
 
 def pick_cards(
@@ -511,15 +590,21 @@ def _assigned_hold_lease_s(db: Any) -> int:
 
 
 def cross_tenant_sharing_ok() -> bool:
-    """May two tenants share one GPU card?
+    """May two tenants share one GPU card? Never — FIX-NO-CROSS-TENANT-GPU-SHARING-113.
 
-    ``MOD_GPU_CROSS_TENANT_SHARING`` wins when set. Otherwise SaaS refuses
-    (tenants never share a card) and on-prem allows it (one organisation).
+    owner 12-01 HARD: two tenants must never share a GPU card, in EVERY
+    deployment mode. The old rule (``MOD_GPU_CROSS_TENANT_SHARING`` env wins
+    when set; otherwise SaaS refuses and on-prem allows) let a tenant-2 stack
+    join a card a tenant-1 stack already holds on any on-prem install, so the
+    env and the mode are no longer read at all: the answer is a constant
+    ``False`` and the setting/env names stay readable as a NO-OP (kept so
+    stored settings and existing deployments that still carry
+    ``MOD_GPU_CROSS_TENANT_SHARING`` keep parsing, and so every caller keeps
+    passing a ``cross_tenant_ok`` argument that the picker now ignores).
+    Same-tenant sharing is untouched — ``_card_joinable`` below still lets one
+    tenant pile its own work onto its own card.
     """
-    raw = os.environ.get("MOD_GPU_CROSS_TENANT_SHARING")
-    if raw is not None and raw.strip() != "":
-        return raw.strip().lower() in ("1", "true", "yes", "on")
-    return os.environ.get("DEPLOYMENT_MODE", "onprem").strip().lower() != "saas"
+    return False
 
 
 def gpu_tenant_compatible(
@@ -541,9 +626,12 @@ def gpu_tenant_compatible(
       ``other_dedicated_tenant_ids`` contains a tenant other than this
       task's tenant) and this task belongs to a DIFFERENT tenant — forbidden,
       so ordinary tenants never share a card with a dedicated tenant.
-    * otherwise (two ordinary tenants, or the same tenant's own cards) —
-      allowed, leaving the pre-existing cross-tenant sharing policy to decide
-      separately.
+    * otherwise (the same tenant's own cards, or two ordinary tenants) —
+      allowed by THIS predicate. Note: two ordinary named tenants never
+      share a card in practice — ``pick_cards`` refuses it in every mode
+      (FIX-NO-CROSS-TENANT-GPU-SHARING-113; same-tenant sharing is unchanged).
+      ``MOD_GPU_CROSS_TENANT_SHARING`` / ``gpu.cross_tenant_card_sharing``
+      are no-ops kept only so old config still parses.
 
     Pure / DB-free by design (the scheduler passes it the sets it already
     knows). ``None`` tenant ids (platform/system work) are treated as
@@ -946,6 +1034,7 @@ def plan_gpu_assignment(
     declared_min_mb: Optional[int],
     exclusive: bool = False,
     kind: Optional[str] = None,
+    reason: Optional[dict] = None,
 ) -> Union[None, str, Dict[str, Any]]:
     """Choose physical cards for a task the worker is claiming.
 
@@ -958,6 +1047,13 @@ def plan_gpu_assignment(
 
     ``exclusive=True`` takes whole empty cards only; ``kind`` limits the
     candidate cards to one accelerator kind (e.g. ``"cuda"``).
+
+    FIX-UNPLACEABLE-REASON-113: ``reason`` is an optional dict sink — on the
+    :data:`UNPLACEABLE` return it is filled with ``{"detail": <clause>}``
+    naming WHICH resource did not fit on this worker (vram / slot count /
+    accelerator kind / cards busy), computed from the same pool + ledger the
+    planner already walked. Callers that pass nothing keep the old contract
+    byte-for-byte.
     """
     cards = worker_cards(db, worker, kind)
     if not cards:
@@ -1009,9 +1105,19 @@ def plan_gpu_assignment(
             return _card_scrub_ok(db, worker, keys.get(card.index),
                                   in_use.get(card.index, ()), tenant_id)
         pool = [c for c in pool if _clear(c)]
+    cross_ok = cross_tenant_sharing_ok()
     picked = pick_cards(pool, in_use, need_count, need_mb, tenant_id,
-                        cross_tenant_sharing_ok())
+                        cross_ok)
     if picked is None:
+        # FIX-UNPLACEABLE-REASON-113 — name WHICH resource did not fit (vram /
+        # slot count / accelerator kind / cards busy) so the claim-side hand-back
+        # log and any caller that shows it reads like the placement-side
+        # `unrunnable_reason` instead of a bare "all cards full". Optional sink:
+        # existing callers pass nothing and keep the old UNPLACEABLE contract.
+        if reason is not None:
+            reason["detail"] = unplaceable_reason(
+                pool, in_use, need_count, need_mb, kind, tenant_id, cross_ok,
+                exclusive)
         return UNPLACEABLE
     mode, ids = picked
     if exclusive:
@@ -1080,6 +1186,7 @@ def plan_service_gpu_assignments(
     services: Sequence[Mapping[str, Any]],
     pins: Optional[Mapping[str, Sequence[str]]] = None,
     refusal: Optional[dict] = None,
+    reason: Optional[dict] = None,
 ) -> Union[None, str, Dict[str, Dict[str, Any]]]:
     """Plan physical cards for EACH GPU-declaring service in one persistent-
     stack deploy task (§14.7b), instead of one kind/size for the whole task.
@@ -1163,6 +1270,12 @@ def plan_service_gpu_assignments(
         pool = [Card(index=c["card_id"], total_vram_mb=c["total_vram_mb"])
                 for c in by_id.values() if c["kind"] == kind]
         if not pool:
+            # FIX-UNPLACEABLE-REASON-113 — the accelerator-KIND branch: this
+            # service wants e.g. a rocm card and the worker reports none.
+            if reason is not None:
+                reason["detail"] = (
+                    f"service {svc['name']} needs a {kind} card and this "
+                    f"worker reports none")
             return UNPLACEABLE
         need_mb, source = vram_reservation_mb(
             node_kind, tenant_id, svc.get("declared_min_mb"), db)
@@ -1229,6 +1342,16 @@ def plan_service_gpu_assignments(
                         f"isolation/scrub): "
                         + ", ".join(f"{c.index}={int(c.total_vram_mb)} MB"
                                     for c in pinned_pool))
+            # FIX-UNPLACEABLE-REASON-113 — name WHICH resource did not fit for
+            # the FIRST unplaceable service (vram / slot count / accelerator
+            # kind / cards busy), reusing the same helper the task path uses so
+            # the claim-side log reads like the placement-side reason. The
+            # pinned-card `refusal` above stays the admin's config-error detail;
+            # this sink is the neutral hand-back wording for the log.
+            if reason is not None and "detail" not in reason:
+                reason["detail"] = unplaceable_reason(
+                    pool, in_use, need_count, need_mb, kind, tenant_id, cross_ok,
+                    exclusive)
             return UNPLACEABLE
         mode, ids = picked
         if exclusive:

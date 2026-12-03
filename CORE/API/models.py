@@ -6562,6 +6562,18 @@ class AuditAction(str, enum.Enum):
     EXTERNAL_FARM_CREATED = "external_farm_created"
     EXTERNAL_FARM_DELETED = "external_farm_deleted"
 
+    # BUILD-LOG-PROTECTION-113 (slice B) — the protected conversation log.
+    # CONVERSATION_BODIES_READ is written for EVERY allowed body read (list
+    # with bodies / one row / export); CONVERSATION_BODIES_READ_DENIED for
+    # every refused attempt (no capability, missing reason, marking gate).
+    # CONVERSATION_READER_GRANTED / _REVOKED record the tenant admin naming (or
+    # un-naming) a compliance reader. Metadata carries ids, counts, the
+    # reader's stated reason and the refusal cause — NEVER body text.
+    CONVERSATION_BODIES_READ = "conversation_bodies_read"
+    CONVERSATION_BODIES_READ_DENIED = "conversation_bodies_read_denied"
+    CONVERSATION_READER_GRANTED = "conversation_reader_granted"
+    CONVERSATION_READER_REVOKED = "conversation_reader_revoked"
+
 
 class PermissionAuditLog(Base):
     """
@@ -11716,8 +11728,120 @@ class TenantLlmCall(SoftDeleteMixin, Base):
     # "success" | "failed" (a failed call still consumed input tokens).
     status = Column(String(16), nullable=False, default="success",
                     server_default="success")
+    # BUILD-LLM-CHAT-RECORDING-113 — WHICH credential made the call (id only,
+    # never key material). Plain nullable integer, NO FK: the key may be long
+    # gone and the metering record must survive (same rule as `app_id`).
+    api_key_id = Column(Integer, nullable=True, index=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(),
                         nullable=False, index=True)
+
+    # Relationships
+    tenant = relationship("Tenant")
+    user = relationship("User", foreign_keys=[user_id])
+
+
+# =============================================================================
+# BUILD-LLM-CHAT-RECORDING-113 [V:1.1.3] (owner Tim 12-02: "all data going
+# through MOD MUST be logged. PERIOD") — full conversation recording.
+# =============================================================================
+# One row per model call on POST /v1/llm/chat/completions (incl. `stream: true`),
+# /v1/llm/embeddings and /v1/llm/rerank, carrying the request text and the
+# model's reply, attributed to tenant + user + app + key id + stack. ALWAYS ON:
+# there is no per-tenant opt-out and no default-off (the retention setting can
+# shorten the window, never disable the write). Erasure is SOFT (`deleted_at`,
+# ISO 27001) — see services/conversation_recording.py.
+class LlmConversation(SoftDeleteMixin, Base):
+    """One row per recorded model call: the conversation itself + attribution.
+
+    `id` is BIGSERIAL PRIMARY KEY in migration
+    20261202a_llm_conversations.py (never a DEFAULT max()-subquery). Every FK
+    is ON DELETE SET NULL (two words) so the record survives the row it points
+    at. `app_id` / `api_key_id` are plain nullable integers with NO FK (the
+    `apps` and `api_keys` tables are not FK'd by design — see TenantLlmCall).
+
+    NO key material is ever stored: `api_key_id` is the row id and the read
+    route returns a redacted prefix only.
+    """
+    __tablename__ = "llm_conversations"
+
+    id = Column(BigInteger().with_variant(Integer, "sqlite"),
+                primary_key=True, autoincrement=True)
+    tenant_id = Column(ForeignKey("tenants.id", ondelete="SET NULL"),
+                       nullable=True, index=True)
+    user_id = Column(ForeignKey("users.id", ondelete="SET NULL"),
+                     nullable=True, index=True)
+    stack_id = Column(ForeignKey("persistent_stacks.id", ondelete="SET NULL"),
+                      nullable=True, index=True)
+    app_id = Column(Integer, nullable=True, index=True)
+    api_key_id = Column(Integer, nullable=True, index=True)
+    # Correlation: the x-request-id of the call (empty when the client sent
+    # none) so a row can be tied to the audit_middleware POST:<path> row.
+    request_id = Column(String(128), nullable=True, index=True)
+    model = Column(String(255), nullable=False)
+    # "chat" | "embeddings" | "rerank"
+    endpoint = Column(String(16), nullable=False, default="chat",
+                      server_default="chat")
+    # True when the call was an SSE stream (the reply is the reassembled
+    # deltas, not a single choices[] payload).
+    stream = Column(Boolean, nullable=False, default=False,
+                    server_default="false")
+    # The request as sent: chat -> the `messages[]` array (image parts reduced
+    # to {type, detail, bytes, sha256} — a data: URI is NEVER persisted);
+    # embeddings/rerank -> the input/query/documents text, size-capped.
+    messages = Column(JSONB, nullable=True)
+    # The reply: chat -> the choices[] text (or reassembled stream text);
+    # embeddings -> the vector ids/count; rerank -> the ranked index list.
+    completion = Column(JSONB, nullable=True)
+    # SHA-256 of the FULL request/response payload as sent (always present,
+    # even when the stored text was truncated) — the honest fingerprint.
+    request_sha256 = Column(String(64), nullable=True)
+    completion_sha256 = Column(String(64), nullable=True)
+    # Engine-reported counts (never estimated).
+    prompt_tokens = Column(Integer, nullable=False, default=0,
+                           server_default="0")
+    completion_tokens = Column(Integer, nullable=False, default=0,
+                               server_default="0")
+    finish_reason = Column(String(16), nullable=True)
+    # "success" | "failed"
+    status = Column(String(16), nullable=False, default="success",
+                    server_default="success")
+    # True when the stored text is a prefix of what was sent/received
+    # (llm.conversation_max_stored_bytes). The row is never dropped.
+    truncated = Column(Boolean, nullable=False, default=False,
+                       server_default="false")
+    size_bytes = Column(BigInteger, nullable=False, default=0,
+                        server_default="0")
+    # Wall-clock milliseconds of the upstream call (engine-reported counts
+    # above are never estimated; this is the measured latency of the call).
+    latency_ms = Column(Integer, nullable=False, default=0,
+                        server_default="0")
+    created_at = Column(DateTime(timezone=True), server_default=func.now(),
+                        nullable=False, index=True)
+
+    # --- BUILD-LOG-PROTECTION-113 [V:1.1.3] (owner Tim 12-03 "Second") -----
+    # The body columns are protected at rest: a recorded prompt/reply is
+    # encrypted with the tenant's own data key, and every row carries a
+    # per-tenant HMAC chain link so tampering is detectable. The plaintext
+    # `messages` / `completion` columns stay for rows written before this
+    # step (a lazy backfill encrypts them); NEW rows keep them NULL.
+    # ENVELOPE format (services/conversation_recording.py):
+    #   "aesgcm:v1:<nonce b64>:<ciphertext b64>" — AES-256-GCM, key derived
+    #   per tenant from Tenant.encryption_key (the DEK wrapped by the platform
+    #   KEK; the key itself is NEVER stored in the DB and NEVER logged).
+    body_key_version = Column(String(64), nullable=True)  # key id label, e.g. "tenant:7"
+    body_nonce = Column(String(32), nullable=True)        # per-row GCM nonce (b64)
+    messages_ct = Column(Text, nullable=True)             # ciphertext of `messages`
+    completion_ct = Column(Text, nullable=True)           # ciphertext of `completion`
+    # Per-tenant tamper chain, the way PermissionAuditLog chains (CMMC AU-9):
+    # HMAC-SHA256 over the row's METADATA + body HASHES (never the plaintext
+    # or the ciphertext), chained to the tenant's previous row.
+    integrity_hash = Column(String(64), nullable=True)
+    previous_hash = Column(String(64), nullable=True)
+    # Marking summary (best effort at record time): the caller's export-control
+    # posture + any file marks the request carried, so a log read can be gated
+    # like file content (ITAR/CUI/PHI). Never a copy of the marks themselves.
+    marking = Column(String(64), nullable=True)
+    data_class = Column(String(32), nullable=True)
 
     # Relationships
     tenant = relationship("Tenant")
@@ -17653,6 +17777,38 @@ class StackOboRefresh(Base):
     __table_args__ = (
         UniqueConstraint("stack_id", "old_jti",
                          name="stack_obo_refreshes_one_per_old_jti"),
+    )
+
+
+class StackCallGrant(Base):
+    """BUILD-INGRESS-STACKCALL-GRANTS-113 — ``stack_call_grants``: who may call
+    a stack through MOD (``/v1/stacks/{id}/services/{svc}/call/...`` and the
+    Stack Service Call node).
+
+    One row = one declared caller of ``stack_id``: ``caller_kind`` is ``app``
+    (``caller_id`` = an App id), ``stack`` (``caller_id`` = another stack id)
+    or ``member_keys`` (any key/session/run of a member of the SAME tenant;
+    ``caller_id`` = 0). ``tenant_id`` is pinned to the target stack's tenant at
+    write time; a grant never crosses tenants. SHARED code (CE + Paid); the
+    migration is ``migrations/20261202a_stack_call_grants.py``.
+    """
+    __tablename__ = "stack_call_grants"
+
+    id = Column(BigInteger().with_variant(Integer, "sqlite"),
+                primary_key=True, autoincrement=True)
+    tenant_id = Column(Integer, nullable=False, index=True)
+    stack_id = Column(Integer, ForeignKey("persistent_stacks.id",
+                                          ondelete="CASCADE"),
+                      nullable=False, index=True)
+    caller_kind = Column(String(16), nullable=False)
+    caller_id = Column(Integer, nullable=False, default=0, server_default="0")
+    created_by = Column(Integer, nullable=True)
+    created_at = Column(DateTime(timezone=True), nullable=False,
+                        server_default=func.now())
+
+    __table_args__ = (
+        UniqueConstraint("stack_id", "caller_kind", "caller_id",
+                         name="stack_call_grants_one_per_caller"),
     )
 
 

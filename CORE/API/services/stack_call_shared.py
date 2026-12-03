@@ -64,7 +64,10 @@ _REQ_X_DENY_PREFIX = (
 )
 _REQ_X_DENY = frozenset({"x-api-key", "x-real-ip"})
 _RESP_DROP = frozenset({"set-cookie", "set-cookie2", "server", "x-powered-by",
-                        "content-encoding"})
+                        "content-encoding",
+                        # F-4: an upstream echoing the request secret must
+                        # never hand it back to the caller in a response header.
+                        "authorization", "x-mod-route-token"})
 
 
 def _client_factory() -> httpx.AsyncClient:
@@ -126,6 +129,28 @@ def _identity_claim_enabled(db: Session) -> bool:
         return False
 
 
+def _stack_identity_claim_opt_in(stack) -> bool:
+    """DESIGN-SCARECROW-USER-AUTH-113 — the per-stack ``identity_claim`` opt-in.
+
+    ``PUT /v1/stacks/{id}/caller-identity`` (slice 2b) has stored this top-level
+    boolean since 1.1.2 and its read-back asserts it, but NOTHING read it at
+    runtime: only the platform-wide switch named the caller, so making one
+    tenant's manager stack see WHO calls it required a platform-wide setting
+    change. A stack that opted in (top-level ``caller_identity_config.
+    identity_claim`` true) now gets the caller claims on its own, so one stack
+    can see the caller while every other stack keeps today's token bytes.
+
+    Strictly ``is True``: the setter stores a StrictBool, so a junk/legacy value
+    (string, null, missing key, non-dict column) degrades to False — fail
+    closed, and never breaks the call.
+    """
+    try:
+        cfg = getattr(stack, "caller_identity_config", None)
+        return isinstance(cfg, dict) and cfg.get("identity_claim") is True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _obo_for_call(db: Session, request, user: models.User,
                   stack, service: str, method: str, path: str,
                   body: bytes) -> tuple:
@@ -141,9 +166,9 @@ def _obo_for_call(db: Session, request, user: models.User,
     ``services/stack_obo_mint.py``; the token is never logged, only stack_id
     and jti.
 
-    ROUTE-ONLY. The workflow node never calls this: a node has no inbound
-    caller token to delegate, so it mints no OBO token and sends no
-    ``X-MOD-On-Behalf-Of`` header.
+    ROUTE-ONLY. The node path uses ``_obo_for_run_user`` instead (BUILD-DOROTHY6-
+    PLATFORM-IDENTITY-113): a node has no inbound caller token to delegate, so
+    its delegation is minted from the RUN's user row, not from a Request.
     """
     try:
         from services import stack_obo_mint as _obo
@@ -159,6 +184,42 @@ def _obo_for_call(db: Session, request, user: models.User,
         # F-1: the api-key row id from the SAME claims dict, so the mint can
         # emit the key_id claim the OBO run route's expiry re-check needs.
         key_id=claims.get("key_id"))
+
+
+def _obo_for_run_user(db: Session, user: models.User, stack, service: str,
+                      method: str, path: str, body: bytes) -> tuple:
+    """BUILD-DOROTHY6-PLATFORM-IDENTITY-113 — the OBO delegation for a call made
+    by the "Stack Service Call" WORKFLOW NODE, or None. NEVER raises (same
+    posture as ``_obo_for_call``: a refused mint must not fail the call).
+
+    The node has no inbound caller token to delegate, so the subject is the
+    RUN's initiating user — ``WorkflowRun.triggered_by_user_id``, a DB row MOD
+    wrote when the run started (never a caller-supplied value, never a header,
+    never a node-config field). That row is the platform-verified end-user
+    identity the line asks for, and the node's own guards already proved it:
+    the user EXISTS, is ACTIVE, is NOT a service account and matches the run's
+    tenant (node_definitions_domains/stack_service_call.py F-1/F-6).
+
+    Claims are built from that USER row, so they are always
+    ``sub="user:<id>"`` / ``sub_kind="user"`` with NO ``key_id`` (F-1: a user
+    subject never carries one) — there is no Request, no auth channel and no
+    contextvar read on this path. Everything else is the SAME mint the route
+    uses: the stack's opt-in gate (``enabled`` True AND a NON-EMPTY
+    ``allowed_workflow_ids``), the ``stacks.obo_enabled`` switch, the 120 s TTL
+    cap, the fail-open ``stack_obo_mint`` audit row and the never-logged token.
+    A stack that did not opt in pays for no mint and writes no row.
+    """
+    try:
+        from services import stack_obo_mint as _obo
+    except ImportError:  # CE tree without the mint module
+        return None, {}
+    try:
+        return _obo.mint_for_call(
+            db=db, caller=user, stack=stack, service=service, method=method,
+            path=path, body=body, sub=f"user:{int(user.id)}", sub_kind="user",
+            key_id=None)
+    except Exception:  # noqa: BLE001 — never break the call for a mint hiccup
+        return None, {}
 
 
 def _caller_claims(request: Request, db: Session, user: models.User,
@@ -251,6 +312,8 @@ def _upstream_base(db: Session, user: models.User, stack_id: int, service: str):
                             stack_port=port or 0)
     base = app_routing.resolve_upstream(route, stack)
     if not base:
+        if not app_routing.is_embedded_worker(stack):
+            raise HTTPException(status_code=503, detail=NOT_REACHABLE_NO_PORT)
         raise HTTPException(status_code=503,
                             detail="Stack service has no routable endpoint")
     return stack, base
@@ -279,6 +342,40 @@ def _relay_for(db: Session, stack, service: str, port: Optional[int],
     if not claim:
         return None
     return (mesh_relay.relay_base_url(), mesh_relay.claim_headers(claim, method, path))
+
+
+NOT_REACHABLE_NO_PORT = ("Stack service will not be reachable through MOD: its worker "
+                         "is remote and it publishes no host port. Declare "
+                         "x-mod.host_ports or enable the mesh relay.")
+NOT_REACHABLE_NO_ROUTE = ("Stack service is hosted on a worker this server cannot "
+                          "dial directly (not on the same local network). Enable "
+                          "the mesh relay to reach it.")
+
+
+def _remote_dial_base(db: Session, stack, service: str, port: Optional[int]):
+    """The direct LAN upstream for a stack on a REMOTE same-site worker when the
+    mesh relay did not take the call, or None when nothing changes (embedded
+    worker: host-port route as before; relay configured: its own refusal rules
+    apply, mesh route stays). Raises a plain 503 sentence when the stack is on a
+    remote worker, the relay is off, and no LAN route exists."""
+    try:
+        from services import app_routing
+    except ImportError:  # CE tree without the routing module
+        return None
+    if app_routing.is_embedded_worker(stack):
+        return None
+    lan = app_routing.lan_upstream_base(stack, service, port, db)
+    if lan:
+        return lan
+    try:
+        from services import mesh_relay
+        if mesh_relay.relay_configured(db=db):
+            return None
+    except ImportError:
+        pass
+    if app_routing._published_host_port(stack, service, port) is None:
+        raise HTTPException(status_code=503, detail=NOT_REACHABLE_NO_PORT)
+    raise HTTPException(status_code=503, detail=NOT_REACHABLE_NO_ROUTE)
 
 
 def _forward_headers(request, token: Optional[str]) -> Dict[str, str]:
@@ -310,16 +407,54 @@ def _response_headers(resp: httpx.Response) -> Dict[str, str]:
     return out
 
 
-async def call_stack(*, db: Session, user: models.User, stack_id: int,
+async def call_stack(**kw):
+    """BUILD-STACKCALL-BODY-RECORDING-113: the recording wrapper around the core.
+
+    Same keyword-only signature as `_call_stack_core` plus an optional
+    ``recorder`` (the route passes the one it already holds; the node gets one
+    built here). A refused/failed call (any HTTPException out of the core) is
+    recorded `rejected`/`failed` with its error class, then re-raised UNCHANGED.
+    A streamed success (the route) is NOT finished here: the route tees the
+    reply and finishes the recorder when the stream ends. Recording never
+    raises, never alters the exception or the return value.
+    """
+    from services import stack_call_recording as _scr
+    rec = kw.get("recorder")
+    if rec is None:
+        try:
+            _q = kw.get("query")
+            rec = _scr.StackCallRecorder(
+                user=kw["user"], stack_id=kw["stack_id"], service=kw["service"],
+                method=kw.get("method") or "GET", path=kw.get("path") or "",
+                request_body=kw.get("body") or b"",
+                request=kw.get("obo_request"), source=kw.get("source"),
+                run_id=kw.get("run_id"), has_query=bool(_q),
+                started=kw.get("started"))
+            rec.resolve_cap(kw["db"])
+        except Exception:  # noqa: BLE001 — recording never blocks a call
+            rec = None
+    kw["recorder"] = rec
+    try:
+        return await _call_stack_core(**kw)
+    except HTTPException as exc:
+        if rec is not None:
+            try:
+                rec.reject(exc.status_code, db=kw.get("db"))
+            except Exception:  # noqa: BLE001
+                pass
+        raise
+
+
+async def _call_stack_core(*, db: Session, user: models.User, stack_id: int,
                      service: str, method: str, path: str, raw_path: str = "",
                      body: bytes = b"", query: Optional[Dict[str, Any]] = None,
                      inbound_headers=None, started: Optional[float] = None,
                      obo_request=None, max_response_bytes: int = 0,
                      client_factory=None, max_body_bytes: int = 0,
                      max_stream_s: float = 0.0,
-                     identity_claim_enabled=None,
+                     identity_claim_enabled=None, obo_from_run_user: bool = False,
                      source: Optional[str] = None, run_id: Optional[int] = None,
-                     node_id: Optional[str] = None):
+                     node_id: Optional[str] = None, recorder=None):
     """Resolve + mint + relay + send ONE through-MOD stack call.
 
     Returns ``(stack, base, response, caller_jti, obo_claims)``; the caller owns
@@ -332,11 +467,13 @@ async def call_stack(*, db: Session, user: models.User, stack_id: int,
     ``stack_call`` event name, tagged ``source`` + ``run_id`` + ``node_id``
     when the caller passes them.
 
-    ``obo_request`` is the FastAPI Request for the ROUTE path only; the node
-    passes nothing, so it mints no OBO token and sends no
-    ``X-MOD-On-Behalf-Of`` header. ``max_response_bytes`` > 0 buffers the
-    response with that cap (the node); 0 keeps the streamed response untouched
-    (the route).
+    ``obo_request`` is the FastAPI Request for the ROUTE path only. The node
+    passes no Request; it passes ``obo_from_run_user=True`` instead, which mints
+    the delegation from the RUN's user row (``_obo_for_run_user``) so an opted-in
+    stack receives the same ``X-MOD-On-Behalf-Of`` token the route sends. A caller
+    that passes neither mints no OBO token and sends no header. ``max_response_bytes``
+    > 0 buffers the response with that cap (the node); 0 keeps the streamed
+    response untouched (the route).
     """
     started = time.time() if started is None else started
     method = (method or "GET").upper()
@@ -354,6 +491,26 @@ async def call_stack(*, db: Session, user: models.User, stack_id: int,
     if len(body or b"") > (max_body_bytes or MAX_BODY_BYTES):
         raise HTTPException(status_code=413, detail="Request body too large")
 
+    # BUILD-INGRESS-STACKCALL-GRANTS-113: default-deny caller grants (route AND
+    # node). Runs after the tenant pin (cross-tenant = 404) and before any
+    # run-state answer, so an ungranted caller learns nothing about the stack.
+    try:
+        from services import persistent_stacks_shared_service as _pss
+        _tstack = _pss.get_owned_stack(db, stack_id, user)  # tenant pin -> 404
+    except ImportError:  # CE tree without the stack modules
+        _tstack = None
+    if _tstack is not None:
+        from services import stack_call_grants as _grants
+        try:
+            _grants.check_call(db, user, _tstack, request=obo_request,
+                               run_id=run_id, source=source)
+        except HTTPException as exc:
+            if exc.status_code == 403:
+                _audit(db, user, stack_id, service, method, norm, 403,
+                       len(body or b""), started, source=source, run_id=run_id,
+                       node_id=node_id)
+            raise
+
     try:
         stack, base = _upstream_base(db, user, stack_id, service)
     except HTTPException as exc:
@@ -363,11 +520,36 @@ async def call_stack(*, db: Session, user: models.User, stack_id: int,
                    node_id=node_id)
         raise
 
+    # BUILD-STACKCALL-MODEL-AUTH-AND-EMBEDDINGS-113 — the TARGET service opted in
+    # (`x-mod.model_auth: true`): its engine rejects any bearer that is not its
+    # per-stack key, so the upstream Authorization must BE that key (read for
+    # THIS stack row only, which `_upstream_base` already pinned to the caller's
+    # tenant) and the MOD route JWT moves to `X-MOD-Route-Token`. Fail closed:
+    # opted in but key unreadable -> 503, nothing is dialed. The key is never
+    # logged, audited or returned. A service that did not opt in is untouched.
+    model_key = None
+    from services import model_endpoint_auth as _mae
+    _svc_def = ((stack.compose_spec or {}).get("services") or {}).get(service)
+    if _mae._model_auth_flag(_svc_def):
+        model_key = _mae.read_model_auth_key(stack)
+        if not model_key:
+            _audit(db, user, stack_id, service, method, norm, 503,
+                   len(body or b""), started, source=source, run_id=run_id,
+                   node_id=node_id)
+            raise HTTPException(status_code=503,
+                                detail="Stack service model key unavailable")
+
     from services.http_triggers import mint_call_token
     _flag = (identity_claim_enabled if identity_claim_enabled is not None
              else _identity_claim_enabled)
+    # DESIGN-SCARECROW-USER-AUTH-113: platform switch OR this stack's own
+    # identity_claim opt-in. The per-stack read is NOT routed through the
+    # injectable ``identity_claim_enabled`` seam: a test that patches the seam
+    # keeps its exact meaning (platform-wide verdict only), and the stack opt-in
+    # is always the real DB column read, so no test can switch it off.
+    _on = bool(_flag(db)) or _stack_identity_claim_opt_in(stack)
     claims = (_caller_claims(obo_request, db, user, stack.id, service)
-              if _flag(db) else None)
+              if _on else None)
     token = mint_call_token(tenant_id=user.tenant_id, target_kind="stack",
                             target_id=stack.id, trigger_id=0, body=body,
                             fired_at=int(started),
@@ -380,6 +562,21 @@ async def call_stack(*, db: Session, user: models.User, stack_id: int,
                        method, norm)
     if relay:
         base, extra_headers = relay
+    else:
+        # 1.1.3 STACK-REMOTE-WORKER-ROUTABLE (option B): no relay hop, so the
+        # upstream `resolve_upstream` gave (worker name / mesh name) is a name
+        # the API cannot dial. Dial the same-site worker's LAN address + its
+        # published host port instead; same tenant-pinned stack row, same audit.
+        try:
+            _lan = _remote_dial_base(db, stack, service,
+                                     _declared_port(stack, service))
+        except HTTPException as exc:
+            _audit(db, user, stack_id, service, method, norm, exc.status_code,
+                   len(body or b""), started, source=source, run_id=run_id,
+                   node_id=node_id)
+            raise
+        if _lan:
+            base = _lan
     url = base.rstrip("/") + norm
 
     obo_token, obo_mint_claims = (None, {})
@@ -399,7 +596,21 @@ async def call_stack(*, db: Session, user: models.User, stack_id: int,
         # can never forge the delegation.
         obo_token, obo_mint_claims = _obo_for_call(
             db, obo_request, user, stack, service, method, norm, body)
+    elif obo_from_run_user:
+        # BUILD-DOROTHY6-PLATFORM-IDENTITY-113 — the NODE path. Same header,
+        # written in the SAME position (after the filtered inbound headers and
+        # the relay claim pair), but minted from the RUN's user row instead of
+        # an inbound caller token. The node's inbound headers are only the
+        # Content-Type it validated itself, and `_REQ_X_DENY_PREFIX` still drops
+        # every `x-mod-*` / `x-on-behalf-of*` copy, so the delegation cannot be
+        # forged from a node config either.
+        obo_token, obo_mint_claims = _obo_for_run_user(
+            db, user, stack, service, method, norm, body)
     hdrs = {**_forward_headers(inbound_headers, token), **extra_headers}
+    if model_key:
+        hdrs["Authorization"] = "Bearer " + model_key
+        if token:
+            hdrs["X-MOD-Route-Token"] = token
     if obo_token:
         hdrs["X-MOD-On-Behalf-Of"] = obo_token
 
@@ -450,6 +661,14 @@ async def call_stack(*, db: Session, user: models.User, stack_id: int,
                 await resp.aclose()
                 await client.aclose()
                 raise HTTPException(status_code=502, detail="upstream_aborted")
+        if recorder is not None:  # buffered node reply: complete, record now
+            try:
+                recorder.response_started(
+                    resp.status_code, resp.headers.get("content-type") or "")
+                recorder.tee(raw)
+                recorder.finish("complete", db=db)
+            except Exception:  # noqa: BLE001
+                pass
         return stack, base, {"status": resp.status_code,
                     "headers": _response_headers(resp),
                     "body": raw}, caller_jti, obo_mint_claims, None

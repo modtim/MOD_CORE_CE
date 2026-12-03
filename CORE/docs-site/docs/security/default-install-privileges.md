@@ -2,7 +2,7 @@
 sidebar_position: 45
 slug: /security/default-install-privileges
 title: What the Default Install Holds
-description: "The privileges the default MOD Community Edition install gives its containers: the Docker socket held by the embedded worker, the two encrypted FUSE stores, and the services that run as root."
+description: "The privileges the default MOD Community Edition install gives its containers: the Docker socket held by the embedded worker, the three encrypted FUSE stores, and the services that run as root."
 ---
 
 # What the Default Install Holds
@@ -32,20 +32,22 @@ If you want the daemon calls from tasks and stack services checked against an
 allowlist, see [Docker Socket Proxy](/security/docker-socket-proxy). The proxy
 is off by default.
 
-## The two encrypted FUSE stores
+## The three encrypted FUSE stores
 
-Two default services keep their data encrypted at rest with a gocryptfs
+Three default services keep their data encrypted at rest with a gocryptfs
 filesystem that they mount inside their own container:
 
 - `redis` (the Valkey cache, image `valkey-enc`)
 - `versitygw` (the object store, image `versitygw-enc`)
+- `qdrant-user` (the Knowledge Base vector store, image `qdrant-enc`)
 
 To mount a FUSE filesystem, each of these services is started with the
 `SYS_ADMIN` capability, the `/dev/fuse` device and the `apparmor:unconfined`
 security option. Each one also bind-mounts its ciphertext directory from the
 host, read-write, under `/var/lib/mod/` (by default
-`/var/lib/mod/valkey-ciphertext` and `/var/lib/mod/versitygw-ciphertext`), and
-reads the store passphrase from a file under `/var/lib/mod/`. The compose file
+`/var/lib/mod/valkey-ciphertext`, `/var/lib/mod/versitygw-ciphertext` and
+`/var/lib/mod/qdrant-ciphertext`), and reads the store passphrase from a file
+under `/var/lib/mod/`. The compose file
 notes that each entrypoint drops `SYS_ADMIN` before the store process starts.
 The container itself is still created with the capability and the unconfined
 profile.
@@ -62,12 +64,13 @@ sets user 0 for exactly five services:
 - `registry-init`
 
 The MOD-built dashboard, docs-site, buildkit-fw, valkey-enc, versitygw-enc,
-video-converter-h264 and ffmpeg_cpu-h264 images set no `USER` in their
+qdrant-enc, video-converter-h264 and ffmpeg_cpu-h264 images set no `USER` in their
 Dockerfiles. The dashboard and docs-site images build on nginx, buildkit-fw
-and versitygw-enc on alpine, and the two h264 images on debian. Those bases
-default to root, so these images run as root. The two h264 images exist only
-when the `h264` profile is on. The valkey-enc image builds on the upstream
-valkey image, and this page does not check that image for a `USER` line.
+and versitygw-enc on alpine, the two h264 images on debian, and qdrant-enc on
+the upstream qdrant image (Debian). Those bases default to root, so these
+images run as root. The two h264 images exist only when the `h264` profile is
+on. The valkey-enc image builds on the upstream valkey image, and this page
+does not check that image for a `USER` line.
 
 If your host policy does not allow a Docker socket, FUSE with `SYS_ADMIN`, or
 root in containers, check that policy against this list before you install.

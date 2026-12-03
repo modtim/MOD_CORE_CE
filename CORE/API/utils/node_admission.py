@@ -144,6 +144,12 @@ _IMAGE_REF_SYNTAX_RE = re.compile(
     re.IGNORECASE,
 )
 
+# 12-01.APP-HANDOFF-DIGEST: an APP-key image ref must carry a content digest
+# (``@sha256:<64 hex>``) at the tail — a bare tag can be re-pointed after
+# approval (supply-chain tag swap). A ``name:tag@sha256:...`` ref is still
+# pinned: the digest is what the Worker resolves (executor.go pinToDigest).
+_APP_IMAGE_DIGEST_RE = re.compile(r"@sha256:[0-9a-f]{64}$")
+
 
 def _looks_like_image_ref(ref: str) -> bool:
     """Minimal syntactic check used in relaxed-allowlist mode. Rejects
@@ -217,6 +223,196 @@ def validate_base_image_ref(
         "image-ref-not-allowlisted",
         f"Image reference {image_ref!r} does not start with any allowlisted prefix. "
         f"Allowed: {prefixes}",
+    )
+
+
+def _registry_prefix_matches(ref: str, prefix: str) -> bool:
+    """Boundary-aware allow-list match (FIX-REVIEW-REGISTRY-113-1202 m1).
+
+    A trailing ``/`` on the prefix is optional. The ref must either equal the
+    prefix or continue PAST IT AT A PATH BOUNDARY, so the entry
+    ``harbor.x.com`` covers ``harbor.x.com/foo`` but NOT
+    ``harbor.x.com.evil.io/foo`` — a plain ``startswith`` lets an attacker
+    register ``<allowed-host>.evil.io`` (a real, resolvable host) and walk
+    a host-pinned allow-list.
+    """
+    p = prefix.strip("/")
+    if not p:
+        return False
+    return ref == p or ref.startswith(p + "/")
+
+
+def _registry_host_of(ref: str) -> str:
+    """Best-effort registry HOST for a log line — never the full ref.
+
+    A full ref can carry credentials (m2) and is echoed into audits and
+    operator logs; the host alone is what an operator needs to act on.
+    """
+    body = _APP_IMAGE_DIGEST_RE.sub("", ref, count=1)
+    if "/" in body:
+        head = body.split("/", 1)[0]
+        if "." in head or ":" in head:
+            # m2: a credential segment (user:pass@) never reaches the log.
+            return head.rsplit("@", 1)[-1]
+    return "default"
+
+
+def _image_ref_has_credentials(ref: str) -> bool:
+    """True when the ref carries a ``user:pass@host`` credential segment (m2).
+
+    The mandatory digest tail (``@sha256:<64 hex>``) is stripped first, so the
+    only legal ``@`` left is a credential: a registry host never contains one.
+    """
+    return "@" in _APP_IMAGE_DIGEST_RE.sub("", ref, count=1)
+
+
+def _app_registry_allowlist_check(
+    ref: str,
+    *,
+    db=None,
+    tenant_id: Optional[int] = None,
+) -> "AdmissionResult | None":
+    """12-01.APP-HANDOFF-DIGEST — trusted-registry allow-list for APP keys.
+
+    Returns None (keep going) when the ref is inside the configured registry
+    prefixes or the list is EMPTY (permissive default, CE included); a fail
+    result only when ``nodes.app_image_registry_enforce`` is true. A
+    non-empty list that does not cover the ref always leaves a WARNING so the
+    operator can see an unlisted registry without the install refusing it.
+
+    FIX-REVIEW-REGISTRY-113-1202 (V:1.1.3):
+    * M7 — the allow-list and the enforce switch are read at PLATFORM scope
+      ONLY (``tenant_id`` is accepted and ignored): a tenant row must never
+      loosen or disable the install's app-key registry policy. The generic
+      settings write path refuses a tenant-scoped write for both keys
+      (routers/platform_settings.py), so a leaked row cannot take effect.
+    * M7 — a settings read that RAISES fails CLOSED for app-authored refs
+      (plain sentence): the hiccup cannot prove enforce is off, and
+      permissive-on-error means a broken settings read silently drops the
+      gate.
+    * m1 — prefix matching is boundary-aware (``_registry_prefix_matches``).
+    * m2 — the WARNING logs the registry HOST only, never the full ref.
+    """
+    try:
+        from services.platform_settings import get_setting
+        prefixes = get_setting(
+            "nodes.app_image_registry_allowlist", db=db, tenant_id=None) or []
+        enforce = bool(get_setting(
+            "nodes.app_image_registry_enforce", db=db, tenant_id=None))
+    except Exception:  # noqa: BLE001 - M7: cannot prove enforce is off
+        logger.warning(
+            "app-key image registry policy could not be read (registry host %s); "
+            "refusing the app-authored reference fail-closed",
+            _registry_host_of(ref),
+        )
+        return AdmissionResult.fail(
+            "app-image-registry-policy-unreadable",
+            "The install's app-key registry policy could not be read, so this "
+            "image reference was refused. Ask a platform administrator to "
+            "check the node registry settings.",
+        )
+    prefixes = [p for p in prefixes if isinstance(p, str) and p]
+    if not prefixes or any(_registry_prefix_matches(ref, p) for p in prefixes):
+        return None
+    logger.warning(
+        "app-authored node image from unlisted registry: host %s (allowlist: %s)",
+        _registry_host_of(ref), prefixes,
+    )
+    if not enforce:
+        return None
+    return AdmissionResult.fail(
+        "image-ref-unlisted-registry",
+        "Image reference is not from a registry this install vouches for.",
+    )
+
+
+def validate_app_authored_image_ref(
+    image_ref: str,
+    *,
+    tenant_id: Optional[int],
+    allowlist: Optional[dict] = None,
+    db=None,
+) -> AdmissionResult:
+    """Image admission for an APP key (F-1, review 1.1.3), stricter than the
+    general image-mode check and always run for app-key authoring.
+
+    1. Syntax / length on every path (the strict allowlist path skips it):
+       full-match of the loose image-ref shape, no whitespace / NUL / newline,
+       no ``..`` segment, at most 255 chars (the column size).
+    2. SaaS: tenant-PINNED. The ref must live under THIS tenant's namespace
+       (``<TENANT_HARBOR_EXTERNAL_URL host>/tenant-<id>/`` or
+       ``registry:5000/tenant-<id>/``) or under a platform-curated prefix of
+       the allowlist (the ones that are not another tenant's ``tenant-``
+       namespace, e.g. ``ghcr.io/modtim/``). Another tenant's
+       namespace is refused. The trailing ``/`` after the id stops tenant-1
+       matching tenant-12.
+    3. On-prem / CE: syntax only. There is no tenant registry to pin to and
+       the operator owns the box (policy question reported to the lead).
+    4. 12-01.APP-HANDOFF-DIGEST — MANDATORY digest pin on EVERY path (SaaS
+       and CE alike): the ref must end in ``@sha256:<64 hex>``. A tag-only
+       ref is refused with a plain sentence, so a tag cannot be re-pointed
+       after approval. A ``name:tag@sha256:...`` ref is accepted — the
+       digest is what the Worker resolves.
+    5. Optional trusted-registry allow-list (settings, read via
+       ``services.platform_settings``): ``nodes.app_image_registry_allowlist``
+       is a list of registry/project prefixes; EMPTY = permissive (CE
+       default). When it is non-empty and the ref starts with none of them,
+       a WARNING is logged ("app-authored node image from unlisted registry")
+       and the ref is REFUSED only when ``nodes.app_image_registry_enforce``
+       is true. Never a quantity cap, never a licence gate.
+    """
+    ref = image_ref if isinstance(image_ref, str) else ""
+    if (not ref or len(ref) > 255 or not _IMAGE_REF_SYNTAX_RE.fullmatch(ref)
+            or ".." in ref):
+        return AdmissionResult.fail(
+            "image-ref-malformed",
+            "Image reference is empty, too long or syntactically invalid.",
+        )
+    # 4. digest pin — before the SaaS/on-prem split, so CE is pinned too.
+    if not _APP_IMAGE_DIGEST_RE.search(ref):
+        return AdmissionResult.fail(
+            "image-ref-not-digest-pinned",
+            "Image reference must be pinned by digest "
+            "(name@sha256:<64 hex>); a tag-only reference can be changed "
+            "after approval.",
+        )
+    # 5. trusted-registry allow-list (permissive default; enforce is opt-in).
+    #    M7: the tenant_id is passed through for context only — the check
+    #    reads the PLATFORM rows (a tenant row must not loosen the policy).
+    verdict = _app_registry_allowlist_check(ref, db=db, tenant_id=tenant_id)
+    if verdict is not None:
+        return verdict
+    # 6. FIX-REVIEW-REGISTRY-113-1202 m2 — no credentials in the ref. A
+    #    digest-pinned ref may still carry ``user:pass@host``; the digest
+    #    tail is stripped first, so any remaining '@' is a credential (a
+    #    registry host never contains one). Refused, and the WARNING path
+    #    above logs the registry HOST only, never the full ref.
+    if _image_ref_has_credentials(ref):
+        return AdmissionResult.fail(
+            "image-ref-contains-credentials",
+            "Image reference must not embed credentials (user:pass@host); "
+            "authenticate to the registry out of band.",
+        )
+    if not _is_saas() or tenant_id is None:
+        return AdmissionResult.ok()
+    al = allowlist or load_allowlist()
+    prefixes: list[str] = [
+        p for p in (al.get("allowed_image_prefixes_for_image_mode") or [])
+        if not p.rstrip("/").endswith("tenant-")
+    ]
+    own = f"tenant-{int(tenant_id)}/"
+    tenant_harbor_url = (os.getenv("TENANT_HARBOR_EXTERNAL_URL") or "").strip()
+    host = tenant_harbor_url.split("://", 1)[-1].rstrip("/")
+    if host:
+        prefixes.append(f"{host}/{own}")
+    prefixes.append(f"registry:5000/{own}")
+    for p in prefixes:
+        if ref.startswith(p):
+            return AdmissionResult.ok()
+    return AdmissionResult.fail(
+        "image-ref-not-tenant-pinned",
+        "Image reference must be in this tenant's registry namespace or a "
+        "platform-curated prefix.",
     )
 
 

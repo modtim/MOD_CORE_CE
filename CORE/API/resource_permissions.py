@@ -788,7 +788,12 @@ def apply_role_preset(
     count = 0
 
     if preset["capabilities"] == "all":
-        all_caps = db.query(Capability).all()
+        from crud.tenant_cud import EXPLICIT_ONLY_CAPABILITIES
+        all_caps = [
+            c for c in db.query(Capability).all()
+            if (getattr(c.resource_type, "name", str(c.resource_type)), c.name)
+            not in EXPLICIT_ONLY_CAPABILITIES  # FIX-CHATLOG-ADMIN-IMPLIES-113
+        ]
         for cap in all_caps:
             existing = db.query(ResourcePermission).filter(
                 ResourcePermission.user_id == user_id,

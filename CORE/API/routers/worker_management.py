@@ -1732,7 +1732,6 @@ def _auto_dispatch_profiling(db, worker, profile, accelerators: list, only: Opti
     from services.workflow_orchestrator import build_execution_plan
     from routers.worker_tasks import enqueue_task_internal, TaskEnqueueRequest
 
-    registry = platform_registry()
     service_api_key = os.getenv("PLATFORM_SERVICE_API_KEY", "")
     tenant_id = worker.owner_tenant_id or 1
 
@@ -1805,7 +1804,7 @@ def _auto_dispatch_profiling(db, worker, profile, accelerators: list, only: Opti
             "id": system_node_id,
             "data": {
                 "node_kind": "hardware_benchmark",
-                "processing_image": f"{registry}/modtim/hardwarebenchmark:latest",
+                "processing_image": platform_image("hardwarebenchmark:latest"),
                 "process_type": "CPU",
                 "container_env": {
                     "API_KEY": service_api_key,
@@ -1837,7 +1836,7 @@ def _auto_dispatch_profiling(db, worker, profile, accelerators: list, only: Opti
         nodes[-1]["data"]["benchmark_target_worker"] = _pin_worker
 
     prev_node_id = system_node_id if include_system else None
-    from crud.accelerator_cud import resolve_strategy
+    from crud.accelerator_cud import resolve_strategy, strategy_image_ref
     # Skip accelerator nodes entirely when only=system was requested.
     for dev in (accelerators if not only_system else []):
         kind = (dev.get("kind") or "").strip().lower()
@@ -1874,7 +1873,9 @@ def _auto_dispatch_profiling(db, worker, profile, accelerators: list, only: Opti
         # platform_image(f"accelerator-benchmark-{kind}:latest"), so a missing/stale
         # strategy row still dispatches an image that exists and matches TARGET_KIND.
         # A generic ref can never pull — no accelerator-benchmark-generic image exists.
-        image = strategy.image_ref if strategy else platform_image(f"accelerator-benchmark-{kind}:latest")
+        # strategy_image_ref also normalises a stale placeholder-host row (the
+        # shipped registry.example.com seed) onto platform_image().
+        image = strategy_image_ref(strategy, kind)
         strategy_id = strategy.id if strategy else None
         # Any non-CPU kind a worker advertises gets its own queue name
         # (uppercase, matches the heartbeat convention). New accelerator
@@ -2291,6 +2292,13 @@ class WorkerHeartbeatRequest(BaseModel):
     # type (untrusted worker input) — _sanitize_host_bound_ports_by_project
     # is the single place that enforces the nested shape.
     host_bound_ports_by_project: Optional[Dict[str, Any]] = None
+    # KEEP-WARM-1.1.3 (c) - keys of this worker's IDLE keep-warm containers,
+    # "<tenant>|<image digest>|<node>" (no container/volume ids). Loose
+    # List[Any]: untrusted worker input, services.warm_slots.sanitize_warm_slots
+    # is the single place that enforces the shape. Unlike host_bound_ports this
+    # is NOT carried forward when absent: a slot hint that has outlived its
+    # container is worse than none, so absent = no slots.
+    warm_slots: Optional[List[Any]] = None
     # GY.C2b — the FIPS 140-3 crypto-mode block the Go worker reports on its
     # heartbeat (internal/heartbeat/crypto_report.go): {go_version,
     # fips140_mode ("on"|"off"|"only"), fips140_enabled
@@ -2381,6 +2389,9 @@ _WORKER_TUNABLE_KEYS = {
     # (worker.warm_pool_enabled in internal/executor/warm_pool.go). The
     # registry key of that name is the TENANT switch, which is API-side only.
     "worker.warm_pool_allowed": "worker.warm_pool_enabled",
+    # KEEP-WARM-1.1.3 reaper: declared-memory budget (0 = off); the worker
+    # reads it under the same key (worker.warm_pool_memory_budget_mb).
+    "worker.warm_pool_memory_budget_mb": "worker.warm_pool_memory_budget_mb",
     "worker.egress_proxy_mode": "worker.egress_proxy_mode",
     # Q20 — Docker socket proxy mode (off | report | enforce); consumed
     # by the worker's executor when bind-mounting a docker socket into
@@ -3439,6 +3450,10 @@ async def worker_heartbeat(
         _prev_hbpbp = worker.hardware_specs["host_bound_ports_by_project"]
         hardware_specs["host_bound_ports_by_project"] = \
             _sanitize_host_bound_ports_by_project(_prev_hbpbp)
+    if request.warm_slots is not None:
+        from services.warm_slots import sanitize_warm_slots
+        hardware_specs["warm_slots"] = sanitize_warm_slots(request.warm_slots)
+        hardware_specs["warm_slots_at"] = now.isoformat()
     if request.arch:
         # Normalise ONCE at ingest so every downstream read (claim guard, worker
         # detail, capacity views) sees the canonical GOARCH label. Previously the

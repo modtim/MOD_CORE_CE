@@ -25,7 +25,7 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 import models
-from utils.registries import ce_mirror_ref, platform_image, platform_registry
+from utils.registries import ce_mirror_ref, platform_image
 
 logger = logging.getLogger(__name__)
 
@@ -182,8 +182,7 @@ def submit_retrain_run(
         # Bare short name → qualify against the configured registry, same
         # rule as `_qualify_image_ref` in routers.node_definitions for
         # system catalog rows.
-        registry = platform_registry()
-        image = f"{registry}/modtim/{image}"
+        image = platform_image(image)
     image = ce_mirror_ref(image)
 
     # Queue routing follows the platform-wide rule: derive from

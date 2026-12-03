@@ -682,6 +682,229 @@ def share_node_with_tenant(
     except _ServiceError as exc:
         _raise_http(exc)
 
+# =============================================================================
+# BUILD-DOROTHY5-APP-KEY-NODE-AUTHORING-113 [V:1.1.3] - app-key node authoring
+# =============================================================================
+# An App key registers a pre-built image as a node, lists the nodes its App
+# created and shares them with the App's tenant. Ownership is a stamp in the
+# existing node_definitions.custom_metadata JSONB ({"app_id": <key's app>}), so
+# there is no schema change. The stamp is written ONLY here, from the key row the
+# auth funnel resolved (never the body). The scope funnel (services.app_key_scope)
+# admits the three routes; the share route is `app-node` pinned there too, and the
+# handler re-checks (defence in depth). A bearer user or a non-app key gets 403.
+# A plain APIRoute (this module's external_router) so the bearer 403 reaches us.
+
+def _app_authoring_context(db, request, user):
+    """(api_key, app) for the calling APP key, else 403. App must be live and in
+    the same tenant as the key's user; the tenant comes from the App row."""
+    from services.app_key_scope import app_key_row_of_request
+    api_key = app_key_row_of_request(db, request)
+    if api_key is None:
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="app_key_required")
+    app = (db.query(models.App)  # r5-lock-ok: read-only App row (tenant pin)
+           .filter(models.App.id == api_key.app_id).first())
+    if (app is None or app.deleted_at is not None
+            or app.tenant_id is None or user.tenant_id != app.tenant_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="app_key_required")
+    return api_key, app
+
+
+def _app_node_capability(app):
+    """F-5: node authoring is an explicit per-App grant, default OFF."""
+    from services.app_key_scope import app_capability_enabled
+    if not app_capability_enabled(app, "node_author"):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="app_capability_disabled")
+
+
+def _app_node_setting(db, key, default, tenant_id):
+    try:
+        from services.platform_settings import get_setting
+        return int(get_setting(key, db=db, tenant_id=tenant_id) or 0)
+    except Exception:  # noqa: BLE001 - settings hiccup never blocks authoring
+        return default
+
+
+def _app_node_audit(db, api_key, app, event, node_id, name=None):
+    """F-8: node create/share leave an AuditEvent (best effort, own commit)."""
+    try:
+        db.add(models.AuditEvent(
+            tenant_id=int(app.tenant_id), user_id=api_key.user_id,
+            event_name=event,
+            details={"app_id": int(app.id), "api_key_id": int(api_key.id),
+                     "node_definition_id": int(node_id), "name": name}))
+        db.commit()
+    except Exception:  # noqa: BLE001 - audit failure must not change the answer
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        logger.warning("app node audit write failed app=%s", app.id)
+
+
+def _reject_app_node_collision(db, tenant_id, name):
+    """F-3: an App node may not reuse the name of a system node or of any live
+    node of its tenant (names decide which twin a user sees)."""
+    from sqlalchemy import func as _f
+    clash = (db.query(models.NodeDefinition.id)
+             .filter(_f.lower(models.NodeDefinition.name) == name.strip().lower(),
+                     models.NodeDefinition.deleted_at.is_(None),
+                     models.NodeDefinition.tenant_id.is_(None)
+                     | (models.NodeDefinition.tenant_id == tenant_id))
+             .first())
+    if clash is not None:
+        raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                            detail="node_name_taken")
+
+
+@external_router.post("/app-nodes", status_code=status.HTTP_201_CREATED)
+def app_nodes(
+    req: schemas.ExternalNodeAuthoringRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: models.User = Depends(require_bearer_or_api_key),
+):
+    """Register a pre-built image (source='image') as a user-private draft
+    stamped as owned by the calling App. source='dockerfile' is not offered to
+    app keys (use a user key with node:author for builds)."""
+    from services.app_key_scope import node_app_owner_filter
+    from utils.node_admission import validate_app_authored_image_ref
+    from utils.rate_limiter import check_rate_limit
+    from sqlalchemy.exc import DBAPIError
+    api_key, app = _app_authoring_context(db, request, user)
+    _app_node_capability(app)
+    if req.source != "image":
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="app keys can register source='image' nodes only")
+    tenant_id = app.tenant_id
+    # F-8: per-App create rate (all keys of the App) and live-node cap.
+    per_min = _app_node_setting(
+        db, "app_node_authoring.creates_per_minute", 20, tenant_id)
+    if per_min > 0:
+        check_rate_limit(f"app_nodes_create:{int(app.id)}", per_min, 60)
+    cap = _app_node_setting(
+        db, "app_node_authoring.max_nodes_per_app", 200, tenant_id)
+    if cap > 0:
+        live = (db.query(models.NodeDefinition.id)
+                .filter(models.NodeDefinition.tenant_id == tenant_id,
+                        models.NodeDefinition.deleted_at.is_(None),
+                        node_app_owner_filter(db, app.id)).count())
+        if live >= cap:
+            raise HTTPException(status_code=status.HTTP_409_CONFLICT,
+                                detail="app_node_limit_reached")
+    # F-1: syntax + tenant-pinned (SaaS) admission for app keys, on top of the
+    # general strict allowlist check.
+    pinned = validate_app_authored_image_ref(
+        req.image, tenant_id=tenant_id, db=db)
+    if not pinned.passed:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail={"admission_rule": pinned.rule, "reason": pinned.reason})
+    _run_admission(
+        "image", {"executable_path": req.image}, user,
+        effective_tenant_id=tenant_id, strict=True,
+    )
+    _reject_app_node_collision(db, tenant_id, req.name)
+    # F-3: node_kind is namespaced per App so it can never equal (and shadow)
+    # a system or another App's kind.
+    node_kind = f"app{int(app.id)}_{_derive_node_kind_from_image(req.image) or 'node'}"
+    nd = schemas.NodeDefinitionCreate(
+        name=req.name, type=req.type, executable_path=req.image,
+        description=req.description, input_schema=req.input_schema,
+        output_schema=req.output_schema,
+        configuration_schema=req.configuration_schema,
+        accepted_formats=req.accepted_formats,
+        cost_in_credits=req.cost_in_credits, batch_mode=req.batch_mode,
+        container_timeout=req.container_timeout,
+        allowed_egress=req.allowed_egress, egress_domains=req.egress_domains,
+        use_sandbox_runtime=req.use_sandbox_runtime,
+        gpu_variants=req.gpu_variants, process_type=req.process_type,
+        node_kind=node_kind,
+    )
+    # Same guard as author_external_node: an authored node never carries the
+    # system-only ce_included marker (no BuildAuthContext -> always strips).
+    nd = _node_authoring_service.strip_user_ce_included(nd, None, user)
+    try:
+        # F-2/F-6: the ownership stamp is written in the SAME insert, from the
+        # key's App only (crud strips any app_id smuggled in the body).
+        new_def = crud.create_node_definition(
+            db=db, node_def=nd, tenant_id=tenant_id, user_id=user.id,
+            app_owner_id=int(app.id),
+        )
+    except DBAPIError as exc:
+        db.rollback()
+        logger.info("App node authoring: rejected value (%s)", type(exc).__name__)
+        raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            detail="invalid_node_field")
+    _app_node_audit(db, api_key, app, "app_node_created", new_def.id, new_def.name)
+    if _is_saas() and new_def.executable_path and tenant_id:
+        try:
+            _dispatch_trivy_scan(db, new_def.id, new_def.executable_path, tenant_id)
+        except Exception as e:
+            logger.warning("App node authoring: scan dispatch failed (non-critical): %s", e)
+    return schemas.ExternalNodeCreated(
+        id=new_def.id, name=new_def.name,
+        node_role=new_def.node_role, scan_status=new_def.scan_status,
+    )
+
+
+@external_router.get("/app-nodes")
+def get_app_nodes(
+    request: Request,
+    db: Session = Depends(get_db),
+    user: models.User = Depends(require_bearer_or_api_key),
+):
+    """The nodes the calling App created (never another app's or the tenant's)."""
+    from services.app_key_scope import node_app_owner_filter
+    api_key, app = _app_authoring_context(db, request, user)
+    _app_node_capability(app)
+    rows = (
+        db.query(models.NodeDefinition)
+        .filter(models.NodeDefinition.tenant_id == app.tenant_id,
+                models.NodeDefinition.deleted_at.is_(None),
+                node_app_owner_filter(db, app.id))
+        .order_by(models.NodeDefinition.id)
+        .limit(500)
+        .all()
+    )
+    return [{"id": n.id, "name": n.name, "node_role": n.node_role,
+             "scan_status": n.scan_status, "shared": n.user_id is None}
+            for n in rows]
+
+
+@external_router.post("/app-nodes/{node_id}/share")
+def share_app_node(
+    node_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    user: models.User = Depends(require_bearer_or_api_key),
+):
+    """Share a node THIS App created with the App's tenant (user-private ->
+    tenant-shared). Anything else (other app, user-made, other tenant, unknown)
+    is the same 403, so existence never leaks."""
+    from services.app_key_scope import node_app_owner
+    api_key, app = _app_authoring_context(db, request, user)
+    _app_node_capability(app)
+    nd = (db.query(models.NodeDefinition)
+          .filter(models.NodeDefinition.id == node_id,
+                  models.NodeDefinition.deleted_at.is_(None)).first())
+    if (nd is None or node_app_owner(nd) != int(app.id)
+            or nd.tenant_id != app.tenant_id):
+        raise HTTPException(status_code=status.HTTP_403_FORBIDDEN,
+                            detail="node_not_allowed")
+    try:
+        shared = _node_defs_task_queue_service.share_node_with_tenant(
+            db, node_definition_id=node_id, current_user=user,
+        )
+    except _ServiceError as exc:
+        _raise_http(exc)
+    _app_node_audit(db, api_key, app, "app_node_shared", shared.id, shared.name)
+    return {"id": shared.id, "name": shared.name, "shared": shared.user_id is None}
+
+
 __all__ = [
     'ingest_wizard_artifacts',
     'reset_repair_budget',
@@ -692,4 +915,7 @@ __all__ = [
     'validate_external_node',
     'adapt_container_to_node',
     'share_node_with_tenant',
+    'app_nodes',
+    'get_app_nodes',
+    'share_app_node',
 ]

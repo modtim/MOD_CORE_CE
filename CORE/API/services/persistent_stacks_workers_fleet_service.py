@@ -23,6 +23,7 @@ time.
 from __future__ import annotations
 
 import copy
+import logging
 from datetime import datetime, timezone
 from typing import Any, Dict
 
@@ -145,10 +146,25 @@ def acknowledge_host_access(db: Session, stack_id: int, body: "_AcknowledgeHostA
     # acknowledge a service that should never have been stored at all.
     _validate_service_security(body.service, svc, is_admin=True,
                                 allowed_host_mount_prefixes=())
-    if not any(k in svc for k in _COMPOSE_ADMIN_ONLY_KEYS):
+    from services import stack_host_port_policy as _hpp
+    publishes = _hpp.service_publishes_host_port(stack.compose_spec, body.service)
+    if not publishes and not any(k in svc for k in _COMPOSE_ADMIN_ONLY_KEYS):
         raise HTTPException(
             status_code=400,
             detail=f"service {body.service!r} uses no admin-only construct — nothing to acknowledge")
+    if publishes:
+        # Host-port exception: half of it is this acknowledgement, the other
+        # half is the platform setting (platform-tenant stacks need only this).
+        if (stack.tenant_id != _hpp.PLATFORM_TENANT_ID
+                and not _hpp.allow_host_ports_setting(db=db)):
+            raise HTTPException(
+                status_code=409,
+                detail=(f"service {body.service!r} publishes a host port. "
+                        f"{_hpp.REFUSAL_SENTENCE}: turn on the platform "
+                        f"setting {_hpp.SETTING_KEY} first, then acknowledge."))
+        logging.getLogger(__name__).warning(
+            "%s (stack %s, service %r, acknowledged by user %s)",
+            _hpp.WARNING_TEXT, stack.id, body.service, user.id)
 
     spec = copy.deepcopy(stack.compose_spec)
     target = spec["services"][body.service]
@@ -156,10 +172,23 @@ def acknowledge_host_access(db: Session, stack_id: int, body: "_AcknowledgeHostA
     if not isinstance(xmod, dict):
         xmod = {}
         target["x-mod"] = xmod
+    # FIX-REVIEW-HOSTPORT-GRANTS-113 (finding 9): the marker names the
+    # construct it actually acknowledges. A service that only uses `devices`
+    # gets `admin_only`, one that only publishes a port gets `host_ports`,
+    # one that does both gets both — so an acknowledgement for the admin-only
+    # keys can never be reused as the host-port exception (the policy checks
+    # the scope in services/stack_host_port_policy._acknowledged).
+    has_admin_only = any(k in svc for k in _COMPOSE_ADMIN_ONLY_KEYS)
+    scopes = []
+    if publishes:
+        scopes.append(_hpp.HOST_PORTS_ACK_SCOPE)
+    if has_admin_only:
+        scopes.append(_hpp.ADMIN_ONLY_ACK_SCOPE)
     xmod[_ADMIN_ACK_KEY] = {
         "by_user_id": user.id,
         "at": datetime.now(timezone.utc).isoformat(),
         "reason": body.reason or None,
+        "scope": scopes[0] if len(scopes) == 1 else scopes,
     }
     stack.compose_spec = spec
     db.add(stack)

@@ -517,8 +517,7 @@ def dispatch_trivy_scan(db: Session, node_def_id: int, image_path: str, tenant_i
         node.scan_status = "pending_scan"
         db.commit()
 
-    from utils.registries import platform_registry
-    registry = platform_registry()
+    from utils.registries import platform_image, platform_registry
 
     # node_definitions.executable_path stores the bare image reference
     # (e.g. "metalness:latest" or "accelerator-benchmark-cuda:latest").
@@ -532,7 +531,7 @@ def dispatch_trivy_scan(db: Session, node_def_id: int, image_path: str, tenant_i
             first = img.split("/", 1)[0]
             if "." in first or ":" in first or first == "localhost":
                 return img  # already fully-qualified
-        return f"{registry}/modtim/{img}"
+        return platform_image(img)
     target_image = _with_registry(image_path)
 
     # The trivyscanner container needs to `docker pull` the target
@@ -549,7 +548,7 @@ def dispatch_trivy_scan(db: Session, node_def_id: int, image_path: str, tenant_i
     # we still dispatch — trivy will just fail with the real "no
     # basic auth credentials" message surfaced in the result.
     registry_auth_b64 = ""
-    harbor_host = registry
+    harbor_host = platform_registry()
     try:
         from crud.secret_cud import get_decrypted_secret_by_name
         cred_tenant = tenant_id or 1
@@ -574,7 +573,7 @@ def dispatch_trivy_scan(db: Session, node_def_id: int, image_path: str, tenant_i
         priority=8,
         task_payload={
             "node_kind": "trivy_scan",
-            "processing_image": f"{registry}/modtim/trivyscanner:latest",
+            "processing_image": platform_image("trivyscanner:latest"),
             "container_env": {
                 "TARGET_IMAGE": target_image,
                 "NODE_DEFINITION_ID": str(node_def_id),
@@ -637,6 +636,14 @@ def persist_scan_outcome(node_id: int, outcome: str, detail: Optional[str]) -> N
         node = crud.get_node_definition_by_id(session, node_id)
         if not node:
             return
+        # 1.1.3 handoff scan gate: when the scanner itself was unreachable an
+        # App-authored node stays pending (the run gate treats it as unscanned
+        # and warns) rather than recording a failed verdict it never got.
+        from services import app_node_scan_gate as _gate
+        if (outcome == "scan_failed" and _gate.is_app_authored(node)
+                and _gate.scanner_unavailable(detail)):
+            outcome = "pending_scan"
+            node.scan_result = {"scanner_unavailable": (detail or "")[:200]}
         node.scan_status = outcome
         # `scanned_at` is the timestamp the API committed the terminal
         # outcome — distinguishes a fresh write from a stale row that

@@ -1,0 +1,57 @@
+# Caddyfile.api-tls — the internal api-tls terminator (11-30.INTERNAL-API-TLS).
+#
+# One job: terminate TLS for the bare in-network name `api-tls` and forward
+# everything, unmodified, to the API's plain listener on the same docker network
+# (`api:80`, the compose network alias of the API container). It publishes NO
+# host port: only a container that shares the network can reach it, so it is
+# invisible from the LAN and from the front door — it is not a second public
+# listener and it does not replace nginx, caddy-front or the stack-ingress edge.
+#
+# The certificate is NOT Caddy's own: it is the install's internal-TLS leaf for
+# the `api` service, issued by lib/internal-certs.sh (paid) or
+# scripts/first-run-internal-tls.sh (CE) from the install-local CA. Its SANs
+# are `api`, the API container name, `api-tls` and localhost, so ONE certificate
+# covers both the plain hop and the https hop, and a client dialing
+# https://api-tls:443 gets a name-matched cert that chains to the CA bundle it
+# already holds (services/stack_identity.py delivers that bundle next to the
+# stack's identity token).
+#
+# WHY /run/mod-tls and not the bind path: scripts/api-tls-entrypoint.sh stages
+# the leaf there (key 0600) from whichever read-only DIR the install keeps it
+# in — the install dir on a native POSIX mount, the secure state dir otherwise.
+# DIR binds are used throughout, never single-file binds: a single-file bind
+# whose host source is missing makes Docker create an empty root-owned DIR at
+# that host path, after which the generator can never write the file (the FX.31
+# trap this repo already documents for the mesh headscale cert). Staging also
+# keeps this file free of any knowledge of where the key lives.
+#
+# `tls <fullchain> <key>` is the explicit cert-pair form (as Caddyfile.headscale-
+# tls uses); a `tls { cert … }` block is not valid Caddy. The pair is read at
+# config load, so a missing file fails startup — which is why the entrypoint
+# waits for it first, and why a stopped terminator can never take the API down
+# (the API's own hop falls back to http://api:80 when the CA bundle is unreadable).
+#
+# Admin API: loopback UNIX socket only (same convention as Caddyfile.front
+# template, GX.A2b) — never a network-reachable admin endpoint.
+{
+	admin unix///tmp/caddy-api-tls-admin.sock
+}
+
+api-tls:443 {
+	tls /run/mod-tls/fullchain.pem /run/mod-tls/key.pem
+
+	# The API is a plain-HTTP listener on the same network. Forward everything:
+	# path, query and headers (the app key / stack identity token ride through
+	# untouched — that is the point of the line: they no longer travel in the
+	# clear). No path rewriting, no auth, no caching here.
+	reverse_proxy api:80
+
+	# GSEC FX.57 — bounded logging: Caddy's own access log only.
+	log {
+		output stdout
+	}
+
+	# No explicit route for /health: it falls through reverse_proxy to the API,
+	# which answers it ungated — that is what the compose healthcheck probes
+	# (terminator + upstream chain, without touching any credential).
+}

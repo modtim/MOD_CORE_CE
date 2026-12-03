@@ -58,6 +58,7 @@ BUILD_FARM_NO_CONTAINERIZER_MESSAGE = (
 )
 
 WIZARD_LLM_NOT_CONFIGURED_CODE = "wizard_llm_not_configured"
+REPAIR_SLOT_NOT_BOUND_CODE = "repair_slot_not_bound"
 WIZARD_LLM_NOT_CONFIGURED_MESSAGE = (
     "No AI model is configured for the Node Wizard. Turning a script or "
     "repository into a node needs one to write the container. Open Settings > "
@@ -160,6 +161,56 @@ def assert_wizard_llm_configured() -> None:
         status_code=409,
         detail={"code": WIZARD_LLM_NOT_CONFIGURED_CODE,
                 "message": WIZARD_LLM_NOT_CONFIGURED_MESSAGE},
+    )
+
+
+def repair_slot_unbound_reason(db, tenant_id) -> "Optional[str]":
+    """The resolver's sentence when nobody has bound a model to the ``repair``
+    slot, else ``None``. Community only (paid resolves a managed model).
+
+    Only the ``no_binding`` outcome counts: a bound stack that is stopped or
+    asleep can still be woken by the repair call, so it is not refused here.
+    A slot the legacy tool config still answers for counts as bound, and a
+    resolver failure fails open (the build proceeds as before).
+    """
+    from utils.paid_import import is_ce_edition
+
+    if not is_ce_edition():
+        return None
+    try:
+        from utils.llm_client import _get_tool_config
+        if _get_tool_config("repair"):
+            return None
+        from services.ai_slot_resolver import resolve_slot
+        res = resolve_slot(db, "repair", tenant_id=tenant_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("repair slot preflight: resolver failed (%s) - not blocking", exc)
+        return None
+    if (res.get("outcome") or "") != "no_binding":
+        return None
+    return (res.get("message") or "").strip() or (
+        "No AI model is bound to the repair slot. " + "Ask an admin to pick one in Settings -> AI.")
+
+
+def assert_node_build_ai_ready(db, tenant_id) -> None:
+    """Refuse a script/repository node build at submit (409) when the wizard
+    slot has no model OR the repair slot is unbound.
+
+    The deterministic BuildPlan path writes the container without the
+    Containerizer, but its test-and-repair loop still calls the repair model
+    on the first failed smoke probe; with the slot unbound that used to
+    return 202 and then hang or fail mid-build (published v1.1.2 proof).
+    Image-source builds never call this (they need no AI model)."""
+    assert_wizard_llm_configured()
+    cause = repair_slot_unbound_reason(db, tenant_id)
+    if cause is None:
+        return
+    from fastapi import HTTPException
+
+    logger.info("build submit refused: %s", cause)
+    raise HTTPException(
+        status_code=409,
+        detail={"code": REPAIR_SLOT_NOT_BOUND_CODE, "message": cause},
     )
 
 

@@ -98,6 +98,25 @@ def _validate_cost_tiers(request: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     return tiers
 
 
+def _assert_image_ref_resolves(ref: Optional[str]) -> None:
+    """400 when the registry gives a definite "no" for an Image-mode base ref.
+    `exists is None` (could not verify) and any preflight fault never block."""
+    if not ref:
+        return
+    try:
+        from utils.image_ref_preflight import check_image_ref
+        result = check_image_ref(str(ref).strip())
+    except Exception as exc:  # noqa: BLE001 -- preflight must never block a build
+        logger.warning("server preflight skipped for %r: %s", ref, exc)
+        return
+    if result.exists is False:
+        msg = (f"Base image '{ref}' was rejected by the image preflight: "
+               f"{result.reason or 'it does not resolve'} Pick an image that exists "
+               f"on its registry.")
+        raise BadRequestError(msg, details={
+            "error": msg, "code": "image_ref_rejected", "image_ref": str(ref)})
+
+
 def build_and_register_node(
     db: Session, *, request: Dict[str, Any], current_user: "models.User",  # noqa: F821
 ) -> "_BuildSpecCreateResponse":
@@ -116,6 +135,7 @@ def build_and_register_node(
     )
     from node_builder.build_dag.submit import (
         assert_build_farm_available,
+        assert_node_build_ai_ready,
         assert_wizard_llm_configured,
         create_build_workflow,
     )
@@ -155,6 +175,7 @@ def build_and_register_node(
     )
     image_mode = inputs_only and is_image_mode_submission(request)
     include_generate_phase = inputs_only and not image_mode
+    needs_ai_models = include_generate_phase
 
     if inputs_only:
         # Must have at least one input source the LLM can work from.
@@ -196,6 +217,14 @@ def build_and_register_node(
                     "received_keys": sorted(request.keys()),
                 },
             )
+
+        # NB-PREFLIGHT-SERVER-GATE: the wizard's client-side /check-image-ref is
+        # advisory; enforce the same definite-"no" here so a ref the registry
+        # rejects (unknown repo, model-hub path, malformed) is a 400 at submit
+        # instead of a 202 that dies at build. Unverifiable refs (private,
+        # offline, unlisted registry) still proceed.
+        if image_mode:
+            _assert_image_ref_resolves(request.get("wrap_base_image"))
 
         # Name-uniqueness gate. POST /node_definitions/ has create-or-
         # update semantics (the register_node stage + deferred-approval
@@ -333,6 +362,9 @@ def build_and_register_node(
             # deterministic extractor already populated all three
             # artifacts on the spec.
             include_generate_phase = False
+            # The test-and-repair loop still needs the wizard/repair models
+            # for script/git/dockerfile builds (image builds never do).
+            needs_ai_models = not image_mode
             logger.info(
                 "build-and-register-node: %s-mode BuildPlan extracted "
                 "(confidence=%.2f tier=%s repo_docs=%s)",
@@ -420,6 +452,10 @@ def build_and_register_node(
     if include_generate_phase:
         assert_build_farm_available(needs_containerizer=True)
         assert_wizard_llm_configured()
+    if needs_ai_models:
+        # Wizard AND repair slots: 409 at submit instead of 202 + a hang
+        # (NB-UNBOUND-SLOT-409). Runs before any BuildSpec row is written.
+        assert_node_build_ai_ready(db, current_user.tenant_id)
 
     # sz-tcp.5b — carry the wizard's explicit tiered pricing onto the spec so
     # it persists in build_specs.spec_json and the register stage can write

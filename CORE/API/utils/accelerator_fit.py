@@ -28,7 +28,7 @@ from __future__ import annotations
 import logging
 import os
 import re
-from typing import Dict, List, Mapping, Optional
+from typing import Dict, List, Mapping, Optional, Tuple
 
 logging.getLogger(__name__)
 logger = logging.getLogger(__name__)
@@ -215,6 +215,35 @@ def _exclusive_assignments(db, stack_ids: List[int]) -> Dict[int, dict]:
             if str(a.get("mode") or "shared").strip().lower() == "exclusive"}
 
 
+def _latest_placements(db, stack_ids: List[int]) -> Dict[int, dict]:
+    """{stack_id: gpu_assignment} for each stack's latest placement, ANY mode.
+
+    FIX-NO-CROSS-TENANT-GPU-SHARING-113 sibling of :func:`_exclusive_assignments`
+    (which answers only "is it exclusive"): the foreign-tenant charge needs the
+    cards a stack sits on even when its placement is ``shared`` — a shared
+    placement still means that card belongs to that tenant, and another tenant
+    may not join it. Same one-query shape, same fail-open on a ledger gap.
+    """
+    if not stack_ids:
+        return {}
+    try:
+        import models
+        from sqlalchemy import func
+        Q = models.ApiTaskQueue
+        A = models.ApiTaskStatus
+        rows = (db.query(Q.task_payload["stack_id"].as_integer(), Q.task_payload)
+                .filter(Q.task_payload["stack_id"].as_integer().in_(list(stack_ids)),
+                        Q.task_payload["stack_op"].as_string().in_(["deploy", "migrate"]),
+                        Q.status.in_([A["ASSIGNED"], A["CLAIMED"], A["RUNNING"],
+                                      A["COMPLETED"]]),
+                        func.jsonb_exists(Q.task_payload, "gpu_assignment"))
+                .order_by(Q.id.desc()).all())
+    except Exception as e:  # noqa: BLE001 — a ledger gap must never wedge placement
+        logger.warning("accelerator_fit: placement read skipped: %s", e)
+        return {}
+    return _latest_assignments_from_rows(rows)
+
+
 def _whole_card_demand(assignment: dict, fallback: dict) -> dict:
     """An exclusive assignment as a demand: one entry per pinned card's FULL size.
 
@@ -250,11 +279,21 @@ def _whole_card_demand(assignment: dict, fallback: dict) -> dict:
     return out or fallback
 
 
-def committed_demands(db, worker_name: str, exclude_stack_id=None) -> List[dict]:
+def committed_demands(db, worker_name: str, exclude_stack_id=None,
+                      tenant_id=None) -> List[dict]:
     """Aggregate demands of stacks already placed on this worker.
 
     `exclude_stack_id` lets a stack be re-evaluated for its own move without
     counting itself as competing for the card it is about to leave.
+
+    ``tenant_id`` (FIX-NO-CROSS-TENANT-GPU-SHARING-113, owner 12-01 HARD: one
+    card is never shared by two of them in any mode): when the asking tenant is given,
+    a stack owned by ANOTHER tenant charges the WHOLE card(s) it sits on
+    instead of its packing demand — the leftover on a foreign tenant's card
+    is not capacity this tenant may use, and charging it as a total is
+    exactly how the totals path advertised room on a card another tenant
+    already held. A foreign stack with no readable placement falls back to
+    its declared demand (still charged, just not whole-card); never raises.
     """
     import models
     from routers.persistent_stacks import _aggregate_accelerator_demand
@@ -274,6 +313,13 @@ def committed_demands(db, worker_name: str, exclude_stack_id=None) -> List[dict]
     # filter above already dropped stopped/failed/torn_down stacks, so a
     # stopped stack's stale completed-task assignment is never consulted).
     placements = _exclusive_assignments(db, [s.id for s in rows if s.id is not None])
+    # FIX-NO-CROSS-TENANT-GPU-SHARING-113 — the foreign-tenant read: latest
+    # placement of EVERY active stack on this worker (ANY mode), so a stack
+    # belonging to another tenant can be charged as whole cards below. One
+    # extra query, only when a tenant is asking.
+    foreign_placements: Dict[int, dict] = (
+        _latest_placements(db, [s.id for s in rows if s.id is not None])
+        if tenant_id is not None else {})
     out = []
     for s in rows:
         d = _aggregate_accelerator_demand(s.accelerator_requirements or {})
@@ -288,6 +334,15 @@ def committed_demands(db, worker_name: str, exclude_stack_id=None) -> List[dict]
             # the declared/measured demand with one entry per pinned card's
             # full size (shared placements keep the packing demand above).
             d = _whole_card_demand(a, d)
+        elif (tenant_id is not None
+                and getattr(s, "tenant_id", None) is not None
+                and s.tenant_id != tenant_id):
+            # Another tenant's stack: its card(s) are OFF LIMITS to this
+            # tenant outright, shared placement included — charge the whole
+            # card(s), never the packing leftover.
+            fa = foreign_placements.get(s.id)
+            if fa:
+                d = _whole_card_demand(fa, d)
         out.append(d)
     return out
 
@@ -356,12 +411,20 @@ def _usable(devices: Dict[str, List[float]]) -> Dict[str, List[float]]:
     return {k: [v for v in vals if v >= _MIN_USABLE_GB] for k, vals in devices.items()}
 
 
-def available_devices(db, worker, exclude_stack_id=None) -> Dict[str, List[float]]:
-    """Declared capacity minus what stacks already on this worker are holding."""
+def available_devices(db, worker, exclude_stack_id=None,
+                      tenant_id=None) -> Dict[str, List[float]]:
+    """Declared capacity minus what stacks already on this worker are holding.
+
+    ``tenant_id`` (FIX-NO-CROSS-TENANT-GPU-SHARING-113): when the asking
+    tenant is known, another tenant's stacks charge their WHOLE cards, so
+    room left on a foreign card is never advertised as this tenant's
+    capacity (see :func:`committed_demands`).
+    """
     devices = device_map(db, worker)
     if not devices:
         return devices
-    for d in committed_demands(db, worker.worker_name, exclude_stack_id):
+    for d in committed_demands(db, worker.worker_name, exclude_stack_id,
+                               tenant_id=tenant_id):
         devices = _consume(devices, d)
     return _usable(devices)
 
@@ -417,11 +480,19 @@ def satisfies(devices: Dict[str, List[float]], demand: dict) -> bool:
     return True
 
 
-def worker_can_host(db, worker, demand: dict, exclude_stack_id: Optional[int] = None) -> bool:
-    """Full check: does this worker have room for `demand` right now?"""
+def worker_can_host(db, worker, demand: dict, exclude_stack_id: Optional[int] = None,
+                    tenant_id=None) -> bool:
+    """Full check: does this worker have room for `demand` right now?
+
+    ``tenant_id`` (FIX-NO-CROSS-TENANT-GPU-SHARING-113): pass the tenant the
+    work belongs to and a card another tenant already holds is not counted as
+    room at all, so the mover (rebalancer / host-pin / wake) never proposes a
+    host the claim-time planner will then refuse.
+    """
     if not demand:
         return True
-    return satisfies(available_devices(db, worker, exclude_stack_id), demand)
+    return satisfies(available_devices(db, worker, exclude_stack_id,
+                                       tenant_id=tenant_id), demand)
 
 
 def capacity_report(db, worker) -> dict:
@@ -597,16 +668,133 @@ def _gb(v: float) -> str:
     return f"{v:.0f} GB" if abs(v - round(v)) < 0.05 else f"{v:.1f} GB"
 
 
+def _card_share_demand(per_service: dict) -> Dict[str, List[Tuple[float, int]]]:
+    """Per-service accelerator declarations as per-CARD shares: {kind: [(need, count)]}.
+
+    12-02.DEPLOY-FAILFAST-SHARES-CARD (Tim's gpu1/Dorothy models deploy hit the
+    disagreement): the deploy-time fail-fast used `_aggregate_accelerator_demand`,
+    which gives every service its OWN card slot, so a two-service stack each
+    declaring `count: 1, min_vram_gb: 20` demanded TWO cards and refused a one-card
+    worker with "Needs 2 NVIDIA (CUDA) GPUs; this system has 1" — while the claim-time
+    planner (`gpu_reservation.plan_service_gpu_assignments`) places services one at
+    a time and folds each pick into the in-use ledger, so both services land ON the
+    one card
+    (48 GB, each vLLM at --gpu-memory-utilization 0.42). Two implementations of
+    "can this worker run this" is exactly the bug factory this module exists to
+    prevent, so the fail-fast now answers with the PLANNER's arithmetic: services of
+    the same kind may share one physical card when their summed need fits it.
+
+    Returns one entry per SERVICE (a `count: N` declaration expands to N entries,
+    each entry needing its own card) grouped by kind, so the card-count rule stays
+    for what it was: a service that asks for several cards still asks for several
+    CARDS, and a declaration with no `min_vram_gb` shares nothing — it keeps the
+    domination rule, because there is no size to sum.
+
+    The per-service shape is what `accelerator_requirements` always holds
+    (`_parse_accelerator_requirements` of the compose), which is why this reads
+    `required`/`min_vram_gb`/`count`/`kind` per entry rather than the aggregated
+    vector. A malformed entry is skipped, never raised: a bad declaration must not
+    invent a refusal.
+    """
+    out: Dict[str, List[Tuple[float, int]]] = {}
+    for spec in (per_service or {}).values():
+        if not isinstance(spec, Mapping) or not spec.get("required", True):
+            continue
+        vram = spec.get("min_vram_gb")
+        if vram is None:
+            continue
+        try:
+            need = float(vram)
+        except (TypeError, ValueError):
+            continue
+        try:
+            count = max(1, int(spec.get("count") or 1))
+        except (TypeError, ValueError):
+            count = 1
+        out.setdefault((str(spec["kind"]).strip().lower()
+                        if spec.get("kind") else ""), []).append((need, count))
+    return out
+
+
+def _planner_gap(cards: List[float], shares: List[Tuple[float, int]]) -> Optional[float]:
+    """The planner's own packing rule over one kind: the first need that cannot be
+    placed, or None when every service can.
+
+    `cards` are the worker's card sizes (GB) for that kind; `shares` is
+    :func:`_card_share_demand`'s per-kind list, in declaration order — the order
+    `gpu_reservation.plan_service_gpu_assignments` places services in, folding each
+    pick into the in-use ledger before the next service is placed.
+
+    This restates `pick_cards` so the deploy-time fail-fast and the claim-time
+    planner answer the SAME question (the bug factory this module exists to
+    prevent): a multi-card service takes `count` EMPTY cards (mode exclusive); a
+    single-card service joins the non-empty joinable card with the least leftover,
+    else the smallest empty card — which becomes EXCLUSIVE when its leftover
+    cannot host another service of that size, so a 30 GB service on a 48 GB card
+    pins it and a second 30 GB service is refused, while two 20 GB services share
+    it (28 GB left >= 20). Same-tenant only: cross-tenant refusal lives in
+    `gpu_reservation._card_joinable` / the whole-card charge in
+    :func:`committed_demands`, which this never touches.
+    """
+    state = [[float(total), 0.0, False] for total in cards]  # [total, used, exclusive]
+    for need, count in shares:
+        need = float(need)
+        if count > 1:
+            # pick_cards multi-card rule: `count` EMPTY cards, each big enough.
+            empties = [i for i, st in enumerate(state)
+                       if st[1] <= 0 and st[0] + _VRAM_SLACK_GB >= need]
+            if len(empties) < count:
+                return need
+            for i in sorted(empties, key=lambda j: state[j][0])[:count]:
+                state[i][1] = need
+                state[i][2] = True
+            continue
+        best = None
+        for i, st in enumerate(state):
+            if st[2] or st[1] <= 0:
+                continue  # exclusive cards are not joinable; empties come below
+            free = st[0] - st[1] + _VRAM_SLACK_GB
+            if free >= need:
+                leftover = free - need
+                if best is None or leftover < best[1]:
+                    best = (i, leftover)
+        if best is not None:
+            state[best[0]][1] += need
+            continue
+        placed = False
+        for i in sorted((j for j, st in enumerate(state)
+                         if st[1] <= 0 and st[0] + _VRAM_SLACK_GB >= need),
+                        key=lambda j: state[j][0]):
+            state[i][1] = need
+            if state[i][0] - need < need:
+                state[i][2] = True  # leftover cannot host another service: pinned
+            placed = True
+            break
+        if not placed:
+            return need
+    return None
+
+
 def hardware_gap(devices: Optional[Dict[str, List[Optional[float]]]], demand: dict,
-                 dead: Optional[Dict[str, str]] = None) -> Optional[str]:
+                 dead: Optional[Dict[str, str]] = None,
+                 per_service: Optional[dict] = None) -> Optional[str]:
     """Why this hardware can never host `demand`, or None if it might.
 
     `dead` is installed_devices' {kind: why} for quarantined kinds, so a card
     that exists but cannot be used is named as such rather than as missing.
     Pure, so the reason text is testable without a database.
+
+    `per_service` (12-02.DEPLOY-FAILFAST-SHARES-CARD) is the stack's per-service
+    declaration (`_card_share_demand`'s input). When given, the card-count half of
+    the check follows the planner's card SHARING — same-kind services whose summed
+    need fits one card need one card — instead of one slot per service; the size
+    half is unchanged, and a service asking for `count: N` still needs N cards.
+    Without it (a raw aggregated vector from a caller that has no compose) today's
+    domination rule answers exactly as before.
     """
     if not demand or devices is None:
         return None
+    shares = _card_share_demand(per_service) if per_service is not None else {}
     for kind, reqs in demand.items():
         key = (kind or "").strip().lower()
         label = _KIND_LABELS.get(key, key.upper())
@@ -618,13 +806,33 @@ def hardware_gap(devices: Optional[Dict[str, List[Optional[float]]]], demand: di
             if why:
                 return f"The {gpu} on this system is out of service ({why})"
             return f"No {gpu} on this system"
-        if len(have) < len(need):
-            return (f"Needs {len(need)} {gpu}s; this system has {len(have)}")
         if any(v is None for v in have):
             continue  # present but unsized — cannot prove it is too small
         sized = sorted(have, reverse=True)
+        if key in shares:
+            # The planner's question, asked with this worker's real card sizes.
+            failed = _planner_gap(sized, shares[key])
+            if failed is None:
+                continue
+            need_gb = failed
+            if sized[0] + _VRAM_SLACK_GB < need_gb:
+                if len(need) == 1:
+                    return (f"Needs a {gpu} with {_gb(need_gb)}; the largest here "
+                            f"has {_gb(sized[0])}")
+            want = sum(1 for n, c in shares[key]
+                       for _ in range(c) if float(n) >= need_gb)
+            big_enough = sum(1 for v in sized if v + _VRAM_SLACK_GB >= need_gb)
+            if want > big_enough:
+                return (f"Needs {want} {gpu}s with {_gb(need_gb)} each; "
+                        f"this system has {big_enough}")
+            # Every card is big enough for one service but cannot hold them all.
+            total_need = sum(float(n) * c for n, c in shares[key])
+            return (f"Needs {_gb(total_need)} of {gpu} room in total; "
+                    f"this system has {_gb(sum(sized))}")
         # Domination, as in _aggregate_accelerator_demand: the i-th largest card
         # must hold the i-th largest demand, since a model loads into one card.
+        if len(have) < len(need):
+            return (f"Needs {len(need)} {gpu}s; this system has {len(have)}")
         for i, req in enumerate(need):
             if sized[i] + _VRAM_SLACK_GB < req:
                 if len(need) == 1:
@@ -643,7 +851,8 @@ def hardware_ineligible(db, stack, workers, device_cache: Optional[dict] = None)
     evaluate every stack against every worker without re-querying per pair.
     """
     from routers.persistent_stacks import _aggregate_accelerator_demand
-    demand = _aggregate_accelerator_demand(getattr(stack, "accelerator_requirements", None) or {})
+    per_service = getattr(stack, "accelerator_requirements", None) or {}
+    demand = _aggregate_accelerator_demand(per_service)
     if not demand:
         return {}
     out = {}
@@ -654,7 +863,7 @@ def hardware_ineligible(db, stack, workers, device_cache: Optional[dict] = None)
             devices, dead = device_cache[w.worker_name]
         else:
             devices, dead = installed_devices(db, w)
-        reason = hardware_gap(devices, demand, dead)
+        reason = hardware_gap(devices, demand, dead, per_service)
         if reason:
             out[w.worker_name] = reason
     return out

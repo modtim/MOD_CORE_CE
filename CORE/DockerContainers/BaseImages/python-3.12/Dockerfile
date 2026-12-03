@@ -9,7 +9,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 RUN set -eux; \
     apt-get update; \
     apt-get -y --no-install-recommends upgrade; \
-    apt-get -y --no-install-recommends install ca-certificates tini; \
+    apt-get -y --no-install-recommends install ca-certificates git tini; \
     apt-get clean; \
     rm -rf /var/lib/apt/lists/*; \
     pip install --upgrade pip wheel setuptools; \

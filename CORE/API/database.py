@@ -2527,6 +2527,18 @@ def _migrate_schema_impl(engine):
         )""",
     ])
 
+    # Self-heal: a strategy row persisted with the shipped placeholder registry
+    # host (registry.example.com) can never pull, which failed the benchmark and
+    # quarantined the accelerator queue (12-02 GPU-PROFILE-QUARANTINE-DEADLOCK).
+    # Rewrite such refs onto platform_image(); a no-op once clean.
+    try:
+        from sqlalchemy.orm import Session as _HealSession
+        from crud.accelerator_cud import heal_placeholder_strategy_image_refs
+        with _HealSession(bind=engine) as _heal_db:
+            heal_placeholder_strategy_image_refs(_heal_db)
+    except Exception as _heal_err:  # noqa: BLE001 - never block startup
+        logger.warning("benchmark strategy placeholder self-heal failed: %s", _heal_err)
+
     # Soft-delete column on users. ISO 27001 / GDPR compliance: hard-delete
     # would break every FK referencing the user in audit_events / ledgers /
     # workflow_runs / etc. Keep the row, null-flag `deleted_at`, scrub PII

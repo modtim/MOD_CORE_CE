@@ -40,7 +40,7 @@ from sqlalchemy.orm import Session
 
 from crud import cogs_shared as shared_crud
 from utils.minio_client import get_tenant_bucket_name
-from utils.registries import platform_registry
+from utils.registries import platform_image
 
 logger = logging.getLogger(__name__)
 
@@ -490,7 +490,6 @@ def dispatch_pointcloud_preview_task(db, cog_id, content_hash, file_extension, t
     `crud.cogs_shared.get_cog_by_id`."""
     from models import ApiTaskQueue, ApiTaskStatus
 
-    registry = platform_registry()
     service_api_key = os.getenv("PLATFORM_SERVICE_API_KEY", "")
     bucket = get_tenant_bucket_name(tenant_id, db)
     ext = file_extension.lower().lstrip('.')
@@ -515,7 +514,7 @@ def dispatch_pointcloud_preview_task(db, cog_id, content_hash, file_extension, t
         priority=5,
         task_payload={
             "node_kind": "pointcloud_preview",
-            "processing_image": f"{registry}/modtim/pointcloud-preview:latest",
+            "processing_image": platform_image("pointcloud-preview:latest"),
             "source_file_location": content_hash,
             "minio_bucket": bucket,
             "gpu_required": False,
@@ -559,7 +558,6 @@ def dispatch_sldprt_conversion_task(db, cog_id, content_hash, tenant_id, user_id
     `crud.cogs_shared.get_cog_by_id`."""
     from models import ApiTaskQueue, ApiTaskStatus
 
-    registry = platform_registry()
     service_api_key = os.getenv("PLATFORM_SERVICE_API_KEY", "")
     bucket = get_tenant_bucket_name(tenant_id, db)
 
@@ -585,7 +583,7 @@ def dispatch_sldprt_conversion_task(db, cog_id, content_hash, tenant_id, user_id
         priority=5,
         task_payload={
             "node_kind": "sldprt_convert",
-            "processing_image": f"{registry}/modtim/sldprt-converter:latest",
+            "processing_image": platform_image("sldprt-converter:latest"),
             "source_file_location": content_hash,
             "minio_bucket": bucket,
             "gpu_required": False,

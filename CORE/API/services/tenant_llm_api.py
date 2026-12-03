@@ -59,6 +59,17 @@ _BACKEND_TIMEOUT_S = 180.0
 _request_tenant_id: "contextvars.ContextVar[Optional[int]]" = (
     contextvars.ContextVar("fx151_p4b_tenant_llm_tenant_id", default=None))
 
+#: BUILD-MODEL-ENDPOINT-AUTH-113 — the bearer key the NEXT backend call must
+#: carry, or None when the serving stack does not opt in (`x-mod.model_auth`)
+#: or has no key yet. Set by the entry points and read by the `_http_post`
+#: seam, exactly like the tenant id above: the seam's signature is a TEST
+#: CONTRACT (`(url, json, stream)`, patched by ~10 test files), so the key
+#: cannot become a new parameter. Context-local, so two concurrent calls for
+#: different tenants never share a key. The value is NEVER logged, never
+#: returned by a route, never written to a DB row.
+_request_model_key: "contextvars.ContextVar[Optional[str]]" = (
+    contextvars.ContextVar("model_endpoint_auth_key", default=None))
+
 
 def get_tenant(db: Session, tenant_id: int) -> Optional[models.Tenant]:
     """The tenant row (used for the entitlement check). Routers stay free of
@@ -254,10 +265,15 @@ def _resolve_model(db: Session, tenant_id: int,
 def _record_usage(db: Session, *, tenant_id: int, user_id: Optional[int],
                   app_id: Optional[int], model: str,
                   usage: Optional[Dict[str, Any]], latency_ms: int,
-                  status: str) -> None:
+                  status: str,
+                  api_key_id: Optional[int] = None) -> None:
     """Best-effort metering row (PAID seam only). METADATA ONLY — never
     prompt/completion text. Swallows its own errors: losing a usage row is a
-    reporting gap, not an outage; it must never fail a successful call."""
+    reporting gap, not an outage; it must never fail a successful call.
+
+    BUILD-LLM-CHAT-RECORDING-113: `api_key_id` is the id of the key that made
+    the call (id only, never key material), so the metering row answers WHICH
+    credential was used — the same attribution the conversation row carries."""
     try:
         u = usage or {}
         pt = u.get("prompt_tokens", 0) or 0
@@ -266,6 +282,7 @@ def _record_usage(db: Session, *, tenant_id: int, user_id: Optional[int],
             tenant_id=tenant_id,
             app_id=app_id,
             user_id=user_id,
+            api_key_id=api_key_id,
             model=model,
             prompt_tokens=int(pt),
             completion_tokens=int(ct),
@@ -280,6 +297,98 @@ def _record_usage(db: Session, *, tenant_id: int, user_id: Optional[int],
             db.rollback()
         except Exception:  # noqa: BLE001
             pass
+
+
+def _stack_id_for(db: Session, tenant_id: int, model: str) -> Optional[int]:
+    """Which of the CALLER's stacks served this call (BUILD-LLM-CHAT-RECORDING-113).
+
+    Same tenant-scoped lookup `_resolve_model` used, so the recorded row names
+    the tenant's own stack and can never point at another tenant's. Best-effort:
+    a failure here records NULL rather than losing the conversation.
+    """
+    try:
+        st = _serving_stack(db, tenant_id, model)
+        return int(st.id) if st is not None and st.id is not None else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _record_conversation(db: Session, *, tenant_id: int,
+                         user_id: Optional[int], app_id: Optional[int],
+                         api_key_id: Optional[int], request_id: Optional[str],
+                         model: str, endpoint: str, stream: bool,
+                         body: dict, response: Any,
+                         usage: Optional[Dict[str, Any]], latency_ms: int,
+                         status: str,
+                         error: Optional[Dict[str, Any]] = None) -> Optional[int]:
+    """BUILD-LLM-CHAT-RECORDING-113 (owner Tim 12-02: "all data going through
+    MOD MUST be logged. PERIOD") — the conversation row, written on the same
+    path as `_record_usage` but ALWAYS: unlike metering, this write is NOT
+    gated by the `usage_metering` capability, has no per-tenant opt-out and
+    is never default-off. CE writes it too.
+
+    Best-effort like `_record_usage`: it swallows its own errors and the
+    recording service counts each failure loudly
+    (`conversation_recording.record_failures()`), so a broken log can never
+    break a model call — and a silent break can never hide.
+    """
+    from services import conversation_recording as _cr
+    _conv_recorded.set(True)
+    return _cr.record_call(
+        db, tenant_id=tenant_id, user_id=user_id, app_id=app_id,
+        api_key_id=api_key_id, request_id=request_id, model=model,
+        stack_id=_stack_id_for(db, tenant_id, model),
+        endpoint=endpoint, stream=stream, body=body, response=response,
+        usage=usage, latency_ms=latency_ms, status=status, error=error)
+
+
+# True once ANY conversation row has been attempted for the current call, so a
+# wrapper that catches an HTTPException knows whether the call is already on
+# record (a backend failure records itself) or was rejected BEFORE the backend
+# (404 / 413 / 429 / model-auth 503 / wake 503) and still needs its row.
+_conv_recorded: "contextvars.ContextVar[bool]" = contextvars.ContextVar(
+    "llm_conv_recorded", default=False)
+
+# Longest single un-terminated SSE line kept while waiting for its newline.
+_SSE_LINE_MAX = 1 << 20
+
+_REJECT_CLASS = {
+    404: "model_not_found", 413: "request_too_large",
+    422: "invalid_request", 429: "rate_or_quota_limited",
+    503: "model_unavailable",
+}
+
+
+def _reject_error(exc: HTTPException) -> Dict[str, Any]:
+    """{"class","http_status"[, "detail"]} for a call refused before the backend."""
+    out: Dict[str, Any] = {
+        "class": _REJECT_CLASS.get(exc.status_code, f"http_{exc.status_code}"),
+        "http_status": exc.status_code}
+    d = exc.detail
+    if isinstance(d, dict):
+        d = d.get("error") or d.get("code")
+    if isinstance(d, str):
+        out["detail"] = d[:200]
+    return out
+
+
+def _record_rejected(db: Session, *, tenant_id: int, user_id: Optional[int],
+                     app_id: Optional[int], api_key_id: Optional[int],
+                     request_id: Optional[str], body: dict, endpoint: str,
+                     stream: bool, exc: HTTPException) -> None:
+    """m8 — "ALL data through MOD MUST be logged": a call refused before it
+    reached the backend still leaves a row (status=rejected + error class)."""
+    if _conv_recorded.get():
+        return
+    try:
+        _record_conversation(
+            db, tenant_id=tenant_id, user_id=user_id, app_id=app_id,
+            api_key_id=api_key_id, request_id=request_id,
+            model=str((body or {}).get("model") or ""), endpoint=endpoint,
+            stream=stream, body=body or {}, response=None, usage=None,
+            latency_ms=0, status="rejected", error=_reject_error(exc))
+    except Exception as e:  # noqa: BLE001 — never mask the real HTTP error
+        logger.warning("tenant_llm_api: rejected-call record failed: %s", e)
 
 
 def _precheck(db: Session, *, tenant_id: int, tenant, body: dict) -> Dict[str, Any]:
@@ -326,8 +435,8 @@ def _precheck(db: Session, *, tenant_id: int, tenant, body: dict) -> Dict[str, A
 # The backend call — passthrough to the stack's OpenAI-compatible endpoint.
 # ---------------------------------------------------------------------------
 
-def _backend_url(base_url: str) -> str:
-    return f"{base_url.rstrip('/')}/v1/chat/completions"
+def _backend_url(base_url: str, path: str = "/v1/chat/completions") -> str:
+    return f"{base_url.rstrip('/')}{path}"
 
 
 def _node_name_from_url(base_url: str) -> str:
@@ -383,12 +492,26 @@ def _http_post(url: str, body: dict, stream: bool = False):
     entry points below rather than as a new parameter.
     """
     from utils import egress_policy, safe_http
+    # BUILD-MODEL-ENDPOINT-AUTH-113 — a stack that opted in (`x-mod.model_auth`)
+    # REQUIRES the key: the proxy sends `Authorization: Bearer <key>` on BOTH
+    # the non-stream and the stream call, on the internal (mesh/loopback) path
+    # and the SSRF-guarded external path alike. The key travels in the context
+    # var above (the seam's `(url, json, stream)` signature is a test contract),
+    # is read ONLY from the caller's own tenant's stack row, and is never
+    # logged, never echoed, never persisted — same posture as the audit rows
+    # below, which record bytes/provider only.
+    _key = _request_model_key.get()
+    _hdr = {"Authorization": f"Bearer {_key}"} if _key else None
     if egress_policy.url_is_external(url):
         return safe_http.post(url, json=body, stream=stream,
                               tenant_id=_request_tenant_id.get(),
                               _ssrf_connect_timeout=_BACKEND_TIMEOUT_S,
-                              _ssrf_read_timeout=_BACKEND_TIMEOUT_S)
+                              _ssrf_read_timeout=_BACKEND_TIMEOUT_S,
+                              **({"headers": _hdr} if _hdr else {}))
     import requests
+    if _hdr:
+        return requests.post(url, json=body, timeout=_BACKEND_TIMEOUT_S,
+                             stream=stream, headers=_hdr)
     return requests.post(url, json=body, timeout=_BACKEND_TIMEOUT_S,
                          stream=stream)
 
@@ -534,6 +657,46 @@ def _serving_stack(db: Session, tenant_id: int, model: str):
     return None
 
 
+def _model_key_for(db: Session, tenant_id: int, model: str):
+    """BUILD-MODEL-ENDPOINT-AUTH-113 — (declared, key) for the CALLER's own stack
+    that serves `model`.
+
+    `declared` is True when that stack opts in (`x-mod.model_auth: true` on any
+    of its services); `key` is its vault value. Tenant-pinned: the stack row
+    comes from `list_stacks_by_tenant(db, tenant_id)` — the SAME tenant-scoped
+    lookup `_resolve_model` used to pick the base URL — so another tenant's key
+    can never be read or sent here. Returns (False, None) for a stack that does
+    not opt in: the call is byte-identical to today's.
+    """
+    from crud.persistent_stacks_domain import list_stacks_by_tenant
+    from services import model_endpoint_auth as _mae
+    for st in list_stacks_by_tenant(db, tenant_id):
+        if model not in _stack_served_models(st):
+            continue
+        if not _mae.model_auth_declared(st.compose_spec):
+            return False, None
+        return True, _mae.read_model_auth_key(st)
+    return False, None
+
+
+def _model_auth_or_503(db: Session, tenant_id: int, model: str) -> Optional[str]:
+    """The bearer key for this call, or None when the stack needs none.
+
+    A stack that declares `x-mod.model_auth` but whose key cannot be read is a
+    CAPACITY/CONFIG gap, not a caller error: 503 with the same `model_waking`
+    shape the wake path already uses (the caller retries after the deploy that
+    provisions the key), never a silent unauthenticated dial — that is the hole
+    this workstream exists to close.
+    """
+    declared, key = _model_key_for(db, tenant_id, model)
+    if declared and not key:
+        raise HTTPException(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=_down_detail(model, None),
+            headers=_wake_headers(db, tenant_id, "60"))
+    return key
+
+
 def _wake_headers(db: Session, tenant_id: int, retry_after: str) -> Dict[str, str]:
     """Headers for a `model_waking` 503 (30.6.7 c7-a4, Lead 10-27).
 
@@ -655,11 +818,73 @@ def _wake_or_503(db: Session, *, tenant_id: int,
             _wake_waiters -= 1
 
 
+def _reset_request_context(key_token, tenant_token) -> None:
+    """F-2: reset BOTH request-scoped context vars even on an early exit
+    (404/422/503 before the old `.set()` line). Use the token returned by
+    `.set()`, exactly like `pin_run_task_tenant` does for the tenant pin."""
+    try:
+        if key_token is not None:
+            _request_model_key.reset(key_token)
+    finally:
+        if tenant_token is not None:
+            _request_tenant_id.reset(tenant_token)
+
+
 def chat_completion(db: Session, *, tenant_id: int, user_id: Optional[int],
-                    app_id: Optional[int], tenant, body: dict) -> dict:
+                    app_id: Optional[int], tenant, body: dict,
+                    api_key_id: Optional[int] = None,
+                    request_id: Optional[str] = None) -> dict:
     """Non-streaming chat completion (CE). Returns the backend's OpenAI
     response dict (choices + usage). Unknown model -> 404 (lists available);
-    known-but-down model -> 503 (names the model)."""
+    known-but-down model -> 503 (names the model).
+
+    BUILD-LLM-CHAT-RECORDING-113: `api_key_id` / `request_id` are the caller's
+    attribution (the verified key row id and the x-request-id), passed down by
+    the route — never re-derived from headers here."""
+    _key_token = _request_model_key.set(None)
+    _tenant_token = _request_tenant_id.set(tenant_id)
+    _conv_recorded.set(False)
+    try:
+        return _chat_completion_inner(db, tenant_id=tenant_id, user_id=user_id,
+                                      app_id=app_id, tenant=tenant, body=body,
+                                      api_key_id=api_key_id, request_id=request_id)
+    except HTTPException as _e:
+        _record_rejected(db, tenant_id=tenant_id, user_id=user_id,
+                         app_id=app_id, api_key_id=api_key_id,
+                         request_id=request_id, body=body, endpoint="chat",
+                         stream=False, exc=_e)
+        raise
+    finally:
+        _reset_request_context(_key_token, _tenant_token)
+
+
+def _json_or_record(db: Session, resp, *, tenant_id: int,
+                    user_id: Optional[int], app_id: Optional[int],
+                    api_key_id: Optional[int], request_id: Optional[str],
+                    model: str, endpoint: str, body: dict, latency: int):
+    """`resp.json()` for a backend 200. A body that is not JSON is a 502 to the
+    caller AND a recorded failure row (error class non_json_response) — it used
+    to escape as an unhandled error with nothing on record."""
+    try:
+        return resp.json()
+    except ValueError:
+        _record_conversation(
+            db, tenant_id=tenant_id, user_id=user_id, app_id=app_id,
+            api_key_id=api_key_id, request_id=request_id, model=model,
+            endpoint=endpoint, stream=False, body=body, response=None,
+            usage=None, latency_ms=latency, status="failed",
+            error={"class": "non_json_response", "http_status": 502})
+        raise HTTPException(
+            status.HTTP_502_BAD_GATEWAY,
+            detail=f"Model backend returned a non-JSON response for "
+                   f"'{model}'.")
+
+
+def _chat_completion_inner(db: Session, *, tenant_id: int, user_id: Optional[int],
+                           app_id: Optional[int], tenant, body: dict,
+                           api_key_id: Optional[int] = None,
+                           request_id: Optional[str] = None) -> dict:
+    """Non-streaming chat, inner body (see the public wrapper above)."""
     model = body.get("model")
     if not model:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -678,6 +903,11 @@ def chat_completion(db: Session, *, tenant_id: int, user_id: Optional[int],
                                 model=model)
 
     _request_tenant_id.set(tenant_id)  # FX.151 p4b: this tenant's allowlist
+    # BUILD-MODEL-ENDPOINT-AUTH-113 — a stack that opted in REQUIRES the key:
+    # resolve it for THIS tenant's own stack before the call, and fail closed
+    # (never dial the model port unauthenticated) when the stack promised a key
+    # but it cannot be read.
+    _request_model_key.set(_model_auth_or_503(db, tenant_id, model))
     limits = _precheck(db, tenant_id=tenant_id, tenant=tenant, body=body)
     start = time.monotonic()
     try:
@@ -686,7 +916,15 @@ def chat_completion(db: Session, *, tenant_id: int, user_id: Optional[int],
         if limits.get("metered"):
             _record_usage(db, tenant_id=tenant_id, user_id=user_id,
                           app_id=app_id, model=model, usage=None,
-                          latency_ms=0, status="failed")
+                          latency_ms=0, status="failed",
+                          api_key_id=api_key_id)
+        # ALWAYS recorded (no capability gate): the request text + the failure.
+        _record_conversation(db, tenant_id=tenant_id, user_id=user_id,
+                             app_id=app_id, api_key_id=api_key_id,
+                             request_id=request_id, model=model,
+                             endpoint="chat", stream=False, body=body,
+                             response=None, usage=None, latency_ms=0,
+                             status="failed")
         raise internal_http_error(status.HTTP_503_SERVICE_UNAVAILABLE, "Model backend unavailable", e) from e
     latency = int((time.monotonic() - start) * 1000)
     try:
@@ -695,13 +933,23 @@ def chat_completion(db: Session, *, tenant_id: int, user_id: Optional[int],
             if limits.get("metered"):
                 _record_usage(db, tenant_id=tenant_id, user_id=user_id,
                               app_id=app_id, model=model, usage=None,
-                              latency_ms=latency, status="failed")
+                              latency_ms=latency, status="failed",
+                              api_key_id=api_key_id)
+            _record_conversation(db, tenant_id=tenant_id, user_id=user_id,
+                                 app_id=app_id, api_key_id=api_key_id,
+                                 request_id=request_id, model=model,
+                                 endpoint="chat", stream=False, body=body,
+                                 response=None, usage=None, latency_ms=latency,
+                                 status="failed")
             _audit_after_call(db, tenant_id, base_url, model, body, resp_bytes)
             raise HTTPException(
                 status.HTTP_502_BAD_GATEWAY,
                 detail=f"Model backend returned {resp.status_code} for "
                        f"'{model}'.")
-        data = resp.json()
+        data = _json_or_record(
+            db, resp, tenant_id=tenant_id, user_id=user_id, app_id=app_id,
+            api_key_id=api_key_id, request_id=request_id, model=model,
+            endpoint="chat", body=body, latency=latency)
         resp_bytes = int(resp.headers.get("content-length", 0) or 0)
         if not resp_bytes:
             resp_bytes = len(json.dumps(data).encode("utf-8")) if data else 0
@@ -710,18 +958,210 @@ def chat_completion(db: Session, *, tenant_id: int, user_id: Optional[int],
     if limits.get("metered"):
         _record_usage(db, tenant_id=tenant_id, user_id=user_id, app_id=app_id,
                       model=model, usage=data.get("usage"),
-                      latency_ms=latency, status="success")
+                      latency_ms=latency, status="success",
+                      api_key_id=api_key_id)
+    _record_conversation(db, tenant_id=tenant_id, user_id=user_id, app_id=app_id,
+                         api_key_id=api_key_id, request_id=request_id,
+                         model=model, endpoint="chat", stream=False, body=body,
+                         response=data, usage=data.get("usage"),
+                         latency_ms=latency, status="success")
     _audit_after_call(db, tenant_id, base_url, model, body, resp_bytes)
     return data
 
 
+def _json_proxy(db: Session, *, tenant_id: int, user_id: Optional[int],
+                app_id: Optional[int], tenant, body: dict, path: str,
+                list_response: bool = False,
+                api_key_id: Optional[int] = None,
+                request_id: Optional[str] = None):
+    """F-2 wrapper: reset both context vars on every exit, including an early
+    404/422/503 before the inner `.set()` line."""
+    _key_token = _request_model_key.set(None)
+    _tenant_token = _request_tenant_id.set(tenant_id)
+    _conv_recorded.set(False)
+    try:
+        return _json_proxy_inner(db, tenant_id=tenant_id, user_id=user_id,
+                                 app_id=app_id, tenant=tenant, body=body,
+                                 path=path, list_response=list_response,
+                                 api_key_id=api_key_id, request_id=request_id)
+    except HTTPException as _e:
+        _record_rejected(db, tenant_id=tenant_id, user_id=user_id,
+                         app_id=app_id, api_key_id=api_key_id,
+                         request_id=request_id, body=body,
+                         endpoint="rerank" if list_response else "embeddings",
+                         stream=False, exc=_e)
+        raise
+    finally:
+        _reset_request_context(_key_token, _tenant_token)
+
+
+def _json_proxy_inner(db: Session, *, tenant_id: int, user_id: Optional[int],
+                      app_id: Optional[int], tenant, body: dict, path: str,
+                      list_response: bool = False,
+                      api_key_id: Optional[int] = None,
+                      request_id: Optional[str] = None):
+    """Shared non-streaming pipeline behind `embeddings` and `rerank`: same as
+    `chat_completion` (tenant-pinned `_resolve_model`, wake, model_auth key
+    fail-closed 503, `_precheck` size/rate/quota, usage + audit hooks) against
+    the stack's own `path`. `list_response=True` is for a backend that answers
+    with a bare JSON list (TEI `/rerank`): it is returned as-is (no `usage` to
+    meter) and any other shape is a 502. No new caps."""
+    model = body.get("model")
+    if not model:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
+                            detail="model is required.")
+    base_url, _model_name, available = _resolve_model(db, tenant_id, model)
+    if base_url is None and model not in available:
+        raise HTTPException(
+            status.HTTP_404_NOT_FOUND,
+            detail={"error": "model not found", "model": model,
+                    "available_models": available})
+    if base_url is None:
+        base_url = _wake_or_503(db, tenant_id=tenant_id, user_id=user_id,
+                                model=model)
+    _request_tenant_id.set(tenant_id)
+    _request_model_key.set(_model_auth_or_503(db, tenant_id, model))
+    limits = _precheck(db, tenant_id=tenant_id, tenant=tenant, body=body)
+    # "embeddings" for /v1/embeddings, "rerank" for /rerank — the label the
+    # conversation row carries (BUILD-LLM-CHAT-RECORDING-113).
+    endpoint = "rerank" if list_response else "embeddings"
+    start = time.monotonic()
+    try:
+        resp = _http_post(_backend_url(base_url, path), body)
+    except Exception as e:  # noqa: BLE001
+        if limits.get("metered"):
+            _record_usage(db, tenant_id=tenant_id, user_id=user_id,
+                          app_id=app_id, model=model, usage=None,
+                          latency_ms=0, status="failed",
+                          api_key_id=api_key_id)
+        _record_conversation(db, tenant_id=tenant_id, user_id=user_id,
+                             app_id=app_id, api_key_id=api_key_id,
+                             request_id=request_id, model=model,
+                             endpoint=endpoint, stream=False, body=body,
+                             response=None, usage=None, latency_ms=0,
+                             status="failed")
+        raise internal_http_error(status.HTTP_503_SERVICE_UNAVAILABLE, "Model backend unavailable", e) from e
+    latency = int((time.monotonic() - start) * 1000)
+    try:
+        if resp.status_code >= 400:
+            resp_bytes = int(resp.headers.get("content-length", 0) or 0)
+            if limits.get("metered"):
+                _record_usage(db, tenant_id=tenant_id, user_id=user_id,
+                              app_id=app_id, model=model, usage=None,
+                              latency_ms=latency, status="failed",
+                              api_key_id=api_key_id)
+            _record_conversation(db, tenant_id=tenant_id, user_id=user_id,
+                                 app_id=app_id, api_key_id=api_key_id,
+                                 request_id=request_id, model=model,
+                                 endpoint=endpoint, stream=False, body=body,
+                                 response=None, usage=None, latency_ms=latency,
+                                 status="failed")
+            _audit_after_call(db, tenant_id, base_url, model, body, resp_bytes)
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY,
+                detail=f"Model backend returned {resp.status_code} for "
+                       f"'{model}'.")
+        data = _json_or_record(
+            db, resp, tenant_id=tenant_id, user_id=user_id, app_id=app_id,
+            api_key_id=api_key_id, request_id=request_id, model=model,
+            endpoint=endpoint, body=body, latency=latency)
+        if list_response and not isinstance(data, list):
+            raise HTTPException(
+                status.HTTP_502_BAD_GATEWAY,
+                detail=f"Model backend returned an unexpected response "
+                       f"shape for '{model}'.")
+        resp_bytes = int(resp.headers.get("content-length", 0) or 0)
+        if not resp_bytes:
+            resp_bytes = len(json.dumps(data).encode("utf-8")) if data else 0
+    finally:
+        resp.close()
+    if limits.get("metered"):
+        _record_usage(db, tenant_id=tenant_id, user_id=user_id, app_id=app_id,
+                      model=model, usage=(None if list_response else data.get("usage")),
+                      latency_ms=latency, status="success",
+                      api_key_id=api_key_id)
+    _record_conversation(db, tenant_id=tenant_id, user_id=user_id, app_id=app_id,
+                         api_key_id=api_key_id, request_id=request_id,
+                         model=model, endpoint=endpoint, stream=False, body=body,
+                         response=data,
+                         usage=(None if list_response else data.get("usage")),
+                         latency_ms=latency, status="success")
+    _audit_after_call(db, tenant_id, base_url, model, body, resp_bytes)
+    return data
+
+
+def embeddings(db: Session, *, tenant_id: int, user_id: Optional[int],
+               app_id: Optional[int], tenant, body: dict,
+               api_key_id: Optional[int] = None,
+               request_id: Optional[str] = None) -> dict:
+    """POST /v1/llm/embeddings (BUILD-STACKCALL-MODEL-AUTH-AND-EMBEDDINGS-113)
+    against the stack's `/v1/embeddings` (llama.cpp, vLLM, TEI).
+
+    BUILD-LLM-CHAT-RECORDING-113: the input text is recorded (size-capped) with
+    the vector counts/dimensions of the reply — never the float vectors."""
+    return _json_proxy(db, tenant_id=tenant_id, user_id=user_id,
+                       app_id=app_id, tenant=tenant, body=body,
+                       path="/v1/embeddings",
+                       api_key_id=api_key_id, request_id=request_id)
+
+
+def rerank(db: Session, *, tenant_id: int, user_id: Optional[int],
+           app_id: Optional[int], tenant, body: dict,
+           api_key_id: Optional[int] = None,
+           request_id: Optional[str] = None) -> list:
+    """POST /v1/llm/rerank (LLM-RERANK-ROUTE): TEI-style `/rerank` against the
+    tenant's own model stack. Same pipeline and limits as embeddings; the
+    backend's bare JSON list is returned unchanged.
+
+    BUILD-LLM-CHAT-RECORDING-113: the query + documents are recorded (size-capped)
+    with the ranked index/score list of the reply."""
+    return _json_proxy(db, tenant_id=tenant_id, user_id=user_id,
+                       app_id=app_id, tenant=tenant, body=body,
+                       path="/rerank", list_response=True,
+                       api_key_id=api_key_id, request_id=request_id)
+
+
 def chat_completion_stream(db: Session, *, tenant_id: int, user_id: Optional[int],
-                           app_id: Optional[int], tenant, body: dict):
+                           app_id: Optional[int], tenant, body: dict,
+                           api_key_id: Optional[int] = None,
+                           request_id: Optional[str] = None):
+    """F-2 wrapper: reset both context vars on every exit (including an early
+    404/503 before the inner `.set()` line) before any byte is yielded."""
+    _key_token = _request_model_key.set(None)
+    _tenant_token = _request_tenant_id.set(tenant_id)
+    _conv_recorded.set(False)
+    try:
+        return _chat_completion_stream_inner(
+            db, tenant_id=tenant_id, user_id=user_id, app_id=app_id,
+            tenant=tenant, body=body, api_key_id=api_key_id,
+            request_id=request_id)
+    except HTTPException as _e:
+        _record_rejected(db, tenant_id=tenant_id, user_id=user_id,
+                         app_id=app_id, api_key_id=api_key_id,
+                         request_id=request_id, body=body, endpoint="chat",
+                         stream=True, exc=_e)
+        raise
+    finally:
+        _reset_request_context(_key_token, _tenant_token)
+
+
+def _chat_completion_stream_inner(db: Session, *, tenant_id: int,
+                                  user_id: Optional[int],
+                                  app_id: Optional[int], tenant, body: dict,
+                                  api_key_id: Optional[int] = None,
+                                  request_id: Optional[str] = None):
     """Streaming chat completion (CE) — SSE passthrough. Yields the backend's
     raw `text/event-stream` chunks. `stream: true` is forced onto the body.
     Metering (PAID) records a row on stream end with whatever `usage` the
     final chunk carried (OpenAI only sends it when `stream_options` asks for
-    it; absent -> 0 tokens, which is an acceptable best-effort gap)."""
+    it; absent -> 0 tokens, which is an acceptable best-effort gap).
+
+    BUILD-LLM-CHAT-RECORDING-113: the SAME loop now also reassembles
+    `choices[].delta.content` into the final reply text and takes
+    `finish_reason` from the last chunk that carries one, so a streamed
+    conversation is recorded in full. The reassembly is strictly best-effort:
+    any parse hiccup leaves the text empty and the row still writes, and the
+    bytes yielded to the client are byte-for-byte unchanged."""
     model = body.get("model")
     if not model:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
@@ -740,6 +1180,10 @@ def chat_completion_stream(db: Session, *, tenant_id: int, user_id: Optional[int
                                 model=model)
 
     _request_tenant_id.set(tenant_id)  # FX.151 p4b: this tenant's allowlist
+    # BUILD-MODEL-ENDPOINT-AUTH-113 — same fail-closed key resolution as the
+    # non-stream path, BEFORE any byte is yielded (the stream must not start
+    # unauthenticated and then fail mid-body).
+    _request_model_key.set(_model_auth_or_503(db, tenant_id, model))
     limits = _precheck(db, tenant_id=tenant_id, tenant=tenant, body=body)
     body = dict(body)
     body["stream"] = True
@@ -750,7 +1194,14 @@ def chat_completion_stream(db: Session, *, tenant_id: int, user_id: Optional[int
         if limits.get("metered"):
             _record_usage(db, tenant_id=tenant_id, user_id=user_id,
                           app_id=app_id, model=model, usage=None,
-                          latency_ms=0, status="failed")
+                          latency_ms=0, status="failed",
+                          api_key_id=api_key_id)
+        _record_conversation(db, tenant_id=tenant_id, user_id=user_id,
+                             app_id=app_id, api_key_id=api_key_id,
+                             request_id=request_id, model=model,
+                             endpoint="chat", stream=True, body=body,
+                             response=None, usage=None, latency_ms=0,
+                             status="failed")
         raise internal_http_error(status.HTTP_503_SERVICE_UNAVAILABLE, "Model backend unavailable", e) from e
 
     if resp.status_code >= 400:
@@ -759,7 +1210,14 @@ def chat_completion_stream(db: Session, *, tenant_id: int, user_id: Optional[int
         if limits.get("metered"):
             _record_usage(db, tenant_id=tenant_id, user_id=user_id,
                           app_id=app_id, model=model, usage=None,
-                          latency_ms=0, status="failed")
+                          latency_ms=0, status="failed",
+                          api_key_id=api_key_id)
+        _record_conversation(db, tenant_id=tenant_id, user_id=user_id,
+                             app_id=app_id, api_key_id=api_key_id,
+                             request_id=request_id, model=model,
+                             endpoint="chat", stream=True, body=body,
+                             response=None, usage=None, latency_ms=0,
+                             status="failed")
         _audit_after_call(db, tenant_id, base_url, model, body, resp_bytes)
         raise HTTPException(
             status.HTTP_502_BAD_GATEWAY,
@@ -767,6 +1225,66 @@ def chat_completion_stream(db: Session, *, tenant_id: int, user_id: Optional[int
                    f"'{model}'.")
 
     _stream_bytes: List[int] = [0]  # mutable accumulator for generator closure
+    # BUILD-LLM-CHAT-RECORDING-113 — the reassembled reply + last finish_reason
+    # seen, so the stream's conversation can be recorded on stream end.
+    _stream_text: List[str] = [""]
+    _finish_reason: List[Optional[str]] = [None]
+    # m9 — the live buffers are BOUNDED: reply text is kept only up to the
+    # recording byte cap (utf-8 bytes, same limit the stored row uses), the
+    # rest is counted and the row is marked truncated; a single SSE line with
+    # no newline is dropped past _SSE_LINE_MAX. Memory per stream is O(cap).
+    try:
+        from services import conversation_recording as _cr_cfg
+        _text_cap = int(_cr_cfg._settings(db, tenant_id)["max_stored_bytes"])
+    except Exception:  # noqa: BLE001 — a settings read never stops a stream
+        _text_cap = 65536
+    _text_bytes: List[int] = [0]       # bytes of reply text kept
+    _text_full: List[int] = [0]        # bytes of reply text seen
+    _stream_trunc: List[bool] = [False]
+    # SSE lines do not respect chunk boundaries: a `data:` line can straddle two
+    # chunks, so the parse keeps the trailing partial line buffered. (The old
+    # usage-only parse had the same limitation and simply missed those blocks;
+    # for a recording the reassembly must be reliable, so it buffers.)
+    _sse_buf: List[str] = [""]
+
+    def _consume_line(line: str, usage: Dict[str, Any]) -> None:
+        """Parse ONE complete SSE line: usage block + delta text + finish_reason.
+        Best-effort throughout — a malformed line is skipped, never raised."""
+        line = line.strip()
+        if not line.startswith("data:"):
+            return
+        payload = line[5:].strip()
+        if not payload or payload == "[DONE]":
+            return
+        try:
+            d = json.loads(payload)
+        except Exception:  # noqa: BLE001
+            return
+        if not isinstance(d, dict):
+            return
+        u = d.get("usage")
+        if isinstance(u, dict):
+            usage.update(u)
+        for ch in (d.get("choices") or []):
+            if not isinstance(ch, dict):
+                continue
+            delta = ch.get("delta")
+            if isinstance(delta, dict):
+                piece = delta.get("content")
+                if isinstance(piece, str) and piece:
+                    pb = piece.encode("utf-8", "ignore")
+                    _text_full[0] += len(pb)
+                    room = _text_cap - _text_bytes[0]
+                    if room >= len(pb):
+                        _stream_text[0] += piece
+                        _text_bytes[0] += len(pb)
+                    else:
+                        _stream_trunc[0] = True
+                        if room > 0:
+                            _stream_text[0] += pb[:room].decode("utf-8", "ignore")
+                            _text_bytes[0] += room
+            if ch.get("finish_reason"):
+                _finish_reason[0] = ch["finish_reason"]
 
     def _gen():
         usage: Dict[str, Any] = {}
@@ -775,35 +1293,67 @@ def chat_completion_stream(db: Session, *, tenant_id: int, user_id: Optional[int
             for chunk in resp.iter_content(chunk_size=None):
                 if chunk:
                     _stream_bytes[0] += len(chunk)
-                    # Best-effort: pull `usage` from any chunk that carries it.
+                    # Best-effort: pull `usage` from any chunk that carries it,
+                    # and (BUILD-LLM-CHAT-RECORDING-113) accumulate the delta
+                    # text + the last finish_reason. A parse hiccup on either
+                    # leaves the value as-is; the client's bytes are untouched.
                     try:
                         txt = chunk.decode("utf-8", "ignore")
                         if "data:" in txt:
-                            for line in txt.splitlines():
-                                line = line.strip()
-                                if line.startswith("data:"):
-                                    payload = line[5:].strip()
-                                    if payload and payload != "[DONE]":
-                                        try:
-                                            d = json.loads(payload)
-                                        except Exception:  # noqa: BLE001
-                                            continue
-                                        u = d.get("usage")
-                                        if isinstance(u, dict):
-                                            usage.update(u)
+                            # Buffer the tail: an SSE line can straddle two
+                            # chunks, so only COMPLETE lines are parsed here.
+                            pending = _sse_buf[0] + txt
+                            lines = pending.splitlines()
+                            # the last element is a partial line ONLY when the
+                            # chunk did not end on a newline; keep it buffered.
+                            if pending.endswith(("\n", "\r")):
+                                _sse_buf[0] = ""
+                            else:
+                                _sse_buf[0] = lines.pop() if lines else ""
+                                if len(_sse_buf[0]) > _SSE_LINE_MAX:
+                                    _sse_buf[0] = ""   # bound memory
+                                    _stream_trunc[0] = True
+                            for line in lines:
+                                _consume_line(line, usage)
                     except Exception:  # noqa: BLE001
                         pass
                     yield chunk
+        except GeneratorExit:
+            # The client went away mid-stream (the server closes the generator):
+            # a partial reply, NOT a success.
+            st = "cancelled"
+            raise
         except Exception:  # noqa: BLE001
             st = "failed"
             raise
         finally:
             resp.close()
+            # Flush any buffered tail so a final line without a trailing newline
+            # is still parsed before the record is written.
+            try:
+                if _sse_buf[0]:
+                    _consume_line(_sse_buf[0], usage)
+                    _sse_buf[0] = ""
+            except Exception:  # noqa: BLE001
+                pass
             latency = int((time.monotonic() - start) * 1000)
             if limits.get("metered"):
                 _record_usage(db, tenant_id=tenant_id, user_id=user_id,
                               app_id=app_id, model=model, usage=usage,
-                              latency_ms=latency, status=st)
+                              latency_ms=latency, status=st,
+                              api_key_id=api_key_id)
+            # ALWAYS recorded: the reassembled reply (never a break in the
+            # stream — this runs after the last byte is already yielded).
+            _record_conversation(
+                db, tenant_id=tenant_id, user_id=user_id, app_id=app_id,
+                api_key_id=api_key_id, request_id=request_id, model=model,
+                endpoint="chat", stream=True, body=body,
+                response={"stream_text": _stream_text[0],
+                          "finish_reason": _finish_reason[0],
+                          "stream_truncated": bool(_stream_trunc[0]),
+                          "stream_full_bytes": _text_full[0],
+                          "partial": st != "success"},
+                usage=usage, latency_ms=latency, status=st)
             _audit_after_call(db, tenant_id, base_url, model, body,
                               _stream_bytes[0])
 

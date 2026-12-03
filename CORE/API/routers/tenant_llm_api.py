@@ -18,13 +18,14 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, RootModel
 from sqlalchemy.orm import Session
 
 import models
 from dependencies import get_db
+from utils.request_principal import run_owner_api_key_id
 from utils.run_task_auth import node_or_service_principal, pin_run_task_tenant
 
 # Terminal WorkflowRun statuses — mirrors routers/mcp_tools_router.py:216-220
@@ -35,6 +36,36 @@ _LLM_RUN_TASK_TERMINAL_STATUSES = frozenset({
     models.TaskStatus.FAILED,
     models.TaskStatus.FAILURE,
 })
+
+
+def _recording_attrs(request: Request, principal) -> Tuple[Optional[int], Optional[str]]:
+    """BUILD-LLM-CHAT-RECORDING-113 — (api_key_id, request_id) for the log row.
+
+    The key id is read ONLY from what auth already recorded
+    (`request.state.auth_api_key_id`, set by `require_bearer_or_api_key._mark`)
+    via `utils.request_principal.run_owner_api_key_id` — never re-parsed from a
+    header, so a client cannot claim another key. A run_task node token has no
+    api_keys row, so it records NULL (its run id is already on the run). The
+    request id is the caller's `x-request-id`, which is exactly what the
+    audit_middleware row stores, so the two records cross-link.
+    """
+    key_id = run_owner_api_key_id(request)
+    try:
+        rid = (request.headers.get("x-request-id") or "").strip() or None
+    except Exception:  # noqa: BLE001 — attribution must never break the call
+        rid = None
+    return key_id, rid
+
+
+def _caller_app_id(principal) -> Optional[int]:
+    """F-6: the app id bound to the caller's API key (app keys only)."""
+    if isinstance(principal, dict):
+        return principal.get("app_id")
+    try:
+        from utils.request_principal import get_app_id
+        return get_app_id()
+    except Exception:  # noqa: BLE001 — attribution must never break the call
+        return None
 
 
 def _llm_caller(principal: Union[Dict[str, Any], models.User], db: Session) -> Tuple[int, Optional[int]]:
@@ -157,6 +188,71 @@ class ChatCompletionOut(BaseModel):
         extra = "allow"
 
 
+class EmbeddingRequest(BaseModel):
+    """OpenAI-compatible embeddings request (BUILD-STACKCALL-MODEL-AUTH-AND-
+    EMBEDDINGS-113). Unknown fields (`dimensions`, `user`, ...) pass through."""
+    model: str
+    input: Union[str, List[str], List[int], List[List[int]]]
+    encoding_format: Optional[Literal["float", "base64"]] = None
+
+    class Config:
+        extra = "allow"
+
+
+class EmbeddingItemOut(BaseModel):
+    object: str = "embedding"
+    index: int = 0
+    embedding: Union[List[float], str] = Field(default_factory=list)
+
+    class Config:
+        extra = "allow"
+
+
+class EmbeddingUsageOut(BaseModel):
+    prompt_tokens: int = 0
+    total_tokens: int = 0
+
+    class Config:
+        extra = "allow"
+
+
+class EmbeddingOut(BaseModel):
+    object: str = "list"
+    data: List[EmbeddingItemOut] = Field(default_factory=list)
+    model: str = ""
+    usage: Optional[EmbeddingUsageOut] = None
+
+    class Config:
+        extra = "allow"
+
+
+class RerankRequest(BaseModel):
+    """TEI-style rerank request (LLM-RERANK-ROUTE). Unknown fields pass
+    through to the backend."""
+    model: str
+    query: str
+    documents: List[str]
+    top_n: Optional[int] = None
+    return_documents: Optional[bool] = None
+
+    class Config:
+        extra = "allow"
+
+
+class RerankItemOut(BaseModel):
+    index: int = 0
+    relevance_score: float = 0.0
+    document: Optional[Any] = None
+
+    class Config:
+        extra = "allow"
+
+
+class RerankOut(RootModel[List[RerankItemOut]]):
+    """The backend answers with a BARE JSON list; this keeps that list shape
+    documented in the OpenAPI schema without wrapping it in an object."""
+
+
 class ModelOut(BaseModel):
     id: str
     object: str = "model"
@@ -192,6 +288,7 @@ def list_models(
 @router.post("/chat/completions", response_model=ChatCompletionOut)
 def chat_completions(
     payload: ChatCompletionRequest,
+    request: Request,
     db: Session = Depends(get_db),
     principal = Depends(node_or_service_principal),
 ):
@@ -209,15 +306,20 @@ def chat_completions(
     body = payload.model_dump(exclude_none=True)
     tenant_id, user_id = _llm_caller(principal, db)
     tenant = tenant_llm_api.get_tenant(db, tenant_id)
+    # BUILD-LLM-CHAT-RECORDING-113: the recording attribution, resolved once
+    # per call from what auth already recorded (never from the body/headers).
+    _api_key_id, _request_id = _recording_attrs(request, principal)
 
     if payload.stream:
         gen = tenant_llm_api.chat_completion_stream(
             db,
             tenant_id=tenant_id,
             user_id=user_id,
-            app_id=None,  # GX.A2 adds the apps axis
+            app_id=_caller_app_id(principal),  # F-6: attribute to the caller's app
             tenant=tenant,
             body=body,
+            api_key_id=_api_key_id,
+            request_id=_request_id,
         )
         # Returning a Response makes FastAPI skip response_model validation —
         # the SSE stream passes through raw (declared response_model below
@@ -232,7 +334,58 @@ def chat_completions(
         db,
         tenant_id=tenant_id,
         user_id=user_id,
-        app_id=None,  # GX.A2 adds the apps axis
+        app_id=_caller_app_id(principal),  # F-6: preserve app attribution
+        tenant=tenant,
+        body=body,
+        api_key_id=_api_key_id,
+        request_id=_request_id,
+    )
+
+
+@router.post("/embeddings", response_model=EmbeddingOut)
+def create_embeddings(
+    payload: EmbeddingRequest,
+    request: Request,
+    db: Session = Depends(get_db),
+    principal = Depends(node_or_service_principal),
+):
+    """OpenAI-compatible embeddings against one of the tenant's own model
+    stacks (llama.cpp / vLLM / TEI). Same auth, tenant pin, rate/size limits,
+    model_auth key and audit/usage hooks as chat/completions; no streaming."""
+    from services import tenant_llm_api
+    body = payload.model_dump(exclude_none=True)
+    tenant_id, user_id = _llm_caller(principal, db)
+    tenant = tenant_llm_api.get_tenant(db, tenant_id)
+    return tenant_llm_api.embeddings(
+        db,
+        tenant_id=tenant_id,
+        user_id=user_id,
+        app_id=_caller_app_id(principal),  # F-6: preserve app attribution
+        tenant=tenant,
+        body=body,
+    )
+
+
+@router.post("/rerank", response_model=RerankOut,
+             response_model_exclude_none=True)
+def create_rerank(
+    payload: RerankRequest,
+    db: Session = Depends(get_db),
+    principal = Depends(node_or_service_principal),
+):
+    """TEI-style rerank against one of the tenant's own model stacks. Same
+    auth, tenant pin, rate/size limits, model_auth key and audit hooks as
+    embeddings; the response is the backend's bare list of
+    `{index, relevance_score[, document]}`."""
+    from services import tenant_llm_api
+    body = payload.model_dump(exclude_none=True)
+    tenant_id, user_id = _llm_caller(principal, db)
+    tenant = tenant_llm_api.get_tenant(db, tenant_id)
+    return tenant_llm_api.rerank(
+        db,
+        tenant_id=tenant_id,
+        user_id=user_id,
+        app_id=_caller_app_id(principal),  # F-6: preserve app attribution
         tenant=tenant,
         body=body,
     )

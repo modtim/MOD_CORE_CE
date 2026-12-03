@@ -107,11 +107,37 @@ def _team_visible_node_ids_subq(db: Session, *, tenant_id: int, team_ids):
     ).subquery()
 
 
+_APP_OWNER_KEY = "app_id"  # reserved key (== services.app_key_scope.NODE_APP_OWNER_KEY)
+# Reserved cause key (== services.app_key_scope.NODE_APP_DISABLED_BY_KEY): only
+# the app-revoke sweep may write it; a user-supplied copy is always dropped.
+_APP_DISABLED_BY_KEY = "disabled_by_app_id"
+
+
+def _with_owner_stamp(incoming, existing, app_owner_id=None):
+    """custom_metadata with the reserved App-ownership key under server control.
+
+    A caller-supplied ``app_id`` or ``disabled_by_app_id`` is dropped; the stamp is whatever the server
+    already holds (``existing``) or ``app_owner_id`` on create. A user can
+    neither forge nor wipe it. Returns None for an empty result."""
+    out = dict(incoming) if isinstance(incoming, dict) else None
+    if out is not None:
+        out.pop(_APP_OWNER_KEY, None)
+        out.pop(_APP_DISABLED_BY_KEY, None)
+    stamp = app_owner_id
+    if stamp is None and isinstance(existing, dict):
+        stamp = existing.get(_APP_OWNER_KEY)
+    if stamp is not None:
+        out = out if out is not None else {}
+        out[_APP_OWNER_KEY] = int(stamp) if isinstance(stamp, int) else stamp
+    return out if out else (None if incoming is None else out)
+
+
 def create_node_definition(
     db: Session,
     node_def: schemas.NodeDefinitionCreate,
     tenant_id: int,
     user_id: Optional[int] = None,
+    app_owner_id: Optional[int] = None,
 ) -> models.NodeDefinition:
     """Create a new node definition.
 
@@ -121,6 +147,9 @@ def create_node_definition(
         user_id: when set, the node is private to this user inside the
                  tenant. NULL = tenant-shared. Promote a private node to
                  tenant-shared by clearing user_id (separate endpoint).
+        app_owner_id: the ONLY way to write the App-ownership stamp
+                 (custom_metadata["app_id"]); written in the same insert.
+                 Any app_id smuggled in the request body is stripped.
     """
     # Strip tenant_id from incoming pydantic dict and let the explicit kwargs
     # win, so the caller can't override tenant scoping by smuggling a value
@@ -142,11 +171,18 @@ def create_node_definition(
         _role = "user" if tenant_id is not None else "system"
     payload["node_role"] = _role
     payload.pop("system_only", None)
+    payload["custom_metadata"] = _with_owner_stamp(
+        payload.get("custom_metadata"), None, app_owner_id)
     db_node_def = models.NodeDefinition(
         **payload,
         tenant_id=tenant_id,
         user_id=user_id,
     )
+    if app_owner_id is not None:
+        # 1.1.3 handoff scan gate: an App-authored node starts unscanned
+        # (pending), never the model default 'approved'. Platform, system and
+        # admin-authored nodes keep the default.
+        db_node_def.scan_status = "pending_scan"
     db.add(db_node_def)
     db.commit()
     db.refresh(db_node_def)
@@ -495,6 +531,9 @@ def update_node_definition(
     """Update a node definition's attributes."""
     old_egress = db_node_def.allowed_egress
     update_data = node_def_update.model_dump(exclude_unset=True)
+    if "custom_metadata" in update_data:
+        update_data["custom_metadata"] = _with_owner_stamp(
+            update_data["custom_metadata"], db_node_def.custom_metadata)
     for key, value in update_data.items():
         setattr(db_node_def, key, value)
     db.add(db_node_def)

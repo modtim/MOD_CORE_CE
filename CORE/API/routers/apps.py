@@ -29,7 +29,8 @@ from sqlalchemy.orm import Session
 from urllib.parse import quote
 
 import models
-from dependencies import get_db, require_capability
+import schemas
+from dependencies import get_db, require_bearer_or_api_key, require_capability
 from security import hash_api_key
 from crud import revoke_api_key as _crud_revoke_api_key
 from crud import get_revived_app as _crud_get_revived_app
@@ -183,6 +184,48 @@ class AppAuthConfigUpdate(BaseModel):
     fail_closed: Optional[Any] = None
 
 
+class AppCapabilitiesUpdate(BaseModel):
+    """PUT /apps/{id}/capabilities (F-5, review 1.1.3). Per-App grants for the
+    App-key routes that are NOT on by default: `directory_read` (GET
+    /v1/apps/directory/ lookups) and `node_author` (POST/GET
+    /v1/node-authoring/app-nodes*). Both default OFF. Only the fields sent
+    change; the others keep their stored value."""
+    directory_read: Optional[bool] = None
+    node_author: Optional[bool] = None
+
+
+class AppCapabilitiesOut(BaseModel):
+    app_id: int
+    slug: str
+    capabilities: dict
+
+
+class AppDeviceLoginUpdate(BaseModel):
+    """PUT /apps/{id}/device-login (BUILD-APP-CLIENT-DEVICE-GRANT-113, V:1.1.3).
+    Opt this app in to the Keycloak device-authorization grant on its OWN OIDC
+    client, so a non-browser tool (Scarecrow MCP, laptop CLI) can sign in
+    against the app client and send the resulting Bearer to the app's ingress.
+    Default OFF (owner Tim 12-01: opt-in per app); enabling it never changes
+    the ingress contract — only the Keycloak client attribute."""
+    enabled: bool = False
+
+
+class AppDeviceLoginOut(BaseModel):
+    """PUT /apps/{id}/device-login response (FIX-LINT-R3-DEVICE-LOGIN-ROUTE-113,
+    V:1.1.3). Declared ONLY to satisfy the R3 convention (every endpoint names a
+    response_model); it mirrors the dict the handler already returns, field for
+    field, so the JSON body and the OpenAPI contract of this route are unchanged
+    by this fix. `kc_action` is the Keycloak re-ensure action ('created'/'updated'
+    /None when the client was already current); `kc_client_id` never carries
+    secret material (the client secret is never returned)."""
+    app_id: int
+    slug: Optional[str] = None
+    hostname: Optional[str] = None
+    device_login_opt_in: bool = False
+    kc_client_id: Optional[str] = None
+    kc_action: Optional[str] = None
+
+
 # ---------------------------------------------------------------------------
 # data access (routed through the services layer — no raw db.query in the
 # router, per the R5 convention; session is named db_session throughout)
@@ -265,7 +308,10 @@ def _audit(db_session: Session, app: models.App, user_id: Optional[int],
         ))
         db_session.commit()
     except Exception:  # noqa: BLE001
-        pass
+        try:
+            db_session.rollback()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _check_max_apps(db_session: Session, tenant_id: int) -> None:
@@ -1482,12 +1528,106 @@ def update_auth_config(
                        "edge is not provisioned for a fail-closed check "
                        "(ask token absent)")
     old = app_forward_auth.config_for(app)
+    # Keep the extra (non-ingress) keys stored next to the forward-auth config
+    # (device_login_opt_in, capabilities); this PUT only owns the four fields.
+    prev = app.forward_auth_config if isinstance(
+        app.forward_auth_config, dict) else {}
+    for _extra in ("device_login_opt_in", "capabilities"):
+        if _extra in prev:
+            cfg[_extra] = prev[_extra]
     app.forward_auth_config = cfg
     db.commit()
     _audit(db, app, current_user.id, "APP_AUTH_CONFIG_UPDATED",
            {"old": old, "new": cfg})
     app_routing.trigger_reconcile_async()
     return _app_public(app, db=db)
+
+
+@router.put("/{app_id}/capabilities", response_model=AppCapabilitiesOut)
+def update_app_capabilities(
+    app_id: int,
+    payload: AppCapabilitiesUpdate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(_require_tenant_admin),
+):
+    """Tenant admin: turn the App-key `directory_read` / `node_author`
+    capabilities on or off for this App (default OFF). Stored as the extra key
+    `capabilities` in the App's existing forward_auth_config JSONB (no
+    migration, ingress contract untouched). Audited."""
+    from services.app_key_scope import (
+        APP_CAPABILITIES_KEY, APP_CAPABILITY_NAMES, app_capability_enabled)
+    app = _get_app(db, app_id, current_user.tenant_id)
+    stored = dict(app.forward_auth_config) if isinstance(
+        app.forward_auth_config, dict) else {}
+    old = {n: app_capability_enabled(app, n) for n in APP_CAPABILITY_NAMES}
+    new = dict(old)
+    for n in APP_CAPABILITY_NAMES:
+        v = getattr(payload, n)
+        if v is not None:
+            new[n] = bool(v)
+    stored[APP_CAPABILITIES_KEY] = new
+    app.forward_auth_config = stored   # JSONB: reassign, never mutate in place
+    db.commit()
+    _audit(db, app, current_user.id, "APP_CAPABILITIES_UPDATED",
+           {"old": old, "new": new})
+    return {"app_id": app.id, "slug": app.slug, "capabilities": new}
+
+
+@router.put("/{app_id}/device-login", response_model=AppDeviceLoginOut)
+def update_device_login_opt_in(
+    app_id: int,
+    payload: AppDeviceLoginUpdate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(_require_tenant_admin),
+):
+    """Tenant admin: opt this app in to the Keycloak device-authorization grant
+    (BUILD-APP-CLIENT-DEVICE-GRANT-113, V:1.1.3; owner Tim 12-01: opt-in per
+    app, default OFF).
+
+    The opt-in is one extra key (`device_login_opt_in`) in the app's existing
+    forward_auth_config JSONB — no new column, no migration, and the ingress
+    contract (config_for / the Caddy render / the contract goldens) is
+    untouched. The app's OWN OIDC client is re-ensured here so an EXISTING
+    app picks the `oauth2.device.authorization.grant.enabled` attribute up
+    immediately (create_app and retry_provisioning already re-ensure it on
+    their own paths); a non-browser tool (Scarecrow MCP, laptop CLI) can then
+    sign in against this app's client and send the resulting Bearer to the
+    app's ingress, which accepts it because azp == this app's client.
+    """
+    app = _get_app(db, app_id, current_user.tenant_id)
+    stored = dict(app.forward_auth_config) if isinstance(
+        app.forward_auth_config, dict) else {}
+    old_opt_in = bool(stored.get("device_login_opt_in", False))
+    stored["device_login_opt_in"] = bool(payload.enabled)
+    app.forward_auth_config = stored   # JSONB: staged in-memory, NOT committed yet
+    # (no db.refresh here: ensure_app_client below reads the STAGED value)
+
+    # FIX-OBO-DEVICE-REVIEW-FINDINGS-113 (F-1): the re-ensure runs BEFORE the
+    # stored-config commit (pre-fix the opt-in was committed first, so a failed
+    # re-ensure left the opt-in STORED while the grant is not live — a 502 that
+    # still flipped the app). ensure_app_client reads the opt-in from the
+    # in-memory staged value above, so the KC attribute still lands on the
+    # first try; only a SUCCESSFUL re-ensure commits the opt-in, and a failed
+    # one db.rollback()s so NOTHING is stored (fail closed: 502 + no opt-in).
+    action = None
+    try:
+        kc = keycloak_admin_client.ensure_app_client(app)
+        action = kc.get("action")
+        app.kc_client_id = kc["client_id"]
+        app.kc_client_uuid = kc.get("uuid")
+    except Exception as e:  # noqa: BLE001
+        db.rollback()   # the staged JSONB write never landed
+        raise internal_http_error(
+            502, "App Keycloak client re-ensure failed", e) from e
+    db.commit()
+    db.refresh(app)
+
+    _audit(db, app, current_user.id, "APP_DEVICE_LOGIN_OPT_IN_UPDATED",
+           {"old_opt_in": old_opt_in,
+            "new_opt_in": bool(payload.enabled), "kc_action": action})
+    return {"app_id": app.id, "slug": app.slug, "hostname": app.hostname,
+            "device_login_opt_in": bool(payload.enabled),
+            "kc_client_id": app.kc_client_id, "kc_action": action}
 
 
 @router.get("/{app_id}", response_model=AppOut)
@@ -1651,6 +1791,64 @@ def update_scope(
     return _app_public(app, db=db)
 
 
+@router.post("/{app_id}/install-bundle",
+             response_model=schemas.AppBundleInstallResult)
+def install_bundle(
+    app_id: int,
+    request: Request,
+    payload: schemas.AppBundleInstallRequest,
+    db: Session = Depends(get_db),
+    caller: models.User = Depends(require_bearer_or_api_key),
+):
+    """DOROTHY-4 113 [V:1.1.3] - one-call installer: verify the bundle's nodes,
+    upsert its flow rows by slug and add them to this App's scope.
+
+    Principals: the App's OWN key (path app_id must equal the key's app; also
+    enforced by the allowlist's own-app rule) or a tenant admin
+    (tenant:manage_settings, same as PUT /{app_id}/scope). Idempotent by slug.
+    """
+    # Review M1 (1.1.3): the App's own key may only dry_run; a REAL install needs
+    # a human tenant admin (see the dry_run guard below). Docstring above is
+    # pinned by the contract golden, so the rule is documented here.
+    from services import app_bundle_install
+    from utils.request_principal import get_api_key
+    key = app_bundle_install.authorising_key(db, request, get_api_key())
+    key_app_id = getattr(key, "app_id", None) if key is not None else None
+    if key is not None and getattr(key, "deploy_token_stack_id", None) is not None:
+        raise ApiError(403, "deploy_token_scope_denied",
+                       "This deploy token may not install app bundles.")
+    if key_app_id is not None:
+        if int(key_app_id) != int(app_id):
+            raise ApiError(403, "app_key_scope_denied",
+                           "This App's API key may only install into its own App.")
+        if not payload.dry_run:
+            # Review M1: the consent must be approved by a human. An App's own
+            # key may read the consent summary (dry_run) but never self-approve.
+            raise ApiError(403, "admin_approval_required",
+                           "A tenant administrator must approve this install: "
+                           "ask an admin to review the summary and install it.")
+    else:
+        from dependencies import require_active_user, require_onboarding_complete
+        from resource_permissions import authorize
+        require_active_user(current_user=caller)
+        require_onboarding_complete(current_user=caller)
+        if not authorize(db, caller, models.ResourceType.TENANT, "manage_settings"):
+            raise HTTPException(
+                status_code=403,
+                detail="User does not have the required 'tenant:manage_settings' capability.")
+    app = _get_app(db, app_id, caller.tenant_id)
+    result = app_bundle_install.install(
+        db, user=caller, tenant_id=caller.tenant_id, app=app, req=payload,
+        key_app_id=key_app_id)
+    if result.changed and not result.dry_run:
+        _audit(db, app, caller.id, "APP_BUNDLE_INSTALLED",
+               {"slugs": app_bundle_install.slugs_of(result),
+                "nodes": result.nodes, "via": "user",
+                "consent_hash": result.consent_hash,
+                "approver_user_id": caller.id})
+    return result
+
+
 @router.delete("/{app_id}", response_model=AppRevokeOut, status_code=status.HTTP_200_OK)
 def revoke_app(
     app_id: int,
@@ -1658,14 +1856,31 @@ def revoke_app(
     current_user: models.User = Depends(_require_tenant_admin),
 ):
     """Revoke (§2.2): soft-delete the app + its service user, disable its KC
-    client, kill its key, drop the proxy route. ISO 27001 — nothing is
-    hard-deleted."""
+    client, kill its key, drop the proxy route, and SOFT-disable every node
+    the App authored (12-01.APP-HANDOFF-REVOKE, design F — an orphaned App
+    node must not survive its App's revocation). ISO 27001 — nothing is
+    hard-deleted; re-enabling the App never re-enables those nodes."""
     app = _get_app(db, app_id, current_user.tenant_id)
 
-    # 1. Soft-delete the app row (kept, auditable).
-    app.status = "revoked"
-    app.deleted_at = datetime.now(timezone.utc)
-    db.commit()
+    # 1. 12-02.FIX-REVIEW-REVOKE-113 (M2) — ONE transaction: the app's
+    # revoked status AND the node sweep (tombstones + cancel of queued tasks +
+    # audit) commit together. If the sweep fails everything rolls back, the
+    # app stays active (so DELETE can be retried) and we answer 500 — never a
+    # success with the app's nodes still enabled.
+    from services.app_key_scope import disable_app_nodes
+    try:
+        node_sweep = disable_app_nodes(
+            db, app, actor_user_id=current_user.id, commit=False)
+        app.status = "revoked"
+        app.deleted_at = datetime.now(timezone.utc)
+        db.commit()
+    except Exception as e:  # noqa: BLE001
+        db.rollback()
+        logger.error("app revoke aborted, node sweep failed: %s", e)
+        raise HTTPException(
+            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
+            detail="Could not revoke the app because its nodes could not be "
+                   "disabled. Nothing was changed; try again.")
 
     # 2. Disable (NOT delete) the KC OIDC client.
     if app.kc_client_id:
@@ -1683,9 +1898,16 @@ def revoke_app(
     except Exception as e:  # noqa: BLE001
         logger.warning("failed to revoke app service user: %s", e)
 
+    # 5. (node sweep ran in step 1, in the same transaction as the revoke;
+    # re-enabling the App never re-enables those rows — nothing clears
+    # deleted_at.)
+    db.rollback()  # clear any aborted state left by the best-effort steps
     _audit(db, app, current_user.id, "APP_REVOKED",
-           {"slug": app.slug, "hostname": app.hostname})
+           {"slug": app.slug, "hostname": app.hostname,
+            "nodes_disabled": node_sweep["disabled"],
+            "node_ids": node_sweep["node_ids"],
+            "node_names": node_sweep["node_names"]})
 
-    # 5. Drop the proxy site (reconcile pass, own thread/session).
+    # 6. Drop the proxy site (reconcile pass, own thread/session).
     app_routing.trigger_reconcile_async()
     return {"status": "revoked", "id": app.id}

@@ -284,6 +284,7 @@ from utils.minio_client import get_tenant_bucket_name
 from utils.registries import platform_image
 from utils.registries import tenant_registry
 from utils.registries import platform_registry
+from utils.registries import platform_project
 from utils.registries import ce_mirror_ref
 from utils.entitlements import Cap, evaluate_feature, get_entitlements
 
@@ -2398,8 +2399,8 @@ def _qualify_image_ref(
         # User_id set but no tenant_id — unusual; fall through to system
         # catalog rather than emit a malformed `tenant-None/` segment.
     if registry is None:
-        registry = platform_registry()
-    return f"{registry}/modtim/{image_ref}"
+        return platform_image(image_ref)
+    return f"{registry}/{platform_project()}/{image_ref}"
 
 
 def _auto_calibrate_new_node_hook(db: Session, new_def: models.NodeDefinition,
@@ -2511,7 +2512,9 @@ def _derive_node_kind_from_image(executable_path: Optional[str]) -> Optional[str
     if not executable_path:
         return None
     tail = executable_path.split("/")[-1]      # "pdf-to-png-converter:latest"
-    repo = tail.split(":")[0]                   # "pdf-to-png-converter"
+    # Cut at '@' first (digest refs: ``repo@sha256:abc``, ``repo:1.2@sha256:abc``)
+    # so the digest never leaks into the kind, then at ':' (the tag).
+    repo = tail.split("@")[0].split(":")[0]     # "pdf-to-png-converter"
     if not repo:
         return None
     return repo.replace("-", "_").lower()
@@ -3119,7 +3122,8 @@ def _resolve_platform_image(image: str) -> str:
     # DOCKER_REGISTRY=registry:5000 directly. In that case we trust the
     # caller and don't probe.
     registry = platform_registry()
-    canonical = f"{registry}/modtim/{image}"
+    project = platform_project()
+    canonical = platform_image(image)
 
     now = time.time()
     cached = _PLATFORM_IMAGE_CACHE.get(image)
@@ -3131,7 +3135,7 @@ def _resolve_platform_image(image: str) -> str:
         repo_short, tag = image.split(":", 1)
     else:
         repo_short, tag = image, "latest"
-    full_repo = f"modtim/{repo_short}"
+    full_repo = f"{project}/{repo_short}"
 
     chosen = canonical  # default to Harbor; only swap on a confirmed miss
     if _probe_image_manifest(registry, full_repo, tag):
@@ -3148,7 +3152,7 @@ def _resolve_platform_image(image: str) -> str:
         local_registry = platform_mirror_registry()
         if local_registry and local_registry != registry:
             if _probe_image_manifest(local_registry, full_repo, tag):
-                chosen = f"{local_registry}/modtim/{image}"
+                chosen = f"{local_registry}/{project}/{image}"
                 logger.info(
                     "_resolve_platform_image: %s not in Harbor; using local "
                     "registry fallback %s", canonical, chosen,
@@ -3156,7 +3160,7 @@ def _resolve_platform_image(image: str) -> str:
             else:
                 logger.warning(
                     "_resolve_platform_image: %s not in Harbor or local "
-                    "registry %s/modtim/%s — dispatching with Harbor ref "
+                    "registry %s/%s/%s — dispatching with Harbor ref "
                     "anyway; the operator should push the image or fix "
                     "DOCKER_REGISTRY", canonical, local_registry, image,
                 )

@@ -34,6 +34,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 from typing import Any, Dict, Optional
 
@@ -90,6 +91,16 @@ def get_manifest(force_refresh: bool = False) -> Optional[Dict[str, Any]]:
     return manifest
 
 
+# vX.Y.Z[-pre][+build] with an optional leading v. Anything else ("ce",
+# "dev", "docker", a raw git-describe) is NOT an authoritative release version.
+_SEMVER_RE = re.compile(r"^v?\d+\.\d+\.\d+(?:-[0-9A-Za-z.\-]+)?(?:\+[0-9A-Za-z.\-]+)?$")
+
+
+def is_valid_version(value: Any) -> bool:
+    """True when value looks like a real release version (vX.Y.Z[-pre])."""
+    return isinstance(value, str) and bool(_SEMVER_RE.match(value.strip()))
+
+
 def get_latest_version() -> Optional[str]:
     """
     Return the latest worker version string, or None if there is no
@@ -106,10 +117,15 @@ def get_latest_version() -> Optional[str]:
          the heartbeat never clears update_requested.
     """
     m = get_manifest()
+    if m and is_valid_version(m.get("version")):
+        return str(m["version"]).strip()
     if m and m.get("version"):
-        return str(m["version"])
+        logger.warning(
+            "worker-releases manifest version %r is not semver; ignoring it "
+            "(no update will be offered until a real release is published)",
+            m.get("version"))
     env = os.getenv("WORKER_AGENT_VERSION", "").strip()
-    return env or None
+    return env if is_valid_version(env) else None
 
 
 def is_update_available(worker_version: Optional[str]) -> bool:
@@ -127,7 +143,7 @@ def get_latest_release_info() -> Dict[str, Any]:
     """Full release metadata for the Dashboard — always returns a dict."""
     m = get_manifest() or {}
     return {
-        "version": m.get("version") or get_latest_version(),
+        "version": get_latest_version(),
         "released_at": m.get("released_at"),
         "changelog_url": m.get("changelog_url"),
         "amd64_sha256": m.get("amd64_sha256"),

@@ -10,8 +10,6 @@ const sidebars: SidebarsConfig = {
     {
       type: 'category',
       label: 'Front Porch',
-      // V112-ROLE-VIEWS (owner 11-30, [V:1.1.2]): the three first-login views
-      // page ships in CE too (shared UI wording, no paid feature widened).
       items: ['how-mod-works', 'getting-started', 'ui-views', 'first-workflow', 'bind-a-model-to-the-wizard', 'lan-access'],
     },
 

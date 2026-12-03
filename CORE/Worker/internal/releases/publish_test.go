@@ -757,27 +757,27 @@ func TestPublishIfNewer_UnparseableNewVersionFailsClosed(t *testing.T) {
 	 }
 }
 
-// TestPublishIfNewer_UnparseableExistingVersionFailsClosed: a manifest whose
-// version cannot be parsed must not be overwritten silently.
-func TestPublishIfNewer_UnparseableExistingVersionFailsClosed(t *testing.T) {
-	 store, host := startFakeStore(t, map[string][]byte{
-	 manifestObjectName: manifestBytes("nightly-2026-11"),
-	 })
-	 pointAtFakeStore(t, host)
-	 _, published, err := PublishIfNewer(context.Background(), oneBinary(t), "1.2.4", newTestLogger())
-	 if err == nil {
-		 t.Error("unparseable EXISTING manifest version must fail closed")
-		 return
-	 }
-	 if published {
-		 t.Error("unparseable existing version must not publish")
-	 }
-	 if store.putCount() != 0 {
-		 t.Errorf("fail-closed wrote %d objects; must write zero", store.putCount())
-	 }
-	 m, ok := store.lookup(manifestObjectName)
-	 if !ok || !strings.Contains(string(m), "nightly-2026-11") {
-		 t.Errorf("fail-closed must leave the manifest untouched: %s", string(m))
+// TestPublishIfNewer_NonSemverExistingManifestIsOverwritten: a manifest whose
+// version is not semver (the head build that wrote "ce", 12-03 hand test)
+// carries no ordering, so it counts as OLDER and a correct publish repairs it.
+func TestPublishIfNewer_NonSemverExistingManifestIsOverwritten(t *testing.T) {
+	 for _, bad := range []string{"ce", "nightly-2026-11", "dev"} {
+		 store, host := startFakeStore(t, map[string][]byte{
+			 manifestObjectName: manifestBytes(bad),
+		 })
+		 pointAtFakeStore(t, host)
+		 v, published, err := PublishIfNewer(context.Background(), oneBinary(t), "v1.1.3", newTestLogger())
+		 if err != nil {
+			 t.Errorf("non-semver existing %q must be overwritten, got err %v", bad, err)
+			 continue
+		 }
+		 if !published || v != "v1.1.3" {
+			 t.Errorf("non-semver existing %q: published=%v v=%q; want true v1.1.3", bad, published, v)
+		 }
+		 m, ok := store.lookup(manifestObjectName)
+		 if !ok || !strings.Contains(string(m), "v1.1.3") || strings.Contains(string(m), "\""+bad+"\"") {
+			 t.Errorf("manifest not repaired for %q: %s", bad, string(m))
+		 }
 	 }
 }
 

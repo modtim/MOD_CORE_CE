@@ -63,7 +63,7 @@ def _get_redis():
             )
             _redis.ping()
         except Exception as e:
-            logger.warning("Redis port_failure_explain unavailable: %s", e)
+            logger.warning("Valkey port_failure_explain unavailable: %s", e)
             _redis = None
     return _redis
 

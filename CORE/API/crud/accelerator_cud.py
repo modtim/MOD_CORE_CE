@@ -204,6 +204,53 @@ def resolve_strategy(
     return kind_match
 
 
+def strategy_image_ref(strategy: Optional[AcceleratorBenchmarkStrategy], kind: str) -> str:
+    """Image the benchmark for `kind` should pull, safe against stale seed data.
+
+    A strategy row persisted with the shipped placeholder registry host
+    (`registry.example.com`) can never pull; the benchmark failed, the
+    accelerator profile went `failed`, and the CUDA queue was then withheld
+    from the very worker that needed it (12-02 GPU-PROFILE-QUARANTINE-DEADLOCK).
+    The ref is normalised at READ time onto platform_image(); with no row, the
+    per-kind platform image is used.
+    """
+    from utils.registries import normalise_placeholder_image_ref, platform_image
+    ref = (strategy.image_ref if strategy is not None else "") or ""
+    if not ref.strip():
+        return platform_image(f"accelerator-benchmark-{kind}:latest")
+    fixed = normalise_placeholder_image_ref(ref)
+    if fixed != ref:
+        logger.warning(
+            "Benchmark strategy %s carries a placeholder registry host (%s); "
+            "using %s instead",
+            getattr(strategy, "id", None), ref, fixed,
+        )
+    return fixed
+
+
+def heal_placeholder_strategy_image_refs(db: Session) -> int:
+    """Rewrite strategy rows whose image_ref names a placeholder registry host.
+
+    Idempotent startup self-heal: rows already pointing at a real registry are
+    untouched. Returns the number of rows rewritten (committed).
+    """
+    from utils.registries import normalise_placeholder_image_ref
+    changed = 0
+    for row in db.query(AcceleratorBenchmarkStrategy).all():
+        old = row.image_ref or ""
+        new = normalise_placeholder_image_ref(old)
+        if new != old:
+            row.image_ref = new
+            changed += 1
+            logger.warning(
+                "Healed accelerator benchmark strategy %s: placeholder registry "
+                "ref %s -> %s", row.id, old, new,
+            )
+    if changed:
+        db.commit()
+    return changed
+
+
 def get_pending_accelerators(db: Session, hardware_profile_id: int) -> List[AcceleratorProfile]:
     """Return accelerator rows that still need benchmarking."""
     return db.query(AcceleratorProfile).filter(

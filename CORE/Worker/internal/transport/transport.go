@@ -631,6 +631,18 @@ type WarmPolicy struct {
 	MaxMemoryMB int    `json:"max_memory_mb,omitempty"`
 	MaxCalls    int    `json:"max_calls,omitempty"`
 	Protocol    string `json:"protocol,omitempty"`
+	// Daemon mode (KEEP-WARM-DAEMON-MODE-1.1.3, owner Tim 12-02). Only read
+	// when Protocol == "daemon". DaemonCmd is the long-lived server the worker
+	// starts ONCE per warm container; each call is still a `docker exec` of the
+	// payload Cmd (the client) that talks to it over /run/mod-daemon. The
+	// daemon writes its pid to /run/mod-daemon/ready when it can serve.
+	// Stateless is the node author's attestation that the daemon keeps no
+	// per-call data in memory (the platform cannot inspect that); the API only
+	// stamps daemon mode when it is true AND the tenant admin switch is on.
+	// ResetCmd (optional) runs after every call; a non-zero exit retires.
+	DaemonCmd []string `json:"daemon_cmd,omitempty"`
+	ResetCmd  []string `json:"reset_cmd,omitempty"`
+	Stateless bool     `json:"stateless,omitempty"`
 }
 
 // HFCacheRelayoutSpec is the full instruction set for the R-159 re-layout:

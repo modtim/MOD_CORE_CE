@@ -47,12 +47,38 @@ from services import platform_settings as _psr  # DB-backed settings registry
 # (or a generic JWT) being accepted as a build-task credential.
 TOKEN_TYPE = "build_task"
 
-# Default lifetime. A single stage (build/smoke/test-and-repair/...) runs inside
-# the build-task container_timeout (30 min); the token must outlive the slowest
-# stage but stay short enough that a leak is quickly worthless. 45 min covers a
-# full-timeout stage with margin. Each stage fetches a FRESH token at claim, so
-# this is per-stage, not per-build.
+# Default lifetime (the FLOOR). A build stage runs inside its task
+# container_timeout, which for the build-DAG stages is 90 min (main.py seeds
+# 5400 s: the test-and-repair loop makes up to 30+ inner and outer docker
+# builds), so a fixed 45-minute token expired mid-stage and the stage's own
+# POST /wizard/repair-artifacts came back 401 (POSTPUSH-6, 12-03). The mint
+# now sizes the TTL to the task's container_timeout (see
+# ttl_for_container_timeout) and this value is only the minimum. Each stage
+# fetches a FRESH token at claim, so this is per-stage, not per-build.
 DEFAULT_TTL_SECONDS = 45 * 60
+
+# Build-DAG stage container_timeout seeded in main.py; used when the task
+# payload does not carry one.
+BUILD_STAGE_FALLBACK_TIMEOUT_SECONDS = 5400
+# Margin past the container wall-clock so the stage's last callbacks
+# (stage-result, finalize) still authenticate after the container cap.
+TOKEN_TTL_MARGIN_SECONDS = 15 * 60
+# Hard ceiling: a leaked build token must never be worth more than this.
+MAX_TTL_SECONDS = 12 * 60 * 60
+
+
+def ttl_for_container_timeout(container_timeout: Any) -> int:
+    """TTL (seconds) for a build-task token whose container may run for
+    ``container_timeout`` seconds: the container cap plus a margin, never
+    below DEFAULT_TTL_SECONDS and never above MAX_TTL_SECONDS. A missing or
+    unparseable value uses the build-DAG stage cap."""
+    try:
+        ct = int(float(container_timeout))
+    except (TypeError, ValueError):
+        ct = 0
+    if ct <= 0:
+        ct = BUILD_STAGE_FALLBACK_TIMEOUT_SECONDS
+    return max(DEFAULT_TTL_SECONDS, min(ct + TOKEN_TTL_MARGIN_SECONDS, MAX_TTL_SECONDS))
 
 _ALGORITHM = "RS256"
 

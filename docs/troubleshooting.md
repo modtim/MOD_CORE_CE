@@ -29,7 +29,7 @@ Fixes for the problems first installs hit most often. [Back to the README](../RE
   Cause: the services publish host ports on `127.0.0.1` — fixed for `5432`, `6379`,
   `8200` and `8025`, and bound to `${CE_BIND_ADDR:-127.0.0.1}` for `7070`, `8000`,
   `8080` (host side `KEYCLOAK_HOST_PORT`), `3000`, `3001` and `3002` (mod-docs); see the `ports:` lines in
-  `docker-compose.yml` and a local Postgres, Valkey/Redis or dev server already
+  `docker-compose.yml` and a local Postgres, Valkey (Redis-compatible) or dev server already
   owns one. Fix: stop that process, or change the host side (left of the colon)
   for a service nothing in your browser depends on (`5432`, `6379`, `8200`, `8025`).
   Keep `8000`, `8080`, `7070`, `3000`, `3001`, `3002` as shipped: the browser URLs and

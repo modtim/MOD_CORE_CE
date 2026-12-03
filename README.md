@@ -39,7 +39,7 @@ MOD Core CE is the free, open source edition of MOD Core. Build workflows and ru
 
 | Fact | Value | Source in this repo |
 |---|---|---|
-| Product version | 1.1.2 | `CORE/API/main.py` (`PRODUCT_VERSION`), `CORE/Dashboard/package.json` |
+| Product version | 1.1.3 | `CORE/API/main.py` (`PRODUCT_VERSION`), `CORE/Dashboard/package.json` |
 | Worker GPU vendors | AMD, Intel and NVIDIA GPUs (CUDA, ROCm, Intel) plus NPU; they work on Linux and under WSL2 | `CORE/Worker/internal/capabilities/detect.go` (line 78: WSL2 works with every GPU vendor) |
 | macOS workers | development path; the Metal GPU probe is listed as planned | `CORE/docs-site/docs/macos-worker.md` |
 | Limits in CE | no seat, worker, app, workflow, concurrent-run, storage, checkpoint or API rate limits from the product; defaults are 0 = unlimited; the only fixed ceilings are per-request guards (see below) | `CORE/API/utils/usage_enforcement.py`, `CORE/API/services/platform_settings.py` (`_ce_unlimited`), `CORE/API/services/workflow_checkpoint_quota.py` |
@@ -60,7 +60,7 @@ app, workflow, concurrent-run, storage, checkpoint or API rate limits. What does
 apply is listed under [What still has a ceiling](#what-still-has-a-ceiling).
 MOD sends no telemetry.
 
-**Status:** Current version: v1.1.2. Previous releases: v1.1.1, v1.1.0, v1.0.2 and v1.0.1 (bug-fix releases, see CHANGELOG.md) and v1.0.0, the first public release (see RELEASE-NOTES.md). It is maintained by Mod Tech Labs
+**Status:** Current version: v1.1.3. Previous releases: v1.1.2, v1.1.1, v1.1.0, v1.0.2 and v1.0.1 (bug-fix releases, see CHANGELOG.md) and v1.0.0, the first public release (see RELEASE-NOTES.md). It is maintained by Mod Tech Labs
 on a best-effort basis: community support through Discussions and Issues, no SLA.
 **Good fit:** a lab, studio or team with a few Linux machines. **Not for you if**
 you need managed hosting or several organizations in one install (see

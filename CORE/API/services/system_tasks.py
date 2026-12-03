@@ -12,11 +12,8 @@ import logging
 from sqlalchemy.orm import Session
 
 from models import ApiTaskQueue, ApiTaskStatus
-from utils.registries import platform_registry
 
 logger = logging.getLogger(__name__)
-
-REGISTRY = platform_registry()
 
 # The task_functions run_system_task knows how to dispatch. Kept in sync with
 # the dispatch table in run_system_task; used to decide whether a stranded
@@ -472,6 +469,12 @@ def _seed_stack_model_call_node(db: Session):
         logger.info("Seeded the Stack Model Call node definition")
     else:
         logger.info("Stack Model Call node already seeded")
+
+
+# REMOVE-EBAY-FROM-CORE-AND-HANDOFF-113 [V:1.1.3]: the eBay Verify Account
+# (sandbox) node seed is gone — MOD core carries no eBay node specifics.
+# Collective delivers the node itself (see the handoff bundle
+# /home/user/lane-iso/handoff/ebay-verify-account-node-for-collective/).
 
 
 def _seed_switchyard_llm_node(db: Session):

@@ -34,8 +34,11 @@ from __future__ import annotations
 
 import base64
 import json
+import re
 import shlex
 from typing import Any, Optional
+
+from node_builder.git_url import normalise_pip_git_urls
 
 from .types import BuildPlan
 from utils.registries import platform_image
@@ -177,11 +180,52 @@ def render_entrypoint(plan: BuildPlan) -> str:
     # Read the first input_port + output_port as the type pair —
     # multi-port plans use the first declared port for template
     # selection; templates that handle multi-port show up in v2.
+    if _script_runs_via_entrypoint_sh(plan):
+        return _render_script_entrypoint(plan)
     in_type = plan.input_ports[0].type if plan.input_ports else "image"
     out_type = plan.output_ports[0].type if plan.output_ports else "image"
     from node_builder.io_adapter.image_mode import build_image_mode_entrypoint
     ref = plan.from_image_ref or "<unknown>"
     return build_image_mode_entrypoint(in_type, out_type, ref)
+
+
+def _script_runs_via_entrypoint_sh(plan: BuildPlan) -> bool:
+    """True when the plan embeds a pasted script body (script and
+    describe-codegen modes) and names its own run command.
+
+    Those images used to ENTRYPOINT the script directly and ship
+    ``/entrypoint.sh`` as a file nothing ran. The test-and-repair loop's
+    inner repair can only rewrite ``entrypoint.sh`` (never the Dockerfile
+    or the embedded script), so a script that exits 0 without writing
+    ``/data/output`` could never be repaired: every attempt edited a dead
+    file and the smoke probe saw the same ``exit=0, produced_output=False``
+    (published v1.1.2 script-mode proof, 10+ attempts). The entrypoint
+    script now runs the script, so the repairable file is the one that runs.
+    """
+    # Git mode has the same dead-entrypoint shape once the plan names its
+    # own command: the repo is cloned into the image and /entrypoint.sh is
+    # the repairable file, so it must be the one that runs.
+    return bool(
+        ((plan.script_body and plan.script_filename) or _git_mode_clones_repo(plan))
+        and plan.entrypoint
+        and list(plan.entrypoint) != ["/entrypoint.sh"]
+    )
+
+
+def _render_script_entrypoint(plan: BuildPlan) -> str:
+    """``/entrypoint.sh`` for a script-body plan: ensure the I/O dirs exist,
+    then run the plan's command. The script's own exit status propagates
+    (``set -e``); output is NOT synthesised (the smoke gate must see real
+    output). Not ``exec`` so a repaired wrapper can post-process the run
+    (for example redirect stdout into ``/data/output``)."""
+    cmd = shlex.join(plan.entrypoint)
+    return (
+        "#!/bin/sh\n"
+        "set -eu\n"
+        "# I/O contract: the node reads /data/input and writes /data/output.\n"
+        "mkdir -p /data/output\n"
+        f"{cmd}\n"
+    )
 
 
 def render_build_and_push(plan: BuildPlan) -> str:
@@ -342,6 +386,89 @@ def _render_dockerfile_mode_dockerfile(plan: BuildPlan) -> str:
 # Standard mode — git / script / describe-codegen
 # ---------------------------------------------------------------------------
 
+# ---------------------------------------------------------------------------
+# Git mode: repo checkout + native toolchain
+# ---------------------------------------------------------------------------
+
+_HEX_REF_RE = re.compile(r"^[0-9a-fA-F]{7,40}$")
+_NATIVE_TOOLCHAIN_RE = re.compile(r"\b(?:dlib|face[_-]recognition)\b", re.IGNORECASE)
+
+
+def _git_mode_clones_repo(plan: BuildPlan) -> bool:
+    return bool(
+        plan.mode == "git"
+        and plan.repo_url
+        and not (plan.script_body and plan.script_filename)
+    )
+
+
+def _needs_native_toolchain(plan: BuildPlan) -> bool:
+    """True when the plan names dlib / face_recognition (via install steps,
+    system deps or the repo URL): their pip build compiles C++ and needs
+    build-essential + cmake in the image."""
+    if plan.mode not in ("git", "script", "describe-codegen"):
+        return False
+    hay = [plan.repo_url or "", *plan.install_steps, *plan.system_deps]
+    if plan.script_body:
+        hay.append(plan.script_body)
+    return any(_NATIVE_TOOLCHAIN_RE.search(h) for h in hay)
+
+
+# System packages a plan needs when (and only when) it names the tool or the
+# python wrapper that shells out to it. Small on purpose: every row is a
+# binary the pip wheel does NOT bring. A PDF to PNG script that calls
+# pdftoppm / pdf2image used to build a python:slim image with no poppler, and
+# the node ran as a no-op (12-02.NB-POPPLER-INFERENCE).
+_INFERRED_SYSTEM_PACKAGES: tuple[tuple[re.Pattern, str], ...] = (
+    (re.compile(r"\b(?:pdftoppm|pdftocairo|pdftotext|pdfinfo|pdf2image|poppler(?:-utils)?)\b",
+                re.IGNORECASE), "poppler-utils"),
+    (re.compile(r"\b(?:ffmpeg|ffprobe|pydub)\b", re.IGNORECASE), "ffmpeg"),
+    (re.compile(r"\b(?:tesseract|pytesseract)\b", re.IGNORECASE), "tesseract-ocr"),
+    (re.compile(r"\b(?:libreoffice|soffice)\b", re.IGNORECASE), "libreoffice"),
+)
+
+
+def _inferred_system_packages(plan: BuildPlan) -> set[str]:
+    """apt packages implied by what the plan names (script body, install
+    steps, declared system deps, entrypoint). Script / describe-codegen / git
+    plans only; image and dockerfile plans keep the user's own layers."""
+    if plan.mode not in ("git", "script", "describe-codegen"):
+        return set()
+    hay = [*plan.install_steps, *plan.system_deps, *(plan.entrypoint or [])]
+    if plan.script_body:
+        hay.append(plan.script_body)
+    text = "\n".join(h for h in hay if h)
+    return {pkg for rx, pkg in _INFERRED_SYSTEM_PACKAGES if rx.search(text)}
+
+
+def _render_repo_checkout(plan: BuildPlan) -> list[str]:
+    """Dockerfile lines that place the repo checkout in plan.workdir.
+
+    Replaces `COPY . <workdir>` for Git mode: the build context is just the
+    rendered Dockerfile + entrypoint.sh, so the repo's requirements.txt etc.
+    only exist if the image clones the repo itself. Bounded clone (depth 1,
+    blob:none, no LFS smudge) per GSEC R-100; .git is dropped afterwards.
+    """
+    url = shlex.quote(plan.repo_url or "")
+    ref = (plan.repo_ref or "").strip()
+    workdir = shlex.quote(plan.workdir.rstrip("/") or "/")
+    tmp = "/tmp/_mod_repo"
+    if ref and _HEX_REF_RE.match(ref):
+        fetch = (
+            f"git init -q {tmp} && cd {tmp} && git remote add origin {url} "
+            f"&& git fetch --depth 1 --filter=blob:none origin {shlex.quote(ref)} "
+            "&& git checkout -q FETCH_HEAD"
+        )
+    else:
+        branch = f"--branch {shlex.quote(ref)} " if ref else ""
+        fetch = f"git clone --depth 1 --filter=blob:none {branch}{url} {tmp}"
+    return [
+        "ENV GIT_LFS_SKIP_SMUDGE=1",
+        f"RUN mkdir -p {workdir} && {fetch} && cp -a {tmp}/. {workdir}/ "
+        f"&& rm -rf {workdir}/.git {tmp}",
+    ]
+
+
 def _render_standard_dockerfile(plan: BuildPlan) -> str:
     """The mainline renderer for git/script/describe-codegen modes.
 
@@ -375,10 +502,22 @@ def _render_standard_dockerfile(plan: BuildPlan) -> str:
     if plan.workdir:
         lines.append(f"WORKDIR {plan.workdir}")
 
-    if plan.system_deps:
+    clone_repo = _git_mode_clones_repo(plan)
+    apt_deps = set(plan.system_deps)
+    if clone_repo:
+        # The build context never holds the repo (only Dockerfile +
+        # entrypoint.sh), so the image clones it: needs git + CA certs.
+        apt_deps |= {"git", "ca-certificates"}
+    if _needs_native_toolchain(plan):
+        # dlib (face_recognition) has no wheel: pip compiles C++ with cmake.
+        apt_deps |= {"build-essential", "cmake"}
+
+    apt_deps |= _inferred_system_packages(plan)
+
+    if apt_deps:
         # Collapse to one RUN with apt-cache cleanup so the lint
         # rule doesn't flag separate apt-get calls.
-        pkgs = " ".join(sorted(plan.system_deps))  # sort for determinism
+        pkgs = " ".join(sorted(apt_deps))  # sort for determinism
         lines.append(
             "RUN apt-get update && apt-get install -y --no-install-recommends "
             + pkgs
@@ -397,11 +536,15 @@ def _render_standard_dockerfile(plan: BuildPlan) -> str:
             f"RUN mkdir -p {plan.workdir} && echo {shlex.quote(encoded)} "
             f"| base64 -d > {script_path}"
         )
+    elif clone_repo:
+        lines.extend(_render_repo_checkout(plan))
     else:
         lines.append(f"COPY . {plan.workdir}")
 
     for step in plan.install_steps:
-        lines.append(f"RUN {step}")
+        # Repaired / extracted steps may carry browser-style git URLs
+        # (`git+https://host/o/r/tree/<ref>`); make them pip-valid.
+        lines.append(f"RUN {normalise_pip_git_urls(step)}")
 
     for env in plan.env_vars:
         if env.default is not None:
@@ -433,7 +576,12 @@ def _render_standard_dockerfile(plan: BuildPlan) -> str:
     )
     lines.append("USER mod")
 
-    # Entrypoint exec form — JSON array.
-    lines.append(f"ENTRYPOINT {json.dumps(plan.entrypoint)}")
+    # Entrypoint exec form — JSON array. Script-body plans go through the
+    # rendered /entrypoint.sh (it runs the script) so the repairable file is
+    # the one that executes; see _script_runs_via_entrypoint_sh.
+    if _script_runs_via_entrypoint_sh(plan):
+        lines.append('ENTRYPOINT ["/entrypoint.sh"]')
+    else:
+        lines.append(f"ENTRYPOINT {json.dumps(plan.entrypoint)}")
 
     return "\n".join(lines) + "\n"

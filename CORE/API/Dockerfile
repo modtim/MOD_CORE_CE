@@ -198,7 +198,7 @@ RUN if [ "$MOD_PRO_COMPILE" != "1" ]; then \
             && apt-get install -y --no-install-recommends gcc g++ libc6-dev python3-dev patchelf ccache \
             && rm -rf /var/lib/apt/lists/* \
             && pip install --no-cache-dir nuitka ordered-set zstandard \
-            && python3 /app/pro_compile.py /app --context-root /app/.pro-src-sentinel --manifest /app/manifest.yaml $FP_ARGS \
+            && python3 /app/pro_compile.py /app --context-root /app/.pro-src-sentinel --manifest /app/manifest.yaml --jobs=8 $FP_ARGS \
             && rm -f /app/pro_compile.py /app/build_public_repo.py /app/manifest.yaml \
             && pip uninstall -y nuitka ordered-set zstandard \
             && apt-get remove -y --purge gcc g++ libc6-dev python3-dev patchelf ccache \

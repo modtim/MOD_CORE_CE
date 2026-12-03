@@ -9,6 +9,7 @@ The generic "add another machine" surface of /workers:
   GET  /workers/agent/install-script              Linux / macOS / Windows installer, token-gated
   GET  /workers/agent/download                    worker binary, token-gated
   GET  /workers/download/{os}/{arch}              worker binary (public, no secrets)
+  GET  /workers/download/{os}/{arch}.sig          detached release signature of that binary (public)
   GET  /workers/download/tailscale/{os}/{arch}    pinned Tailscale client mirror
   GET  /workers/releases/worker/{version}/{os_arch}
 
@@ -729,6 +730,55 @@ def get_macos_install_script(
         iter([content]),
         media_type="text/x-shellscript",
         headers={"Content-Disposition": 'inline; filename="install-macos.sh"'},
+    )
+
+
+# CE-SU-2: the worker's self-update fetches `<downloadURL>.sig` (the detached
+# release signature of the binary it just downloaded; CORE/Worker/internal/
+# selfupdate/fetch.go SignatureURL) and refuses the update on any non-200.
+# The publisher (CORE/Worker/internal/releases/publish.go) writes it beside the
+# binary as `<object>.sig`. This route MUST be registered before the generic
+# `/download/{os_name}/{arch}` route below, which would otherwise match
+# `amd64.sig` as an arch and answer 400.
+# api-lint: public-by-design: serves the detached release signature (base64 ECDSA) of the public worker binary, no secrets
+@router.get("/download/{os_name}/{arch}.sig", response_model=None)
+def download_worker_binary_signature(os_name: str, arch: str):
+    """
+    Download the detached signature of a published worker binary. Same
+    os/arch matrix and same (public) visibility as
+    GET /workers/download/{os}/{arch}. The object name is built only from the
+    two whitelisted values, never from raw input, so nothing outside the
+    worker-releases bucket's `mod-worker-{os}-{arch}.sig` objects is reachable.
+    404 when the release was published unsigned (the publisher then deletes
+    any stale .sig, so a signature is never served for different bytes).
+    """
+    os_name = os_name.lower().strip()
+    arch = arch.lower().strip()
+
+    if os_name not in ("linux", "darwin"):
+        raise HTTPException(status_code=400, detail=f"Unsupported OS: {os_name}")
+    if arch not in ("amd64", "arm64"):
+        raise HTTPException(status_code=400, detail=f"Unsupported arch: {arch}")
+
+    object_name = f"mod-worker-{os_name}-{arch}.sig"
+    stream = _get_minio_binary(object_name)
+
+    if stream is None:
+        raise HTTPException(
+            status_code=404,
+            detail=(
+                f"No release signature published for {os_name}/{arch}. "
+                "The worker binary was published unsigned, or has not been published yet."
+            ),
+        )
+
+    return StreamingResponse(
+        stream,
+        media_type="text/plain",
+        headers={
+            "Content-Disposition": f'attachment; filename="{object_name}"',
+            **({"Content-Length": str(stream.size)} if getattr(stream, "size", None) is not None else {}),
+        },
     )
 
 

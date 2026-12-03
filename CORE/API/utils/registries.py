@@ -113,6 +113,44 @@ def registry_is_placeholder(host: str) -> bool:
     return h.rsplit(".", 1)[-1] in _PLACEHOLDER_REGISTRY_TLDS
 
 
+def image_ref_placeholder_host(ref: str) -> str:
+    """The placeholder registry host an image ref starts with, else "".
+
+    `ghcr.io/modtim/accelerator-benchmark-cuda:latest` -> the
+    `registry.example.com` part. A bare `repo:tag`, or a ref whose host is a real
+    registry, returns "". The first path segment counts as a host only when it
+    looks like one (a dot, a port, `localhost`) or is the literal
+    PLEASE_CONFIGURE marker, so a project name (`modtim/foo`) is never
+    mistaken for a host.
+    """
+    r = (ref or "").strip()
+    if "/" not in r:
+        return ""
+    first = r.split("/", 1)[0]
+    looks_like_host = (
+        "." in first or ":" in first or first == "localhost"
+        or first.upper() == "PLEASE_CONFIGURE"
+    )
+    if looks_like_host and registry_is_placeholder(first):
+        return first
+    return ""
+
+
+def normalise_placeholder_image_ref(ref: str) -> str:
+    """Re-point a ref that names a placeholder registry host at the platform's.
+
+    The shipped env template carries `registry.example.com`; an image ref that
+    was persisted with it can never pull. The image NAME (last path segment,
+    tag included) is kept and routed through platform_image(), so the result
+    follows the install's configured registry/project. Any other ref (real
+    host, bare name, empty) is returned unchanged.
+    """
+    if not image_ref_placeholder_host(ref):
+        return ref
+    name = (ref or "").strip().rsplit("/", 1)[-1]
+    return platform_image(name) if name else ref
+
+
 def platform_registry_configured() -> bool:
     """Whether DOCKER_REGISTRY names a real registry.
 

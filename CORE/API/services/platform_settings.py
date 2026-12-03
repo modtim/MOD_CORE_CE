@@ -2550,6 +2550,110 @@ register(
                 "so a stopped stack can't pile up request threads. DB-backed, "
                 "never env. 0 = no cap (default).",
 )
+# BUILD-LLM-CHAT-RECORDING-113 [V:1.1.3] (owner Tim 12-02: "all data going
+# through MOD MUST be logged. PERIOD"). Recording is ALWAYS ON: there is NO
+# per-tenant opt-out and NO default-off, so neither key can disable the write
+# — the retention key only shortens the window, and the size key only decides
+# how much of an oversized payload is kept before the `truncated` flag is set.
+# DB-backed only, never env (tenant-scope row wins over the platform default).
+def _validate_conversation_retention_days(value) -> None:
+    """30..2555 days. 0 (or negative) is REJECTED: recording cannot be turned
+    off by settings, and a window shorter than 30 days is a typo, not a policy
+    (the same floor the elevation.session_retention_days band uses)."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"llm.conversation_retention_days must be an int, got {value!r}")
+    if value == 0:
+        raise ValueError(
+            "llm.conversation_retention_days cannot be 0: model traffic through "
+            "MOD is always recorded (owner 12-02); the minimum window is 30 days")
+    if value < 30 or value > 2555:
+        raise ValueError(
+            "llm.conversation_retention_days must be between 30 and 2555 days "
+            f"(0 is not allowed), got {value!r}")
+
+
+def _validate_conversation_max_stored_bytes(value) -> None:
+    """1024..67108864 bytes. Below 1KB a row is useless; the cap is a storage
+    guard, never a way to stop the write."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"llm.conversation_max_stored_bytes must be an int, got {value!r}")
+    if value < 1024 or value > 67108864:
+        raise ValueError(
+            "llm.conversation_max_stored_bytes must be between 1024 and "
+            f"67108864 bytes, got {value!r}")
+
+
+register(
+    "llm.conversation_retention_days",
+    int,
+    365,
+    validator=_validate_conversation_retention_days,
+    group="llm",
+    description="How long a recorded model conversation is kept "
+                "(POST /v1/llm/chat/completions, /v1/llm/embeddings, "
+                "/v1/llm/rerank; 30..2555 days, default 365). Recording itself "
+                "is ALWAYS ON — this window cannot be set to 0. A row past the "
+                "window is expired by the scheduler tick (deleted_at stamped, "
+                "stored prompt/reply text erased, hashes + metadata kept, one "
+                "audit tombstone) and hard-deleted after "
+                "llm.conversation_purge_after_days; a legal-hold profile can "
+                "refuse that erasure and a DSAR request triggers it. "
+                "DB-backed, never env.",
+)
+register(
+    "llm.conversation_max_stored_bytes",
+    int,
+    65536,
+    validator=_validate_conversation_max_stored_bytes,
+    group="llm",
+    description="Max bytes of request/reply text stored per recorded model "
+                "call (default 64KB). Above the cap the row keeps a prefix and "
+                "sets truncated=true, plus the full-payload sha256 + size, so "
+                "the record stays honest about what it dropped. It never drops "
+                "the row. DB-backed, never env.",
+)
+def _validate_conversation_purge_after_days(value) -> None:
+    """1..3650 days after expiry. 0 is refused: the purge window is a grace
+    period for the expired (content-nulled) row, never a way to skip it."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValueError(
+            f"llm.conversation_purge_after_days must be an int, got {value!r}")
+    if value < 1 or value > 3650:
+        raise ValueError(
+            "llm.conversation_purge_after_days must be between 1 and 3650 "
+            f"days, got {value!r}")
+
+
+register(
+    "llm.conversation_purge_after_days",
+    int,
+    30,
+    validator=_validate_conversation_purge_after_days,
+    group="llm",
+    description="Days after a recorded conversation EXPIRES (see "
+                "llm.conversation_retention_days) before the expired row is "
+                "hard-deleted (1..3650, default 30). At expiry the stored "
+                "prompt and reply text is already erased (hashes and "
+                "metadata stay); this second window removes the remaining "
+                "metadata row. A tenant under a legal hold is never purged. "
+                "DB-backed, never env.",
+)
+register(
+    "llm.conversation_redact_secrets",
+    bool,
+    True,
+    group="llm",
+    description="Best-effort masking of obvious secrets in the stored "
+                "prompt/reply text of a recorded conversation (API keys "
+                "such as sk-..., Bearer tokens, AWS access key ids, "
+                "password=... pairs, private key blocks). Applied before the "
+                "row is stored; the full-payload sha256 is unchanged. It is "
+                "pattern based and cannot catch every secret, so do not "
+                "rely on it as the only control. Default on. DB-backed, "
+                "never env.",
+)
 # GX.S8 — app notification fan-out (routers/notifications.py
 # POST /v1/notifications). Limits enforced in
 # services/app_notifications.fan_out (tenant row wins over these
@@ -3199,6 +3303,25 @@ register(
                 "endpoints. Default 6, admin-tunable. Circuit breaker, not a "
                 "cap on what a stack may merge over time.",
 )
+def _call_grants_mode_validator(v) -> None:
+    if str(v).strip().lower() not in ("observe", "enforce"):
+        raise ValueError("must be 'observe' or 'enforce'")
+
+
+register(
+    "stacks.call_grants_enforce",
+    str,
+    "observe",
+    group="stacks",
+    validator=_call_grants_mode_validator,
+    description="Who may call a stack through MOD (/v1/stacks/{id}/services/"
+                "{svc}/call and the Stack Service Call node). 'observe' "
+                "(default): a call with no matching grant is logged as a "
+                "warning and allowed. 'enforce': a call with no grant on the "
+                "target stack (apps, other stacks, or the explicit "
+                "member_keys grant, see /v1/stacks/{id}/call-grants) is "
+                "refused with 403. Same tenant only either way.",
+)
 register(
     "stacks.identity_token_enabled",
     bool,
@@ -3208,6 +3331,19 @@ register(
                 "into every service of every deployed stack. Off = no "
                 "injection (stacks fall back to whatever credential they "
                 "already carry). Default True.",
+)
+register(
+    "stacks.identity_api_tls",
+    bool,
+    False,
+    group="stacks",
+    description="Stack->API hop over TLS (11-30.INTERNAL-API-TLS): stacks get "
+                "MOD_API_URL=https://api-tls:443 plus MOD_API_CA_FILE (the "
+                "public internal-CA certificate delivered next to the "
+                "identity token) instead of plain http://api:80. Needs the "
+                "api-tls terminator and a mounted CA bundle; without the "
+                "bundle stacks stay on http. Default False until the "
+                "terminator ships on by default (1.1.3).",
 )
 register(
     "stacks.identity_token_ttl_seconds",
@@ -4951,6 +5087,55 @@ register(
     group="security",
     description="Days from now for the security.txt Expires: RFC 3339 "
                 "timestamp (re-derived on each response).",
+)
+
+
+# DISCOVERY-DOC 113 (V:1.1.3) — the public origin MOD's discovery document
+# (GET /.well-known/mod-configuration, routers/mod_configuration.py) reports as
+# `api_base`. Empty (the default) = the document derives the origin from the
+# request's own scheme+Host (proxy-aware, X-Forwarded-Proto/Host), and emits an
+# EMPTY api_base when that host is an IP/localhost/LAN name — a CE install
+# never prints its internal hostname. Set this on a hosted install to pin the
+# public API origin exactly (no path, no wildcard).
+def _validate_public_api_url(value) -> None:
+    """Origin-only floor for platform.public_api_url (mirrors the git one)."""
+    if not isinstance(value, str) or not value:
+        return
+    if value != value.strip() or any(ord(c) < 32 or ord(c) == 127 for c in value):
+        raise ValueError(
+            "platform.public_api_url must not contain whitespace or control characters")
+    if not (value.startswith("http://") or value.startswith("https://")):
+        raise ValueError(
+            "platform.public_api_url must start with http:// or https://")
+    rest = value[4:] if value.startswith("http://") else value[5:]
+    if not rest or rest[0] != ":" or set(rest[1:3]) != {"/"}:
+        raise ValueError(
+            "platform.public_api_url must be an origin (http(s)://host[:port]), not a path")
+    origin = rest[3:]
+    if not origin or "/" in origin:
+        raise ValueError(
+            "platform.public_api_url must be an origin (http(s)://host[:port]) with a "
+            "non-empty host and no path")
+    if any(c in origin for c in "*?#@\\"):
+        raise ValueError(
+            "platform.public_api_url origin must not carry a wildcard, query, fragment "
+            "or backslash")
+
+
+register(
+    "platform.public_api_url",
+    str,
+    "",
+    env_fallback="MOD_PUBLIC_API_URL",
+    validator=_validate_public_api_url,
+    group="api",
+    description="Public API origin (http(s)://host[:port]) the MOD discovery document "
+                "reports as api_base. Empty = derive it from the request's own "
+                "scheme+Host (empty in the document when that host is an IP or "
+                "localhost — nothing private is ever printed). "
+                "When set via the env_fallback (MOD_PUBLIC_API_URL) or a DB row, "
+                "the leak-floor validation is relaxed: an IP or localhost is "
+                "allowed because the operator explicitly chose it.",
 )
 
 
@@ -9192,6 +9377,50 @@ register(
                 "when a fleet adds another cache root.",
 )
 
+# Stacks never publish a host port by default (owner rule 12-02): the stack
+# create / definition PUT / deploy gate refuses a compose whose
+# `x-mod.host_ports` or rendered `ports:` publishes on the host. This setting
+# is half of the exception route (the other half is a per-service platform-
+# admin acknowledgement, POST /stacks/{id}/acknowledge-host-access). Stacks
+# owned by the platform tenant need only the acknowledgement.
+register(
+    "stacks.allow_host_ports",
+    bool,
+    False,
+    restart_required=False,
+    group="stacks",
+    description="Allow a stack to publish a port on the host (bypasses "
+                "tenant checks, identity, logging and failover). Default off: "
+                "a stack that needs an address should be promoted to an App. "
+                "Even when on, each publishing service needs a platform-admin "
+                "acknowledgement. Stacks owned by the platform tenant need "
+                "only the acknowledgement.",
+)
+
+def _validate_host_ports_mode(v: Any) -> None:
+    if str(v).strip().lower() not in ("observe", "enforce"):
+        raise ValueError("must be 'observe' or 'enforce'")
+
+
+# Mode switch for the host-port refusal above. DEFAULT observe: on the
+# embedded worker (every CE install) MOD reaches an exposed stack service only
+# through its published host port, so refusing would break stack-call and App
+# routes. Flip to enforce only after a MOD-internal dial path exists
+# (tracker 12-01.MOD-ONLY-INGRESS-INTERNAL-DIAL).
+register(
+    "stacks.host_ports_enforce",
+    str,
+    "observe",
+    restart_required=False,
+    group="stacks",
+    validator=_validate_host_ports_mode,
+    description="observe (default): a stack that publishes a host port is "
+                "allowed and a loud warning is logged. enforce: such stacks "
+                "are refused unless the exception route applies. Leave on "
+                "observe until MOD has its own internal path to stacks; "
+                "enforcing earlier breaks stacks on the embedded worker.",
+)
+
 # ---------------------------------------------------------------------------
 # GSEC FX.157.p2b (Q144=A host hardening) — new-failure diff alerts.
 # The weekly OFFLINE host check (CORE/startup/scripts/hardening-check.sh,
@@ -10109,10 +10338,12 @@ register(
                 "cannot run is recorded ok=false and the job does not land "
                 "on that card.",
 )
+from utils.registries import platform_image as _platform_image  # noqa: E402
+
 register(
     "worker.gpu_tenant_scrub_image",
     str,
-    "ghcr.io/modtim/base-cuda:12.4-python3.11",
+    _platform_image("base-cuda:12.4-python3.11"),
     group="worker",
     description="GSEC FX.80 p3 — the image the scrub helper runs in. Default "
                 "is the MOD Core CUDA base the node builder already hands "
@@ -11388,6 +11619,23 @@ register(
                 "affects another tenant.",
 )
 register(
+    "worker.warm_daemon_enabled",
+    bool,
+    False,
+    restart_required=False,
+    group="worker",
+    description=_WARM_POOL_HELP + "Daemon mode is the second TENANT switch "
+                "(written per tenant, scope='tenant', by a tenant admin): a "
+                "node that keeps a long-lived server in its warm container "
+                "(warm_policy mode 'daemon', with the node author's stateless "
+                "attestation) only runs that way when this switch AND "
+                "worker.warm_pool_enabled are on for the tenant and the "
+                "platform allowance worker.warm_pool_allowed is on. In daemon "
+                "mode the node's process memory is kept between calls, so only "
+                "turn this on for nodes you trust to keep no per-call data. "
+                "Never shared with another tenant. Off by default.",
+)
+register(
     "worker.warm_pool_allowed",
     bool,
     True,
@@ -11400,6 +11648,20 @@ register(
                 "a node flags warm_policy AND a tenant admin turns "
                 "worker.warm_pool_enabled on. Delivered to workers by "
                 "heartbeat.",
+)
+register(
+    "worker.warm_pool_memory_budget_mb",
+    int,
+    0,
+    restart_required=False,
+    group="worker",
+    description=_WARM_POOL_HELP + "Memory budget in MB for the warm containers "
+                "on one worker: when the memory the idle and busy warm "
+                "containers declared (each node's max_memory_mb) adds up to "
+                "more than this, the least recently used IDLE warm containers "
+                "are stopped first; a container in the middle of a call is "
+                "never stopped. 0 (the default) means no memory-based "
+                "stopping. Platform scope; delivered to workers by heartbeat.",
 )
 
 
@@ -13129,6 +13391,140 @@ register(
                 "refused_limit_unreadable), never given this default. An "
                 "unreadable value here falls back to 100, never to "
                 "unlimited.",
+)
+
+
+# F-8 (review 1.1.3) - App-key node authoring ceilings. A per-App live-node cap
+# (paid default 200; CE has no quantity caps, so CE defaults to 0 = unlimited)
+# and a per-App create rate (a rate limit, not a quantity cap, so same on both).
+register(
+    "app_node_authoring.max_nodes_per_app",
+    int,
+    _ce_unlimited(200, unlimited=0),
+    validator=_validate_non_negative_int,
+    group="apps",
+    description="Most live nodes one App may register through "
+                "POST /v1/node-authoring/app-nodes (0 = unlimited). Stops a "
+                "leaked or looping App key flooding the node table, the "
+                "review queue and the image scanner.",
+)
+register(
+    "app_node_authoring.creates_per_minute",
+    int,
+    20,
+    validator=_validate_non_negative_int,
+    group="apps",
+    description="Per-App rate limit for POST /v1/node-authoring/app-nodes "
+                "(creates per minute across all of the App's keys; 0 = off). "
+                "Needs Redis to count; without it the per-App node cap above "
+                "is still enforced from the database.",
+)
+# 1.1.3 handoff scan gate - an App-authored node whose image scan found
+# CRITICAL vulnerabilities does not run while this is on. A node still pending
+# (or whose scan failed) never runs regardless of this setting.
+register(
+    "nodes.app_scan_block_on_critical",
+    bool,
+    True,
+    group="apps",
+    description="Block nodes registered by an App from running when their "
+                "image scan found critical vulnerabilities. Nodes whose scan "
+                "is still pending or failed never run until the scan passes "
+                "or an administrator approves them.",
+)
+register(
+    "app_directory.reads_per_minute",
+    int,
+    240,
+    validator=_validate_non_negative_int,
+    group="apps",
+    description="Per-App ceiling for the App directory lookups "
+                "(GET /v1/apps/directory/users/*) across all of the App's "
+                "keys (0 = off). Each key keeps its own 120/min limit too.",
+)
+
+def _validate_app_image_registry_allowlist(value: list) -> None:
+    """Prefix grammar for nodes.app_image_registry_allowlist: non-empty plain
+    strings, no whitespace / control chars, no scheme, no '..', max 50 entries
+    and 255 chars each — so a malformed list is refused at the settings write
+    path (400) instead of silently loosening the check in node_admission."""
+    if not isinstance(value, list):
+        raise ValueError(f"expected a list, got {type(value).__name__}")
+    if len(value) > 50:
+        raise ValueError("at most 50 registry prefixes")
+    for p in value:
+        if (not isinstance(p, str) or not p or len(p) > 255
+                or ".." in p or any(ch.isspace() or ord(ch) < 32 for ch in p)):
+            raise ValueError(
+                f"registry prefix rejected: {p!r}")
+
+
+# 12-01.APP-HANDOFF-DIGEST (V:1.1.3) — app-key node authoring image policy.
+# Every app-authored image ref is pinned by digest (node_admission.py
+# _APP_IMAGE_DIGEST_RE, hard-coded, not a knob: a tag can be re-pointed after
+# approval). These two settings are the OPTIONAL trusted-registry layer on top:
+# the allow-list is a list of registry/project prefixes, EMPTY = permissive
+# (the CE default — no gate, no licence wall), and an unlisted ref only ever
+# REFUSES when nodes.app_image_registry_enforce is true. An unlisted ref always
+# leaves a WARNING so the operator sees it. Never a quantity cap.
+register(
+    "nodes.app_image_registry_allowlist",
+    list,
+    [],
+    validator=_validate_app_image_registry_allowlist,
+    group="nodes",
+    description="Registry/project prefixes an APP key may author node images "
+                "under (POST /v1/node-authoring/app-nodes), e.g. "
+                "'<registry>/modtim/', 'registry:5000/tenant-'. "
+                "Default [] = permissive: every digest-pinned ref is accepted "
+                "on every edition. When the list is non-empty and a ref starts "
+                "with none of the prefixes, the install logs a WARNING "
+                "('app-authored node image from unlisted registry') and refuses "
+                "only if nodes.app_image_registry_enforce is on. PLATFORM ROW "
+                "ONLY (FIX-REVIEW-REGISTRY-113-1202 M7): a tenant-scoped write "
+                "to this key is refused on the generic settings API and the "
+                "app-key check ignores tenant rows, so no tenant can widen or "
+                "disable the install's registry policy. Platform-authored and "
+                "admin-authored nodes are never affected by this list.",
+)
+register(
+    "nodes.app_image_registry_enforce",
+    bool,
+    False,
+    group="nodes",
+    description="Turn the app-key registry allow-list into a hard gate. False "
+                "(default, CE included): an app-authored image from a registry "
+                "outside nodes.app_image_registry_allowlist is accepted with a "
+                "WARNING. True: it is refused (422). Has no effect while the "
+                "allow-list is empty — there is nothing to be outside of. "
+                "PLATFORM ROW ONLY (FIX-REVIEW-REGISTRY-113-1202 M7): a tenant "
+                "cannot turn this gate off for its own tenant — the generic "
+                "settings API refuses a tenant-scoped write (403) and the "
+                "app-key check reads the platform row only.",
+)
+
+
+# FIX-SWEEP-IDLE-AND-DOUBLE-DISPATCH-113-1202 (V:1.1.3) — the wedged-run sweep's
+# idle grace. Owner owner 12-02: "30 minutes is a lifetime". A run whose next node
+# never got dispatched used to wait 30 min for the sweep tick; the grace is now
+# 120 s (a dispatched node's next task lands within SECONDS of its parent
+# completing, so 120 s is still ~20x past any normal between-node gap) and the
+# re-drive is idempotent (routers/worker_tasks.py._lock_node_run_for_dispatch:
+# the sweep and a normal cascade take the SAME node_run row lock, so they cannot
+# both enqueue one node_run). Registered on EVERY edition — this is a tunable,
+# not a paid feature — and clamped in the reader (>= 30 s) so a mis-set value
+# cannot turn the sweep into a per-tick re-drive loop.
+register(
+    "dispatch.wedged_run_idle_seconds",
+    int,
+    120,
+    env_fallback="MOD_WEDGED_RUN_IDLE_SECONDS",
+    validator=_validate_non_negative_int,
+    group="dispatch",
+    description="Seconds a RUNNING workflow run may sit with every task row "
+                "terminal and an un-enqueued frontier node before the wedged-run "
+                "sweep re-drives it (floor 30 s). Default 120: recovery in about "
+                "two minutes instead of half an hour.",
 )
 
 

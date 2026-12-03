@@ -514,6 +514,24 @@ _PUBLIC_FIRST_PARTY_CLIENTS = frozenset(filter(None, (
 MAX_REFRESH_PAYLOAD_SEGMENT_BYTES = 8192
 
 
+def _is_public_app_client(client_id: str) -> bool:
+    """True for the per-app OIDC client id shape (KeycloakAdmin.app_client_id:
+    ``mod-app-<tenant_id>-<slug>``). Those clients are PUBLIC (no server-held
+    secret), so a refresh for one must not carry a client_secret.
+
+    BUILD-APP-CLIENT-DEVICE-GRANT-113 (V:1.1.3): the app-client id is the only
+    first-party client family whose ids are dynamic (one per app), so it is
+    matched by shape instead of the static allowlist. The shape is exactly the
+    one ensure_app_client mints: the ``mod-app-`` prefix plus a numeric tenant
+    id and a non-empty slug.
+    """
+    if not isinstance(client_id, str) or not client_id.startswith("mod-app-"):
+        return False
+    rest = client_id[len("mod-app-"):]
+    tenant_part, sep, slug_part = rest.partition("-")
+    return bool(sep) and tenant_part.isdigit() and bool(slug_part)
+
+
 def _token_audience_client(refresh_token: str) -> Optional[str]:
     """Unverified azp of a refresh token, accepted only if first-party.
 
@@ -1301,6 +1319,21 @@ class KeycloakAdmin:
         hostname = app.hostname or f"{app.slug}.{base}"
         origin = f"{proto}://{hostname}"
 
+        # BUILD-APP-CLIENT-DEVICE-GRANT-113 (V:1.1.3, owner Tim 12-01: opt-in
+        # per app, default OFF): the Keycloak device-authorization grant ON
+        # THIS app's own client, so a non-browser tool (Scarecrow MCP, laptop
+        # CLI) can sign in against the app client and mint a Bearer the app
+        # ingress accepts (azp == this app's client). The opt-in lives in the
+        # app's forward_auth_config JSONB under `device_login_opt_in`
+        # (services/app_forward_auth.device_login_opt_in_for). The attribute
+        # is ALWAYS written — attributes are replaced wholesale on every
+        # ensure (merged = {**existing, **config}) — so "false" explicitly
+        # clears a grant that was enabled out-of-band, and the default stays
+        # OFF unless the app opts in (the old §2.1 "no device grant" design
+        # decision is now an opt-in, not an absence).
+        from services.app_forward_auth import device_login_opt_in_for
+        device_grant = "true" if device_login_opt_in_for(app) else "false"
+
         config = {
             "clientId": client_id,
             "name": f"MOD App {app.slug}",
@@ -1317,6 +1350,7 @@ class KeycloakAdmin:
             "webOrigins": [origin],
             "attributes": {
                 "pkce.code.challenge.method": "S256",
+                "oauth2.device.authorization.grant.enabled": device_grant,
             },
             # BUG B86h: on Keycloak >= 25 the `sub` claim is delivered by the
             # `basic` client scope. Without it an app access token has no `sub`,

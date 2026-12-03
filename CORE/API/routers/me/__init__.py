@@ -123,6 +123,10 @@ def get_current_user_profile(
     # We need to convert to dict and add the field since it's not in the DB model
     user_dict = {
         **{c.name: getattr(current_user, c.name) for c in current_user.__table__.columns},
+        # FIX-SCARECROW-SMALL-ASKS-113 [V:1.1.3] (ask 3) — the tenant NAME next
+        # to tenant_id (the caller's own tenant row only; groups stay out).
+        'tenant_name': (current_user.tenant.name
+                        if current_user.tenant is not None else None),
         'custom_role': current_user.custom_role,
         'has_custom_registry_access': has_custom_registry,
         'seats_used': seats_used,
@@ -150,7 +154,7 @@ def update_current_user_profile(
     return crud.update_user_profile(db=db, db_user=current_user, profile_update=profile_update)
 
 
-from . import identity_tenancy, iam_permissions, auth_apikeys, mfa, ui_view  # noqa: E402
+from . import identity_tenancy, iam_permissions, auth_apikeys, mfa, ui_view, callable_stacks  # noqa: E402
 
 router.include_router(identity_tenancy.router)
 router.include_router(iam_permissions.router)
@@ -161,6 +165,9 @@ router.include_router(mfa.router)
 # UI VIEW display preference (user|devops|sysadmin) on the existing UserSetting
 # JSONB table (key ui_view_v1). Display only; no access check changes.
 router.include_router(ui_view.router)
+# BUILD-CALLABLE-STACKS-ENDPOINT-113 [V:1.1.3] — GET /v1/me/callable-stacks: the stacks
+# the caller may call through MOD (stack-call grants model; not stack:author).
+router.include_router(callable_stacks.router)
 
 # Backward-compat re-exports (callers/tests import these off routers.me)
 from .identity_tenancy import (  # noqa: E402,F401

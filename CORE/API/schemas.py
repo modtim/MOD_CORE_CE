@@ -73,6 +73,11 @@ class User(UserBase):
     id: int
     keycloak_user_id: str
     tenant_id: int  # Tenant ID for multi-tenancy
+    # FIX-SCARECROW-SMALL-ASKS-113 [V:1.1.3] (Scarecrow ask 3) — the tenant NAME
+    # next to tenant_id, so a service (mod-cli, an MCP helper) can label the
+    # caller's tenant without an admin lookup. Additive only: the caller's OWN
+    # tenant row, never a group list (groups stay out, owner decision).
+    tenant_name: Optional[str] = None
     status: UserStatus
     # models.User's default=0 is Python-side only, so rows written by raw SQL
     # (smoke/bootstrap users) carry NULL; serialize those as 0 rather than 500.
@@ -1001,6 +1006,49 @@ class WorkflowUpsertResult(BaseModel):
     created: bool = Field(default=False, description="True when the workflow row was created")
     version_created: bool = Field(default=False, description="True when a new version was appended")
     app_scope_added: bool = Field(default=False, description="True when the app scope list changed")
+
+
+# --- DOROTHY-4 113: one-call app bundle (POST /v1/apps/{app_id}/install-bundle) ---
+class AppBundleWorkflow(BaseModel):
+    """One workflow of an app bundle: the same fields as the by-slug upsert body
+    plus its slug. Never carries a tenant or an app id (both come from the
+    caller and the path)."""
+    model_config = ConfigDict(extra="forbid")
+    slug: constr(min_length=1, max_length=150) = Field(description="Per-tenant workflow slug (upsert key)")
+    name: constr(min_length=1, max_length=255) = Field(description="Workflow display name")
+    graph_json: dict = Field(description="Full graph JSON {nodes:[...], edges:[...]}")
+    required_nodes: List[constr(max_length=255)] = Field(default_factory=list, description="Node kinds this workflow needs")
+    description: Optional[constr(max_length=2000)] = Field(default=None, description="Optional free-form description")
+
+
+class AppBundleInstallRequest(BaseModel):
+    """Body of the one-call app installer. Idempotent by workflow slug."""
+    model_config = ConfigDict(extra="forbid")
+    nodes: List[constr(min_length=1, max_length=255)] = Field(default_factory=list, description="Node kinds the bundle needs; each must already be available to the tenant (the call reports every missing one)")
+    workflows: List[AppBundleWorkflow] = Field(default_factory=list, description="Workflows to create or append a version to, and add to the App's scope")
+    dry_run: bool = Field(default=False, description="Validate everything and report what would change, write nothing")
+    consent_hash: Optional[constr(max_length=128)] = Field(default=None, description="Approval of this exact bundle version: the consent_hash returned by a dry_run of the same body. Required for a real install (dry_run=false); a missing or stale value is a 409")
+
+
+class AppBundleWorkflowResult(BaseModel):
+    slug: str
+    workflow_id: Optional[int] = None
+    version_id: Optional[int] = None
+    created: bool = False
+    version_created: bool = False
+    app_scope_added: bool = False
+    would_create: Optional[bool] = Field(default=None, description="dry_run only")
+    would_add_version: Optional[bool] = Field(default=None, description="dry_run only")
+
+
+class AppBundleInstallResult(BaseModel):
+    app_id: int
+    dry_run: bool = False
+    nodes: List[str] = Field(default_factory=list, description="Every node kind checked (bundle nodes + each workflow's required_nodes), all available")
+    workflows: List[AppBundleWorkflowResult] = Field(default_factory=list)
+    changed: bool = Field(default=False, description="False on an idempotent re-run (nothing written)")
+    consent: Optional[dict] = Field(default=None, description="dry_run only: the plain-language consent summary {summary, plain_language, consent_hash} for this bundle version")
+    consent_hash: Optional[str] = Field(default=None, description="Hash of the canonical consent summary (dry_run: send it back on the real install to approve; real install: the hash that was approved)")
 
 
 class SlugLookupResponse(BaseModel):
@@ -2311,11 +2359,15 @@ def _validate_native_recipe_metadata(custom_metadata):
 # no migration). This is switch 1 of 2 (default OFF = key absent): the stamp
 # onto a task also needs the tenant-admin switch (worker.warm_pool_enabled)
 # and the platform kill switch (worker.warm_pool_allowed). Slice 1 is exec mode
-# only: every call is a NEW process, so a node's own memory never carries
-# over. Daemon mode keeps process memory the platform cannot clear and is a
-# later slice, so it is refused here with a clear error.
+# mode: every call is a NEW process, so a node's own memory never carries
+# over. Daemon mode (KEEP-WARM-DAEMON-MODE-1.1.3) keeps a node server alive;
+# it needs the author's stateless attestation and a daemon_cmd here, and a
+# second tenant-admin switch (worker.warm_daemon_enabled) at stamp time.
 WARM_POLICY_KEYS = frozenset(
-    {"enabled", "mode", "idle_seconds", "max_memory_mb", "max_calls"})
+    {"enabled", "mode", "idle_seconds", "max_memory_mb", "max_calls",
+     "daemon_cmd", "reset_cmd", "stateless"})
+WARM_CMD_MAX_ARGS = 64
+WARM_CMD_ARG_MAX_LEN = 1024
 WARM_POLICY_IDLE_DEFAULT = 120
 WARM_POLICY_IDLE_MAX = 3600
 WARM_POLICY_MAX_MEMORY_MB_MAX = 65536  # 64 GiB: a sanity bound per container
@@ -2332,12 +2384,27 @@ def _warm_int(name, value, lo, hi):
     return value
 
 
+def _warm_cmd(name, value, required):
+    if value is None:
+        if required:
+            raise ValueError(f"custom_metadata.warm_policy.{name} is required in daemon mode")
+        return []
+    if (not isinstance(value, list) or not value
+            or len(value) > WARM_CMD_MAX_ARGS
+            or any(not isinstance(a, str) or not a or len(a) > WARM_CMD_ARG_MAX_LEN
+                   for a in value)):
+        raise ValueError(
+            f"custom_metadata.warm_policy.{name} must be a non-empty list of "
+            f"at most {WARM_CMD_MAX_ARGS} non-empty strings")
+    return list(value)
+
+
 def _validate_warm_policy_metadata(custom_metadata):
     """Validate `custom_metadata.warm_policy`; absent => no warm policy.
 
-    Accepted: {enabled: bool, mode: 'exec', idle_seconds: 1..3600 (default
+    Accepted: {enabled: bool, mode: 'exec'|'daemon', idle_seconds: 1..3600 (default
     120), max_memory_mb: 1..65536 (optional), max_calls: 1..1000 (default
-    100)}. Unknown keys and mode 'daemon' are rejected. Returns a copy with
+    100), daemon mode also daemon_cmd, stateless: true, reset_cmd?}. Unknown keys are rejected. Returns a copy with
     defaults filled in; never mutates the caller's dict."""
     if not isinstance(custom_metadata, dict) or "warm_policy" not in custom_metadata:
         return custom_metadata
@@ -2354,17 +2421,16 @@ def _validate_warm_policy_metadata(custom_metadata):
     if not isinstance(enabled, bool):
         raise ValueError("custom_metadata.warm_policy.enabled must be a boolean")
     mode = wp.get("mode", "exec")
-    if mode == "daemon":
-        raise ValueError(
-            "custom_metadata.warm_policy.mode 'daemon' is not available yet: "
-            "daemon mode keeps process memory between calls, which the "
-            "platform cannot clear. Only 'exec' (a new process per call) is "
-            "supported.")
-    if mode != "exec":
-        raise ValueError("custom_metadata.warm_policy.mode must be 'exec'")
+    if mode not in ("exec", "daemon"):
+        raise ValueError("custom_metadata.warm_policy.mode must be 'exec' or 'daemon'")
+    if mode == "exec":
+        for _k in ("daemon_cmd", "reset_cmd", "stateless"):
+            if _k in wp:
+                raise ValueError(
+                    f"custom_metadata.warm_policy.{_k} is only valid with mode 'daemon'")
     out = {
         "enabled": enabled,
-        "mode": "exec",
+        "mode": mode,
         "idle_seconds": _warm_int(
             "idle_seconds", wp.get("idle_seconds", WARM_POLICY_IDLE_DEFAULT),
             1, WARM_POLICY_IDLE_MAX),
@@ -2376,6 +2442,21 @@ def _validate_warm_policy_metadata(custom_metadata):
         out["max_memory_mb"] = _warm_int(
             "max_memory_mb", wp["max_memory_mb"],
             1, WARM_POLICY_MAX_MEMORY_MB_MAX)
+    if mode == "daemon":
+        # Daemon mode keeps the node's process memory between calls, which the
+        # platform cannot inspect or clear: the author must attest the node is
+        # stateless and name the server command. (The tenant admin switch is
+        # checked when the task is stamped.)
+        if wp.get("stateless") is not True:
+            raise ValueError(
+                "custom_metadata.warm_policy.stateless must be true in daemon "
+                "mode: it is the node author's attestation that the daemon "
+                "keeps no per-call data in memory")
+        out["stateless"] = True
+        out["daemon_cmd"] = _warm_cmd("daemon_cmd", wp.get("daemon_cmd"), required=True)
+        reset = _warm_cmd("reset_cmd", wp.get("reset_cmd"), required=False)
+        if reset:
+            out["reset_cmd"] = reset
     result = dict(custom_metadata)
     result["warm_policy"] = out
     return result
@@ -2490,6 +2571,31 @@ class NodeDefinitionBase(BaseModel):
             "byte. System nodes and image-mode nodes leave this NULL."
         ),
     )
+
+def normalise_allowed_egress_for_read(v):
+    """Read-path tolerance for ``allowed_egress`` stored in either shape.
+
+    A string entry becomes the ``{host, ports, protocol}`` dict the response
+    models declare (grammar parsed by ``egress_allowlist``; an unparseable
+    string degrades to ``{"host": <str>}`` rather than raising). Dict entries
+    pass through unchanged; anything else is dropped. Never raises.
+    """
+    if not isinstance(v, list):
+        return v
+    out = []
+    for item in v:
+        if isinstance(item, dict):
+            out.append(item)
+        elif isinstance(item, str) and item.strip():
+            try:
+                from services.egress_allowlist import compile_allowlist
+                ent = compile_allowlist([item])[0]
+                out.append({"host": ent.host, "ports": list(ent.ports),
+                            "protocol": "tcp"})
+            except Exception:
+                out.append({"host": item.strip()})
+    return out
+
 
 def _strict_node_allowed_egress(v):
     """Shared strict validation for ``allowed_egress`` on write-path models.
@@ -2749,6 +2855,17 @@ class NodeDefinition(NodeDefinitionBase):
             return v
         return None
 
+    # NODES-LIST-500 [V:1.1.3]: some writers (egress backfill / approval
+    # paths) store ``allowed_egress`` as a list of grammar strings
+    # (``"host"`` / ``"host:443"``) instead of ``{host, ports, protocol}``
+    # dicts. The read model declares dicts, so one such row 500'd the whole
+    # list route. Normalise on READ only; stored data and the egress check
+    # itself are untouched.
+    @field_validator("allowed_egress", mode="before")
+    @classmethod
+    def _normalise_allowed_egress_read(cls, v):
+        return normalise_allowed_egress_for_read(v)
+
 
     @field_validator("input_schema", "output_schema", mode="before")
     @classmethod
@@ -2885,6 +3002,10 @@ class CatalogItem(BaseModel):
 # It exposes only author-appropriate manifest fields; identity/tenant/role and
 # every privileged attribute are derived server-side and are intentionally NOT
 # present here, so a caller cannot mint a system/cross-tenant/published node.
+_EXTERNAL_NODE_MAX_LEN = {"name": 100, "type": 100, "description": 4000,
+                          "image": 255, "process_type": 255}
+
+
 class ExternalNodeAuthoringRequest(BaseModel):
     """Register (source='image') or build-and-register (source='dockerfile') a
     self-built node. No server-side LLM/codegen is involved on either path."""
@@ -2940,6 +3061,37 @@ class ExternalNodeAuthoringRequest(BaseModel):
             "None/empty = default-deny (internal-only network)."
         ),
     )
+
+    # F-7 (review 1.1.3): limits live in validators (not Field constraints) so
+    # the published OpenAPI schema stays byte-identical. A NUL byte or an
+    # over-long value would otherwise reach Postgres and raise (-> 500).
+    @field_validator("name", "type", "description", "image", "process_type",
+                     "dockerfile")
+    @classmethod
+    def _no_nul_and_max_len(cls, v, info):
+        if isinstance(v, str):
+            if "\x00" in v:
+                raise ValueError("NUL characters are not allowed")
+            cap = _EXTERNAL_NODE_MAX_LEN.get(info.field_name)
+            if cap is not None and len(v) > cap:
+                raise ValueError(f"{info.field_name} is longer than {cap} characters")
+            if info.field_name in ("name", "type") and not v.strip():
+                raise ValueError(f"{info.field_name} must not be empty")
+        return v
+
+    @field_validator("cost_in_credits")
+    @classmethod
+    def _credits_range(cls, v):
+        if v < 0 or v > 1_000_000:
+            raise ValueError("cost_in_credits must be between 0 and 1000000")
+        return v
+
+    @field_validator("container_timeout")
+    @classmethod
+    def _timeout_range(cls, v):
+        if v < 0 or v > 86400:
+            raise ValueError("container_timeout must be between 0 and 86400")
+        return v
 
     @field_validator("egress_domains")
     @classmethod

@@ -13,9 +13,11 @@ exists on the host at all, so this works on native Linux **and** on Docker Deskt
 WSL2, where a shared-mount pattern cannot work.
 
 - **Ciphertext lives here:** `${VERSITYGW_CIPHER_PATH:-/var/lib/mod/versitygw-ciphertext}/<tenant slug>`
-  (the slug comes from `CE_TENANT_SLUG`, default `t1`) and
-  `${VALKEY_CIPHER_PATH:-/var/lib/mod/valkey-ciphertext}/data` (fixed `data` leaf, no slug).
-  Both hold only encrypted bytes — on disk you never see the plain files.
+  (the slug comes from `CE_TENANT_SLUG`, default `t1`),
+  `${VALKEY_CIPHER_PATH:-/var/lib/mod/valkey-ciphertext}/data` (fixed `data` leaf, no slug) and
+  `${QDRANT_CIPHER_PATH:-/var/lib/mod/qdrant-ciphertext}/data` (the Knowledge Base vectors,
+  also a fixed `data` leaf, no slug).
+  All three hold only encrypted bytes — on disk you never see the plain files.
 - **Back up:** the ciphertext dirs **and** the passphrase file
   (the persistent passphrase file `/var/lib/mod/gocryptfs-pass`, `0600`, root-owned, next to
   the ciphertext dirs; the stores mount this exact file read-only at `/run/secrets/gocryptfs-pass`

@@ -66,7 +66,16 @@ RUN if [ -n "$RELEASE_PUB_KEY_PEM" ]; then \
 # input. Placeholder values ("docker", "dev", empty) are refused by the
 # release publisher so nothing accidentally ships.
 ARG VERSION
-RUN VERSION="${VERSION:-$(cat /build/VERSION 2>/dev/null | head -n1 | tr -d '[:space:]' || echo dev)}" && \
+# A VERSION build arg that is not vX.Y.Z[-pre] (e.g. the bare edition word
+# "ce" a CE head-build once passed as WORKER_VERSION) is IGNORED and the
+# committed CORE/Worker/VERSION is used instead: a non-semver value baked in
+# here becomes the release manifest version and every worker then shows an
+# endless "update to ce".
+RUN VERSION="${VERSION:-}" && \
+    if ! echo "$VERSION" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+([-+][0-9A-Za-z.+-]+)?$'; then \
+      [ -z "$VERSION" ] || echo "WARNING: ignoring non-semver VERSION build arg '$VERSION'; using /build/VERSION"; \
+      VERSION="$(cat /build/VERSION 2>/dev/null | head -n1 | tr -d '[:space:]' || echo dev)"; \
+    fi && \
     echo "$VERSION" > /VERSION && \
     echo "Building worker release: $VERSION"
 

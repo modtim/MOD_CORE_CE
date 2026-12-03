@@ -132,6 +132,44 @@ var scratchTmpfsOpts = map[string]string{
 	"/home":    "rw,size=32m,mode=0755",
 }
 
+// APP-HANDOFF-RUNTIME-113 [V:1.1.3] — the APP-AUTHORED NODE PROFILE.
+//
+// An App-authored node (POST /v1/node-authoring/app-nodes: code the CUSTOMER
+// wrote, namespaced app<app_id>_<kind>, ownership-stamped in
+// custom_metadata["app_id"]) always runs in the HARDENED profile: every p1a/
+// p1b knob resolves to "enforce" for it, whatever the fleet-wide setting says,
+// and the per-node exception table can NEVER relax one for it. Platform/system
+// nodes and ordinary tenant nodes keep their existing per-setting behaviour
+// byte-for-byte — this layer only ever ADDS a floor for app-authored nodes.
+//
+// The API decides which node is app-authored (it owns the ownership stamp) and
+// says so with the platform-reserved container_env key MOD_APP_AUTHORED_NODE,
+// which is in the API's TENANT_RESERVED_CONTAINER_ENV (routers/worker_tasks.py)
+// exactly like MOD_GOV_UNDECLARED_INTERNAL_ONLY: a tenant cannot forge it, the
+// API stamps it at the dispatch choke point, and its absence means "not an
+// app node" — the pre-existing behaviour, never a widening.
+const appAuthoredMarker = "MOD_APP_AUTHORED_NODE"
+
+// appNode*Floor are the resource floors the app profile requires when the
+// payload/executor left a resource UNLIMITED. They never go BELOW a cap the
+// node already has (applyLimitFloor only writes where unlimited), so a node
+// with its own declared budget is untouched; these only close an uncapped
+// resource. pids matches the executor's own fork-bomb default (4096).
+const (
+	appNodePidsFloor     = int64(4096)
+	appNodeMemoryFloorMB = int64(8192)
+	appNodeCpuFloorCores = int64(4)
+)
+
+// appAuthored reports whether the API stamped this task's node as app-authored.
+func appAuthored(p transport.TaskPayload) bool {
+	if p.ContainerEnv == nil {
+		return false
+	}
+	_, ok := p.ContainerEnv[appAuthoredMarker]
+	return ok
+}
+
 // nodeLockdownUID is the uid node containers drop to when
 // worker.node_lockdown_nonroot is enforced. 65534 is the nobody-adjacent
 // uid the worker already uses for its egress-proxy sidecar (egress_proxy.go
@@ -189,6 +227,22 @@ type LockdownPlan struct {
 	// so the report line names which knobs the exception touched and the API
 	// can resolve the recorded reason off the row itself.
 	RelaxedFlags []string
+	// APP-HANDOFF-RUNTIME-113: the app-authored-node profile verdict. AppNode
+	// is the API's stamp (container_env MOD_APP_AUTHORED_NODE); AppExemptBlocked
+	// and RelaxedFlagsIgnored name an exception row the operator wrote for an
+	// app node that this layer REFUSED to honour.
+	AppNode, AppExemptBlocked bool
+	RelaxedFlagsIgnored []string
+	// "No host mounts" for an app node is AUDITED, not silently rewritten:
+	// HostBinds lists the bind SOURCES that are host paths (a bind whose source
+	// starts with "/" — a named volume's source never does). The executor only
+	// ever builds named-volume binds (/data, checkpoint), the read-only platform
+	// CA bundle and the read-only GPU device bridges, so this list is the
+	// evidence the owner reads; the one host path that WOULD be an escape
+	// surface (the raw daemon socket) is closed by dockproxy.go's ENFORCE proxy
+	// instead. Dropping a GPU bridge here would break a GPU app node, so this
+	// layer reports it and leaves the decision to the owner.
+	HostBinds []string
 	// FX.115 p4: the runtime knob's verdict. Gvisor is the usual mode triple;
 	// the extra fields below are the ONLY place this layer can tell the owner
 	// WHY it did not switch, since a missing runsc and a GPU node both mean
@@ -560,6 +614,21 @@ func applyNodeLockdown(
 	p transport.TaskPayload,
 ) LockdownPlan {
 	nr, cd, np, sc, rf, pd, mm, cc := modes(t)
+	// APP-HANDOFF-RUNTIME-113: an app-authored node is pinned to the hardened
+	// profile BEFORE anything else resolves, so neither a fleet-wide "off" nor
+	// a per-node exception row can loosen it. The p1b/p1a knobs all go to
+	// "enforce"; the gVisor runtime knob stays at its fleet setting (it is a
+	// HOST capability whose absence must stay fail-soft, and forcing it would
+	// break a host with no runsc — the note in the report still says why).
+	appNode := appAuthored(p)
+	if appNode {
+		nr = "enforce"
+		cd = "enforce"
+		np = "enforce"
+		sc = "enforce"
+		rf = "enforce"
+		pd, mm, cc = "enforce", "enforce", "enforce"
+	}
 	// FX.115 p4: the runtime knob is resolved here so the p3 relaxation block
 	// below can switch it off for ONE node kind like every other flag.
 	gv := gvisorMode(t)
@@ -579,12 +648,54 @@ func applyNodeLockdown(
 	}
 	plan.SeccompProfile = seccompProfileName(t)
 	plan.PidsCap, plan.MemoryCapMB, plan.CPUCores = caps(t)
+	if appNode {
+		// "No host mounts" is AUDITED here, never silently rewritten: the bind
+		// SOURCES that are host paths (a named volume's source never starts
+		// with "/") are listed so the owner sees exactly what this container
+		// can reach. Rewriting them here would break the executor's own
+		// named-volume /data mount and the GPU bridges, which are not host
+		// paths; the raw daemon socket (the one host path that IS an escape
+		// surface) is closed by dockproxy.go's ENFORCE proxy, not here.
+		plan.HostBinds = hostBindSources(hc)
+		// The app profile REQUIRES the worker's own embedded node seccomp
+		// profile, not Docker's built-in default: "docker" is the fleet default
+		// and is a step DOWN from what sandbox.go already ships, so an app node
+		// is never left on it.
+		if plan.SeccompProfile != modNodeProfileName {
+			plan.SeccompProfile = modNodeProfileName
+		}
+		// A resource the fleet asked NO floor for still gets the app profile's
+		// floor (never BELOW a cap the node already declared — applyLimitFloor
+		// only writes where the resource is unlimited).
+		if plan.PidsCap <= 0 {
+			plan.PidsCap = appNodePidsFloor
+		}
+		if plan.MemoryCapMB <= 0 {
+			plan.MemoryCapMB = appNodeMemoryFloorMB
+		}
+		if plan.CPUCores <= 0 {
+			plan.CPUCores = appNodeCpuFloorCores
+		}
+	}
 	// The subject kind rides on the plan so the report (log line AND the
 	// task-result map) is keyed by it without the caller re-reading the
 	// payload. Trimmed: the exempt() match already trims, and the API groups
 	// on the same spelling.
 	plan.NodeKind = strings.TrimSpace(p.NodeKind)
-	plan.Exempt, plan.ExemptReason = exempt(t, p)
+	// APP-HANDOFF-RUNTIME-113: the per-node exception table can NEVER relax a
+	// flag for an app-authored node, and an app node is never exempt — the
+	// owner's decision is recorded in the report (app_exempt_blocked) so an
+	// operator who DID write such a row sees that it was ignored rather than
+	// silently getting a hardened container anyway.
+	plan.AppNode = appNode
+	if appNode {
+		blocked, _ := exempt(t, p)
+		plan.AppExemptBlocked = blocked
+		plan.Exempt = false
+		plan.ExemptReason = ""
+	} else {
+		plan.Exempt, plan.ExemptReason = exempt(t, p)
+	}
 	if plan.Exempt {
 		return plan
 	}
@@ -594,6 +705,23 @@ func applyNodeLockdown(
 	// Needed/Applied stay false and nothing is written; the report names the
 	// flag as relaxed so the API can quote the exception's reason.
 	relaxed := relaxedFlags(t, plan.NodeKind)
+	if appNode {
+		// The exception table is a TENANT convenience. An app-authored node
+		// gets no relaxation at all: the flags it WOULD have relaxed are
+		// reported (relaxed_flags_ignored) so the owner sees the row was
+		// ignored, and every knob stays at the app profile's "enforce".
+		if len(relaxed) > 0 {
+			for _, name := range []string{"nonroot", "capdrop", "noprivs",
+				"seccomp", "rootfs", "scratch_tmpfs", "limits_pids",
+				"limits_memory", "limits_cpu", "gvisor"} {
+				if relaxed[name] {
+					plan.RelaxedFlagsIgnored = append(
+						plan.RelaxedFlagsIgnored, name)
+				}
+			}
+			relaxed = map[string]bool{}
+		}
+	}
 	if len(relaxed) > 0 {
 		for _, name := range []string{"nonroot", "capdrop", "noprivs", "seccomp",
 			"rootfs", "scratch_tmpfs", "limits_pids", "limits_memory", "limits_cpu",
@@ -848,6 +976,31 @@ func scratchTmpfs(hc *container.HostConfig, writing bool) []string {
 	return added
 }
 
+// hostBindSources returns the bind SOURCES that are HOST paths — the ones an
+// app-authored node could reach outside the container. A named volume's source
+// never starts with "/" (the executor's /data and checkpoint mounts are named
+// volumes), so this list is empty for a normal node and names exactly the
+// host paths (GPU bridges, a CA bundle, a raw socket) when they exist. Sorted
+// so the report line is stable.
+func hostBindSources(hc *container.HostConfig) []string {
+	out := []string{}
+	if hc == nil {
+		return out
+	}
+	for _, b := range hc.Binds {
+		src := strings.TrimSpace(strings.Split(b, ":")[0])
+		if strings.HasPrefix(src, "/") {
+			out = append(out, src)
+		}
+	}
+	for i := 1; i < len(out); i++ {
+		for j := i; j > 0 && out[j] < out[j-1]; j-- {
+			out[j], out[j-1] = out[j-1], out[j]
+		}
+	}
+	return out
+}
+
 // bindDestinations maps every bind-mount destination path to true, for both
 // the "host:container[:mode]" and named-volume "volname:container[:mode]"
 // spellings the executor builds.
@@ -910,6 +1063,13 @@ func planMap(plan LockdownPlan) map[string]any {
 		// FX.115 p3: which flags the per-node exception table relaxed for THIS node
 		// (empty = no exception applied), so the API can quote each one's reason.
 		"relaxed_flags": plan.RelaxedFlags,
+		// APP-HANDOFF-RUNTIME-113: the app-authored-node profile verdict, so the
+		// API can prove per node kind that the hardened profile was in force and
+		// that an exception row against an app node was REFUSED, not honoured.
+		"app_node":              plan.AppNode,
+		"app_exempt_blocked":    plan.AppExemptBlocked,
+		"relaxed_flags_ignored": plan.RelaxedFlagsIgnored,
+		"app_host_binds":        plan.HostBinds,
 		// FX.115 p4: the runtime knob (hosted gVisor). gvisor_note is the
 		// fail-soft reason — "gpu_skipped" (GPU node, nvproxy not allowed) or
 		// "runsc_unavailable" (the daemon has no runsc registered) — so the
@@ -973,6 +1133,11 @@ func planFields(p transport.TaskPayload, plan LockdownPlan) []any {
 		"scratch_tmpfs", plan.ScratchTmpfs,
 		// FX.115 p3: the exception table's per-flag relaxation for this container.
 		"relaxed_flags", plan.RelaxedFlags,
+		// APP-HANDOFF-RUNTIME-113: same verdict as planMap.
+		"app_node", plan.AppNode,
+		"app_exempt_blocked", plan.AppExemptBlocked,
+		"relaxed_flags_ignored", plan.RelaxedFlagsIgnored,
+		"app_host_binds", plan.HostBinds,
 		// FX.115 p4: the runtime knob, same verdict as planMap.
 		"gvisor_mode", plan.Gvisor.Mode,
 		"gvisor_missing", plan.Gvisor.Missing,

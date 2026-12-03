@@ -97,7 +97,11 @@ func TestPreferLocalNoRepoDigestSkipsPull(t *testing.T) {
 func TestPreferLocalRepoDigestMismatchStillPulls(t *testing.T) {
 	calls := 0
 	e := worker(t, &calls, true, []string{norepoImage + "@" + registryDigest}, loadedConfigID)
-	if err := e.pullImage(context.Background(), norepoImage, transport.HarborCredentials{}, "sha256:9999999999999999"); err == nil {
+	// GPU-WORKER-PREFER-LOCAL-DIGEST: a real mismatch-pull is the PAID posture
+	// (registry creds present). An empty harbor block is the CE no-registry
+	// posture, where the local copy wins instead (see
+	// executor_prefer_local_noregistry_posture_test.go).
+	if err := e.pullImage(context.Background(), norepoImage, transport.HarborCredentials{Registry: "ghcr.io", Username: "u", Password: "p"}, "sha256:9999999999999999"); err == nil {
 		t.Fatal("a local image carrying a different RepoDigest must still pull")
 	}
 }

@@ -76,6 +76,17 @@ router = APIRouter(prefix="/platform/settings", tags=["Platform Settings"])
 # — this denylist only applies when a tenant_id is given.
 _TENANT_SCOPED_KMS_DENYLIST_PREFIX = "kms."
 
+# FIX-REVIEW-REGISTRY-113-1202 (V:1.1.3) M7 — the app-key registry policy is
+# PLATFORM-ONLY: a tenant row must never widen the allow-list or turn the
+# enforce gate off for its own tenant (a tenant-scoped `enforce=false` would
+# disable the gate for that tenant's app keys). utils/node_admission.py reads
+# the platform rows only; the write path refuses a tenant-scoped write/revert
+# for these keys here so a leaked row can never take effect.
+_TENANT_SCOPED_REGISTRY_DENYLIST_KEYS = frozenset({
+    "nodes.app_image_registry_allowlist",
+    "nodes.app_image_registry_enforce",
+})
+
 
 def _require_platform_admin(
     current_user: models.User = Depends(require_active_and_onboarded_user),
@@ -277,6 +288,13 @@ def update_platform_setting(key: str,
                    f"API; use the dedicated BYOK endpoints (/tenant/byok) or "
                    f"the platform clear-dark endpoint.",
         )
+    if payload.tenant_id is not None and key in _TENANT_SCOPED_REGISTRY_DENYLIST_KEYS:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"{key} is a platform-only app-key registry policy setting; "
+                   f"a tenant cannot widen the allow-list or turn the enforce "
+                   f"gate off for its own tenant.",
+        )
     # GSEC FX.80 p4a (owner Q63=A, hosted cloud only) — enterprise
     # dedicated-GPU promise: tenant-scoped `gpu.dedicated=true` requires
     # Cap.DEDICATED_GPU (403 otherwise). Checked BEFORE set_setting so a
@@ -381,6 +399,12 @@ def delete_platform_setting(key: str,
     setting to a weaker env/default -> 409 + audit (same shape as the
     PATCH path)."""
     _spec_for(key)
+    if tenant_id is not None and key in _TENANT_SCOPED_REGISTRY_DENYLIST_KEYS:
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"{key} is a platform-only app-key registry policy setting; "
+                   f"there is no tenant row to revert.",
+        )
     try:
         removed = psr.clear_setting(
             key, db=db, actor_user_id=admin.id, tenant_id=tenant_id)

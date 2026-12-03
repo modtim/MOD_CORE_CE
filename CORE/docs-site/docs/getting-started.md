@@ -46,8 +46,12 @@ detectable address it stays on this computer only and says so).
 Other install flags: `--no-pull` (offline use: start only the images already on
 this computer), `--no-start` (write `.env` and start nothing), `--bind ADDR`
 (the address the ports listen on, with `--lan`), `--keycloak-port N` (move the
-Keycloak host port off 8080) and `--enable-builder` (add the node builder to
-`.env` and exit). Run `./scripts/install.sh --help` for the full list.
+Keycloak host port off 8080), `--enable-builder` (add the node builder to
+`.env` and exit) and `--public-url URL` (set the public API origin the
+discovery document `GET /.well-known/mod-configuration` reports as `api_base`;
+defaults to `http://<detected-host>:8000` on `--lan` or
+`http://localhost:8000` otherwise). Run `./scripts/install.sh --help` for the
+full list.
 
 When you open it to your network, anyone on that network can reach the sign-in
 pages and traffic is plain HTTP, so use it on a network you trust. The

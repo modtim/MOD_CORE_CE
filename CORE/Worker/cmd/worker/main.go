@@ -767,6 +767,11 @@ func main() {
 		return exec.HostBoundPortsByProject(hbCtx)
 	})
 
+	// KEEP-WARM-1.1.3: idle keep-warm slot keys (tenant|digest|node) ride on
+	// every beat; placement uses them as a hint only (the pool re-checks the
+	// full key at acquire time).
+	hb.OnWarmSlots(exec.WarmSlotKeys)
+
 	hb.OnModelDownloads(func() []map[string]interface{} {
 		dl := executor.ScanModelDownloads()
 		if dl == nil {
@@ -1039,6 +1044,10 @@ func main() {
 			// Interface assertion so both APITransport (remote) and
 			// DirectTransport (embedded + datacenter) reach this code path.
 			if su, ok := tp.(transport.SelfUpdateChecker); ok {
+				// KEEP-WARM A3: while the manager says drain, the warm pool hands
+				// out nothing and retires idle containers now (busy ones retire
+				// when their call finishes); a cancelled drain re-opens it.
+				exec.WarmPoolSetDraining(su.Draining())
 				if su.Draining() && activeJobs.Load() == 0 {
 					// Drained — check if we should self-update
 					if avail, ver := su.UpdateAvailable(); avail && !su.ServerUpdating() {

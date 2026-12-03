@@ -126,7 +126,11 @@ func TestPreferLocalRealMismatchStillPulls(t *testing.T) {
 	e := preferLocal(t, &calls)
 	// The unreachable client makes the pull fail; what matters is that the
 	// verdict was "mismatch, fall through" (err != nil), never a cache hit.
-	if err := e.pullImage(context.Background(), b119CachedImage, transport.HarborCredentials{}, "sha256:9999990000000001"); err == nil {
+	// GPU-WORKER-PREFER-LOCAL-DIGEST: the mismatch-pull verdict is the PAID
+	// posture - the task carries registry creds. An empty harbor block is now
+	// the CE no-registry posture (nothing to pull from -> local copy wins), so
+	// this test must name a registry to keep proving the mismatch still pulls.
+	if err := e.pullImage(context.Background(), b119CachedImage, transport.HarborCredentials{Registry: "ghcr.io", Username: "u", Password: "p"}, "sha256:9999990000000001"); err == nil {
 		t.Fatal("a different digest must not be treated as a cache hit")
 	}
 	if calls < 1 {

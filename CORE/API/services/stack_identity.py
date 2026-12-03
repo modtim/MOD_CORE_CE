@@ -173,10 +173,51 @@ def resolve_stack_principal(db: Session, stack) -> models.User:
 # Deploy-time injection (the GX.S10 file-secret pipeline)
 # ---------------------------------------------------------------------------
 
-def internal_api_url() -> str:
+SETTING_API_TLS = "stacks.identity_api_tls"
+IDENTITY_ENV_API_CA = "MOD_API_CA_FILE"
+IDENTITY_CA_NAME = "api-ca.pem"
+INTERNAL_API_TLS_URL = "https://api-tls:443"
+
+
+def _api_tls_enabled(db=None) -> bool:
+    """True when stacks should reach the API over the internal TLS listener."""
+    if db is None:
+        return False
+    from services.platform_settings import get_setting
+    try:
+        return bool(get_setting(SETTING_API_TLS, db=db))
+    except Exception:  # a settings read must never break a deploy
+        return False
+
+
+def _internal_ca_pem() -> Optional[bytes]:
+    """PUBLIC internal-CA certificate (not a secret) from the API's bootstrap
+    bundle, or None when the bundle is not mounted."""
+    from utils.internal_tls import internal_ca_bundle
+    path = internal_ca_bundle()
+    if not path:
+        return None
+    try:
+        with open(path, "rb") as fh:
+            return fh.read() or None
+    except OSError:
+        return None
+
+
+def internal_api_url(db=None) -> str:
     """The internal API URL a stack container should call (same convention
-    as the node builder: API_INTERNAL_URL, default ``http://api:80``)."""
-    return os.getenv("API_INTERNAL_URL", "http://api:80")
+    as the node builder: API_INTERNAL_URL, default ``http://api:80``).
+
+    11-30.INTERNAL-API-TLS (1.1.3): with ``stacks.identity_api_tls`` on AND a
+    CA bundle present, the URL becomes the TLS terminator
+    (``API_INTERNAL_TLS_URL``, default ``https://api-tls:443``). An explicit
+    ``API_INTERNAL_URL`` always wins (operator override)."""
+    explicit = os.getenv("API_INTERNAL_URL")
+    if explicit:
+        return explicit
+    if _api_tls_enabled(db) and _internal_ca_pem() is not None:
+        return os.getenv("API_INTERNAL_TLS_URL", INTERNAL_API_TLS_URL)
+    return "http://api:80"
 
 
 def _iso8601_z(dt: datetime) -> str:
@@ -362,10 +403,21 @@ def apply_stack_identity(db: Optional[Session], stack, bundle: dict, spec: dict,
         # NO bundle["mounts"] entry on purpose: render_worker_spec would emit a
         # top-level ``secrets:`` stanza, which the dir-bind worker does not want.
         _add_volume_to_all_services(spec, IDENTITY_DIR_VOLUME)
-        _add_env_to_all_services(spec, {
-            IDENTITY_ENV_API_URL: internal_api_url(),
+        api_url = internal_api_url(db)
+        envmap = {
+            IDENTITY_ENV_API_URL: api_url,
             IDENTITY_ENV_FILE: IDENTITY_DIR_FILE,
-        })
+        }
+        if api_url.startswith("https://"):
+            # The CA certificate is public; it rides next to the token so the
+            # stack can verify the TLS hop (SSL_CERT_FILE-style clients).
+            bundle["secret_files"].append({
+                "name": f"{IDENTITY_DIR_NAME}/{IDENTITY_CA_NAME}",
+                "content_b64": base64.b64encode(_internal_ca_pem()).decode("ascii"),
+                "mode": 0o444,
+            })
+            envmap[IDENTITY_ENV_API_CA] = f"{IDENTITY_DIR_TARGET}/{IDENTITY_CA_NAME}"
+        _add_env_to_all_services(spec, envmap)
         logger.info("stack identity: dir-bind form (stack=%s)", stack.id)
         return True
 
@@ -376,8 +428,9 @@ def apply_stack_identity(db: Optional[Session], stack, bundle: dict, spec: dict,
         "dir_env": "MOD_SECRETS_DIR",
         "services": None,  # every service
     }
+    # Legacy single-file workers cannot carry the CA file: stay on http.
     _add_env_to_all_services(spec, {
-        IDENTITY_ENV_API_URL: internal_api_url(),
+        IDENTITY_ENV_API_URL: os.getenv("API_INTERNAL_URL", "http://api:80"),
         IDENTITY_ENV_FILE: IDENTITY_TARGET,
     })
     logger.info("stack identity: legacy single-file form (stack=%s)", stack.id)
@@ -397,6 +450,8 @@ from services.app_key_scope import (  # noqa: E402 — reuse, not reimplement
 _STACK_ALLOWLIST: tuple = (
     ("POST", "/v1/email/send", "none"),
     ("POST", "/v1/llm/chat/completions", "none"),
+    ("POST", "/v1/llm/embeddings", "none"),
+    ("POST", "/v1/llm/rerank", "none"),
     ("POST", "/v1/notifications", "none"),
     ("POST", "/v1/storage/scopes/stack/{stack_id}/links", "own-stack"),
     ("GET", "/v1/storage/scopes/stack/{stack_id}/objects", "own-stack"),

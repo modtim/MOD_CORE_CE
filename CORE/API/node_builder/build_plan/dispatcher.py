@@ -100,10 +100,13 @@ def dispatch_extraction(
     # have also typed.
     if source_repo_url:
         from .extractors.git import extract_git_plan
+        from node_builder.git_url import split_repo_url
+        source_repo_url, _web_ref = split_repo_url(source_repo_url)
         plan = extract_git_plan(
             db=db,
             tenant_id=tenant_id,
             repo_url=source_repo_url,
+            ref=_web_ref or "",
             node_name=node_name,
             input_type=input_type,
             output_type=output_type,
@@ -117,7 +120,8 @@ def dispatch_extraction(
         # through extract_git_plan — keeps the extractor signature
         # narrow.
         repo_docs_extract_id = _lookup_repo_docs_extract_id(
-            db, tenant_id=tenant_id, repo_url=source_repo_url, ref="",
+            db, tenant_id=tenant_id, repo_url=source_repo_url,
+            ref=_web_ref or "",
         )
         return DispatchResult(
             plan=plan, mode="git",

@@ -224,6 +224,23 @@ def variants_for_mode(plan: BuildPlan) -> list[VariantSpec]:
             for v in variants
         ]
 
+    # NB-IMAGE-FANOUT-TERMINAL: an Image-mode wrap of a plain CPU base (python:3.11-slim,
+    # alpine, ubuntu, node, ...) with no GPU library visible in the plan has nothing a
+    # GPU could accelerate. Without this gate the build fanned out to rocm/intel/npu
+    # variant builds that the run then waited on forever (the build run never reached a
+    # terminal state although the hero was built, verified and registered). CPU-only
+    # still runs on GPU workers via the CPU queue.
+    if plan.mode == "image" and is_cpu_only_base_image(plan.from_image_ref) and not (
+        _plan_visible_text(plan).strip() and _plan_has_gpu_capable_library(plan)
+    ):
+        return [
+            v if v.accelerator == "cpu"
+            else _mark_incompatible(
+                v, "CPU-only base image — nothing to accelerate (still runs on GPU "
+                   "workers via the CPU queue)")
+            for v in variants
+        ]
+
     # No hard library restriction. But if NOTHING in the plan can actually use a
     # GPU (no device-abstracting framework like torch, no GPU-requiring lib),
     # then every accelerator variant would be byte-identical CPU code with the
@@ -242,6 +259,46 @@ def variants_for_mode(plan: BuildPlan) -> list[VariantSpec]:
         ]
 
     return variants
+
+
+# Official plain-CPU base images (OS + language runtimes + common services). A ref
+# whose repo is one of these and whose tag names no GPU stack is CPU-only.
+_CPU_ONLY_BASE_REPOS = frozenset({
+    "python", "node", "alpine", "ubuntu", "debian", "busybox", "golang", "ruby",
+    "php", "rust", "openjdk", "eclipse-temurin", "amazoncorretto", "nginx",
+    "redis", "httpd", "bash", "perl", "fedora", "centos", "rockylinux",
+    "almalinux", "archlinux", "mcr.microsoft.com/dotnet/runtime",
+})
+_GPU_TAG_RE = re.compile(r"cuda|cudnn|gpu|rocm|nvidia|xpu|npu|intel|tensorrt|l4t|jetson",
+                         re.IGNORECASE)
+
+
+def is_cpu_only_base_image(image_ref: Optional[str]) -> bool:
+    """True when `image_ref` is an official plain-CPU base (python:3.11-slim,
+    alpine, ubuntu:22.04, ...) whose name/tag mentions no GPU stack. Unknown
+    refs return False so a genuine GPU image is never downgraded."""
+    ref = (image_ref or "").strip().lower()
+    if not ref or _GPU_TAG_RE.search(ref):
+        return False
+    ref = ref.split("@", 1)[0]
+    for prefix in ("docker.io/", "index.docker.io/", "registry-1.docker.io/"):
+        if ref.startswith(prefix):
+            ref = ref[len(prefix):]
+    if ref.startswith("library/"):
+        ref = ref[len("library/"):]
+    name = ref.rsplit(":", 1)[0] if ":" in ref.rsplit("/", 1)[-1] else ref
+    return name in _CPU_ONLY_BASE_REPOS
+
+
+def _plan_visible_text(plan: BuildPlan) -> str:
+    pieces: list[str] = []
+    if getattr(plan, "script_body", None):
+        pieces.append(plan.script_body)
+    if getattr(plan, "passthrough_dockerfile", None):
+        pieces.append(plan.passthrough_dockerfile)
+    if getattr(plan, "install_steps", None):
+        pieces.extend(plan.install_steps)
+    return "\n".join(pieces)
 
 
 def _plan_has_gpu_capable_library(plan: BuildPlan) -> bool:

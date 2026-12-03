@@ -182,7 +182,7 @@ export const WorkflowToolbar = ({
     }, []);
 
     return (
-        <div className="flex items-center gap-2">
+        <div className="flex items-center justify-end flex-wrap gap-2">
             {/* Cost Display - LEFT SIDE */}
             <WorkflowCostDisplay
                 nodes={nodes}

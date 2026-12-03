@@ -87,11 +87,42 @@ APP_SCOPE_ALLOWLIST: tuple = (
     ("GET", "/v1/assets/{cog_id}/preview-url", "cog"),
     ("GET", "/v1/assets/{cog_id}/stream", "cog"),
     ("GET", "/v1/assets/{cog_id}/thumbnail", "cog"),
+    # BUILD-DOROTHY1-BULK-ACCESS-CHECK-113 [V:1.1.3] - bulk "which ids may this
+    # end user read" (handler requires the verified X-Mod-Assertion).
+    ("POST", "/v1/apps/files/access-check", "none"),
+    # BUILD-DOROTHY-PULL-PATH-AND-PAYLOAD-DOC-113 [V:1.1.3] — the PULL half:
+    # the listing has no id in its path, so its folder pin lives in the handler
+    # (it walks the App's own allowed_folder_ids downward, never outside them);
+    # the content route carries a cog id, so the funnel's own `cog` kind pins
+    # it (allowed folder or descendant, depth-bounded) and the handler re-checks
+    # that pin from the row. Both are reads only; both require the end user's
+    # signed X-Mod-Assertion in addition to the app key.
+    ("GET", "/v1/apps/files/list", "none"),
+    ("GET", "/v1/apps/files/{cog_id}/content", "cog"),
+    # DOROTHY-4 113 [V:1.1.3] - one-call app bundle installer. own-app: the
+    # path {app_id} must be the key's own App (handler re-checks + hijack guard).
+    ("POST", "/v1/apps/{app_id}/install-bundle", "own-app"),
+    # BUILD-DOROTHY2-EFFECTIVE-ACCESS-113 [V:1.1.3] - the FLATTENED effective-access
+    # view (reverse: who can read this file/folder; forward: the end user's readable
+    # files, paged). `none` kind like the row above: the funnel only admits the
+    # ROUTE; the handler requires the verified X-Mod-Assertion and answers only
+    # inside the App's tenant (unknown for anything else, so nothing leaks).
+    ("POST", "/v1/apps/files/effective-access", "none"),
+    # BUILD-DIRECTORY-API-113 [V:1.1.3] - tenant-pinned user directory (lookup by
+    # sub/email, group names). `none` kind: handler answers only inside the
+    # App's own tenant; another tenant's user is the same 404 as an unknown one.
+    ("GET", "/v1/apps/directory/users/lookup", "none"),
+    ("GET", "/v1/apps/directory/users/{sub:seg}/groups", "none"),
     ("POST", "/v1/email/send", "none"),
     ("GET", "/v1/email/messages", "none"),
     ("GET", "/v1/email/messages/{message_id}", "none"),
     ("POST", "/v1/llm/chat/completions", "none"),
+    ("POST", "/v1/llm/embeddings", "none"),  # BUILD-STACKCALL-MODEL-AUTH-AND-EMBEDDINGS-113
+    ("POST", "/v1/llm/rerank", "none"),  # LLM-RERANK-ROUTE
     ("GET", "/v1/llm/models", "none"),
+    # BUILD-CALLABLE-STACKS-ENDPOINT-113 [V:1.1.3] - the app lists the stacks it may call
+    # (own account only; the handler pins the account and matches the app grant).
+    ("GET", "/v1/me/callable-stacks", "none"),
     ("GET", "/v1/billing/credit-rate", "none"),  # 30.6.10 — tenant-wide public pricing read
     # 30.6.9 c9-J3 — PUT|GET /v1/road/by-slug/{slug}. Kind is `none`, NOT
     # the design's `own-app` (:112): own-app compares an {app_id} PATH param
@@ -136,12 +167,34 @@ APP_SCOPE_ALLOWLIST: tuple = (
     # path), so the pin is the path stack == the App's own target stack.
     ("POST", "/v1/stacks/{stack_id}/on-behalf-of/report-back/runs",
      "app-stack-path"),
+    # BUILD-DOROTHY5-APP-KEY-NODE-AUTHORING-113 [V:1.1.3] - an app key registers
+    # (create/list) nodes it owns and shares them with its tenant. Create and
+    # list are `none` kind (the handler pins app ownership: the new row is
+    # stamped from the key's own app, never from the body, and the list only
+    # returns that app's rows). Share is `app-node`: the {node_id} must be a
+    # node this very app created, inside the app's tenant.
+    ("POST", "/v1/node-authoring/app-nodes", "none"),
+    ("GET", "/v1/node-authoring/app-nodes", "none"),
+    ("POST", "/v1/node-authoring/app-nodes/{node_id}/share", "app-node"),
 ) + STACK_CALL_RULES
 
 _INT = r"(?P<{name}>\d+)"
 
 _MAX_FOLDER_WALK_DEPTH = 8
 _AUDIT_COOLDOWN_SECONDS = 60.0
+
+# FIX-SCARECROW-SMALL-ASKS-113 [V:1.1.3] (Scarecrow ask 1) — the stack-call
+# route answers an APP key calling a stack the App is not bound to with a plain
+# sentence instead of the machine token. Status stays 403, the audit row and
+# its machine-readable `reason` are unchanged, and the sentence names no ids,
+# tenants or stacks, so nothing about the other stack leaks. Stated side
+# effect: main.py's c14a handler emits the `code` key only for a snake_case
+# string detail, so these stack-call denials now answer with `detail` alone
+# (no `code`); every other denial class keeps its token + `code`.
+STACK_CALL_DENIED_SENTENCE = (
+    "this key is bound to an app and cannot call this stack; "
+    "use a personal user key"
+)
 
 
 class _Rule(NamedTuple):
@@ -435,28 +488,46 @@ def _as_id_list(value) -> list:
     return out
 
 
-def _cog_in_allowed_folders(db, cog_id: int, allowed_folder_ids: list) -> bool:
-    """True when cog_id is an allowed folder or a descendant of one.
+def _cog_in_allowed_folders(db, cog_id: int, allowed_folder_ids: list,
+                            tenant_id=None) -> bool:
+    """True when cog_id is a LIVE tenant-pinned allowed folder or a live,
+    tenant-pinned descendant of one.
 
-    Walks Cog.parent_id upward, depth-bounded (8) so a pathological or
-    cyclic tree cannot loop.
+    Walks Cog.parent_id upward, depth-bounded (8) so a pathological or cyclic
+    tree cannot loop. F-24 (12-01): EVERY row the walk reads — the leaf AND
+    every ancestor, including the one that matches the allowlist — is TENANT-
+    PINNED (when ``tenant_id`` is given) and NOT soft-deleted, so a foreign-
+    tenant or deleted ancestor can no longer make an id look in-scope: the pin
+    is the whole chain, not just the leaf.
     """
+    if not allowed_folder_ids:
+        return False
+    import models
+
+    def _live_parent(node):
+        q = db.query(models.Cog.parent_id).filter(
+            models.Cog.id == node,
+            models.Cog.deleted_at.is_(None),
+        )
+        if tenant_id is not None:
+            q = q.filter(models.Cog.tenant_id == tenant_id)
+        return q.first()
+
+    row = _live_parent(cog_id)
+    if row is None:
+        return False
     if cog_id in allowed_folder_ids:
         return True
-    import models
-    current = cog_id
+    current = row[0]
     for _ in range(_MAX_FOLDER_WALK_DEPTH):
-        row = (
-            db.query(models.Cog.parent_id)
-            .filter(models.Cog.id == current)
-            .first()
-        )
-        parent = row[0] if row else None
-        if parent is None:
+        if current is None:
             return False
-        if parent in allowed_folder_ids:
+        prow = _live_parent(current)
+        if prow is None:
+            return False          # deleted / foreign ancestor: chain broken
+        if current in allowed_folder_ids:
             return True
-        current = parent
+        current = prow[0]
     return False
 
 
@@ -690,6 +761,184 @@ def audit_app_key_denial(db, request, api_key, reason: str,
                    extra=extra)
 
 
+NODE_APP_OWNER_KEY = "app_id"
+
+
+def node_app_owner(node) -> Optional[int]:
+    """The app id that created ``node`` via the app-key authoring route, else None.
+
+    The stamp lives in the existing ``custom_metadata`` JSONB (no schema
+    change). Only the app-nodes handler writes it; a malformed value reads as
+    None (not owned by any app).
+    """
+    meta = getattr(node, "custom_metadata", None)
+    if not isinstance(meta, dict):
+        return None
+    v = meta.get(NODE_APP_OWNER_KEY)
+    if isinstance(v, bool) or not isinstance(v, int):
+        return None
+    return v
+
+
+def node_app_owner_filter(db, app_id: int):
+    """SQL predicate: node rows stamped as created by ``app_id``.
+
+    F-2 (review 1.1.3): JSONB containment (``custom_metadata @> {"app_id": N}``)
+    instead of ``custom_metadata['app_id'].as_integer()`` - a cast of the whole
+    stamp value raises on a wrong-typed or out-of-range stamp (-> 500 for every
+    App of the tenant); containment is a pure comparison and cannot raise, and
+    a stamp of another JSON type simply does not match. Non-Postgres dialects
+    (unit-test fallback only) keep the typed index compare."""
+    import models
+    from sqlalchemy.dialects.postgresql import JSONB as _PgJSONB
+    col = models.NodeDefinition.custom_metadata
+    try:
+        dialect = db.get_bind().dialect.name
+    except Exception:  # noqa: BLE001
+        dialect = "postgresql"
+    if dialect == "postgresql":
+        return col.cast(_PgJSONB).contains({NODE_APP_OWNER_KEY: int(app_id)})
+    return col[NODE_APP_OWNER_KEY].as_integer() == int(app_id)
+
+
+# 12-01.APP-HANDOFF-REVOKE [V:1.1.3] (F) — the tombstone's CAUSE key.
+# Reserved (never written by the authoring route, never by a request body), so
+# a soft-deleted node row carrying it was disabled by an APP revoke and the run
+# path can name that cause in plain language.
+NODE_APP_DISABLED_BY_KEY = "disabled_by_app_id"
+
+
+def disable_app_nodes(db, app, *, actor_user_id=None, now=None, commit=True):
+    """Bulk SOFT-disable of every node this App authored (12-01.APP-HANDOFF-REVOKE).
+
+    Design F: revoking an App must not leave its nodes orphaned — an
+    App-authored node that survives its App's revocation is a malicious node
+    still runnable by the tenant. This reuses the EXISTING NodeDefinition
+    soft-delete tombstone (``deleted_at`` + ``deleted_by_user_id``, the
+    SoftDeleteWithActorMixin): nothing is hard-deleted, and every live palette
+    / listing / scope lookup already hides the row (database.py's
+    ``with_loader_criteria`` filter).
+
+    Ownership is the JSONB containment predicate (``node_app_owner_filter``),
+    so a wrong-typed stamp simply does not match and cannot raise; the tenant
+    pin keeps another tenant's same-stamped row untouched.
+
+    The tombstone names its cause: the reserved ``disabled_by_app_id`` key
+    (the revoking App's id) rides ``custom_metadata``, which is what lets
+    ``workflow_orchestrator._check_removed_node_definitions`` answer with the
+    plain sentence instead of the generic "removed from MOD" wording.
+
+    Re-enabling / re-installing the App NEVER re-enables these rows: nothing
+    here clears ``deleted_at`` and this is the only writer, so the owner must
+    re-author the nodes. Idempotent — already-disabled rows are skipped.
+
+    Owns its commit by default (one transaction for the tombstones + the audit
+    row). ``commit=False`` flushes only, so the caller (the revoke route) can
+    commit the sweep TOGETHER with the app's own revoked status: one
+    transaction, a failure rolls back both (review M2).
+
+    Also cancels the revoked nodes' not-yet-started (PENDING / ASSIGNED) queue
+    tasks so a queued task cannot start after the revoke (review M3).
+    Returns {"disabled", "node_ids", "node_names", "audit", "tasks_cancelled"}.
+    """
+    import models
+    from datetime import datetime, timezone
+    now = now or datetime.now(timezone.utc)
+    rows = (
+        db.query(models.NodeDefinition)
+        .execution_options(include_deleted=True)
+        .filter(node_app_owner_filter(db, int(app.id)),
+                models.NodeDefinition.tenant_id == app.tenant_id,
+                models.NodeDefinition.deleted_at.is_(None))
+        .all()
+    )
+    disabled, names = [], []
+    for nd in rows:
+        meta = dict(nd.custom_metadata or {})
+        meta[NODE_APP_DISABLED_BY_KEY] = int(app.id)
+        nd.custom_metadata = meta
+        nd.deleted_at = now
+        nd.deleted_by_user_id = actor_user_id
+        db.add(nd)
+        disabled.append(int(nd.id))
+        names.append(nd.name or str(nd.id))
+    audited = False
+    if disabled:
+        db.add(models.AuditEvent(
+            tenant_id=app.tenant_id,
+            user_id=actor_user_id,
+            event_name="APP_NODES_DISABLED",
+            details={
+                "app_id": int(app.id),
+                "slug": app.slug,
+                "node_ids": sorted(disabled),
+                "node_names": sorted(names),
+                "reason": "app revoked",
+            },
+        ))
+        audited = True
+    cancelled = _cancel_queued_tasks_for_nodes(db, app.tenant_id, disabled, now)
+    if commit:
+        db.commit()
+    else:
+        db.flush()
+    return {"disabled": len(disabled),
+            "node_ids": sorted(disabled),
+            "node_names": sorted(names),
+            "audit": audited,
+            "tasks_cancelled": cancelled}
+
+
+def _cancel_queued_tasks_for_nodes(db, tenant_id, node_def_ids, now) -> int:
+    """CANCEL the tenant's still-queued (PENDING / ASSIGNED, never RUNNING)
+    ApiTaskQueue rows whose payload names one of ``node_def_ids``. Does not
+    commit. Returns the number cancelled."""
+    if not node_def_ids:
+        return 0
+    import models
+    wanted = {str(i) for i in node_def_ids}
+    rows = (
+        db.query(models.ApiTaskQueue)
+        .filter(models.ApiTaskQueue.tenant_id == tenant_id,
+                models.ApiTaskQueue.status.in_(
+                    (models.ApiTaskStatus.PENDING,
+                     models.ApiTaskStatus.ASSIGNED)))
+        .all()
+    )
+    n = 0
+    for t in rows:
+        pl = t.task_payload if isinstance(t.task_payload, dict) else {}
+        nd = pl.get("node_data")
+        if not isinstance(nd, dict):
+            inner = pl.get("node_conf")
+            nd = inner.get("node_data") if isinstance(inner, dict) else None
+        def_id = nd.get("nodeDefinitionId") if isinstance(nd, dict) else None
+        if def_id is not None and str(def_id) in wanted:
+            t.status = models.ApiTaskStatus.CANCELLED
+            t.completed_at = now
+            db.add(t)
+            n += 1
+    return n
+
+
+# F-5 (review 1.1.3): per-App capabilities, default OFF, stored in the App's
+# existing forward_auth_config JSONB under the extra key "capabilities" (no
+# migration; config_for() does not return it, so the ingress contract is
+# unchanged). Set by PUT /v1/apps/{id}/capabilities (tenant admin).
+APP_CAPABILITIES_KEY = "capabilities"
+APP_CAPABILITY_NAMES = ("directory_read", "node_author")
+
+
+def app_capability_enabled(app, name: str) -> bool:
+    """True only when the App's config explicitly sets ``capabilities[name]``
+    to the boolean True. A missing/odd/non-dict value is OFF (fail closed)."""
+    raw = getattr(app, "forward_auth_config", None)
+    if not isinstance(raw, dict):
+        return False
+    caps = raw.get(APP_CAPABILITIES_KEY)
+    return isinstance(caps, dict) and caps.get(name) is True
+
+
 def _scope_violation(db, app, kind: str, params: dict, own_app_id,
                      tenant_id=None, *, pinned_stack_id=None) -> Optional[str]:
     """Per-kind scope check body. Returns the denial reason, or None if allowed.
@@ -748,7 +997,8 @@ def _scope_violation(db, app, kind: str, params: dict, own_app_id,
         return None
     if kind == "cog":
         folders = _as_id_list(app.allowed_folder_ids)
-        if not _cog_in_allowed_folders(db, int(params["cog_id"]), folders):
+        if not _cog_in_allowed_folders(db, int(params["cog_id"]), folders,
+                                       tenant_id):
             return "cog_not_in_allowed_folder"
         return None
     if kind == "app-stack-path":
@@ -781,6 +1031,26 @@ def _scope_violation(db, app, kind: str, params: dict, own_app_id,
             return "stack_not_allowed"
         if params.get("service") != app.stack_service:
             return "stack_service_not_allowed"
+        return None
+    if kind == "app-node":
+        # BUILD-DOROTHY5-APP-KEY-NODE-AUTHORING-113 [V:1.1.3] - the node must
+        # be one THIS app created (custom_metadata.app_id, stamped by the
+        # app-nodes handler) and live in the app's own tenant. Unknown,
+        # foreign-app, user-made (no stamp) and other-tenant nodes all answer
+        # the same denial so existence never leaks.
+        try:
+            nid = int(params["node_id"])
+        except (KeyError, TypeError, ValueError):
+            return "node_not_allowed"
+        node = (db.query(models.NodeDefinition)
+                .filter(models.NodeDefinition.id == nid,
+                        models.NodeDefinition.deleted_at.is_(None))
+                .first())
+        if (node is None or own_app_id is None
+                or node_app_owner(node) != int(own_app_id)
+                or node.tenant_id is None
+                or node.tenant_id != getattr(app, "tenant_id", None)):
+            return "node_not_allowed"
         return None
     return None
 
@@ -843,9 +1113,16 @@ def check_app_scope(db, request, api_key) -> None:
         return  # unreachable — _deny raises
 
     rule, params = match
-    reason = _scope_violation(db, app, rule.resource_kind, params, api_key.app_id)
+    reason = _scope_violation(db, app, rule.resource_kind, params, api_key.app_id,
+                              tenant_id)
     if reason is not None:
-        _deny(db, request, api_key, rule.template, reason, tenant_id)
+        # FIX-SCARECROW-SMALL-ASKS-113 (ask 1): the stack-call kinds answer a
+        # plain sentence (see the constant's comment: 403 unchanged, audit
+        # `reason` unchanged, nothing about the other stack named).
+        _deny(db, request, api_key, rule.template, reason, tenant_id,
+              detail=(STACK_CALL_DENIED_SENTENCE
+                      if rule.resource_kind in ("app-stack", "app-stack-path")
+                      else "app_key_scope_denied"))
 
 
 def is_stack_pinned_key(api_key) -> bool:

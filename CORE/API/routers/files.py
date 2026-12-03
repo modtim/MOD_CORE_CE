@@ -306,6 +306,19 @@ async def upload_file(
     db.refresh(db_file)
     db.refresh(db_cog)
 
+    # 12-01.DOROTHY-INDEXING-FOLLOWUPS-113 ask 2: POST /v1/files/upload is
+    # another create site (a new FILE cog + File row). Post-commit, background,
+    # ids only, never raises.
+    try:
+        from services.cogs_assets_cogs_files_service import notify_file_created
+
+        notify_file_created(current_user.tenant_id, db_cog.id,
+                            content_hash=content_hash,
+                            parent_id=db_cog.parent_id)
+    except Exception:  # noqa: BLE001 — notification must not fail the upload
+        logger.exception("file.created notification failed for cog=%s",
+                         db_cog.id)
+
     # 6. Return the file object
     return db_file
 

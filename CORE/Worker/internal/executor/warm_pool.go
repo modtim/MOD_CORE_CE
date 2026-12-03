@@ -63,6 +63,10 @@ type WarmPool struct {
 	// cold rather than racing a fresh warm container.
 	coldOnlyUntil map[string]int64
 	instanceID    string
+	// draining (A3): set while the worker is draining/shutting down. A
+	// draining pool hands out NO warm container (new calls run cold) and
+	// retires an entry the moment its in-flight call finishes.
+	draining bool
 }
 
 type warmKeyParts struct {
@@ -82,8 +86,16 @@ type warmKeyParts struct {
 type warmEntry struct {
 	containerID, volumeName, key, envHash string
 	calls, idleSeconds, maxCalls, pidBaseline int
+	memoryMB int // create-time declared ceiling (policy.max_memory_mb), for the reaper
+	// daemon mode (KEEP-WARM-DAEMON-MODE-1.1.3): a long-lived node server runs
+	// inside the container; resetCmd (optional) runs after every call.
+	daemon   bool
+	resetCmd []string
 	busy     bool
 	lastUse  time.Time
+	// io (KEEPWARM-ANY-NODE-113): set by Run() while it holds the entry busy;
+	// names the task volume whose files this call stages in / collects out.
+	io *warmCallIO
 }
 
 // warmCooldownKey is the (tenant, digest) cooldown key: after a warm INFRA
@@ -104,8 +116,19 @@ func warmEligibility(p transport.TaskPayload, policy *transport.WarmPolicy) stri
 	if policy == nil {
 		return "no warm_policy"
 	}
-	if policy.Protocol != "" && policy.Protocol != "exec" {
-		return "protocol " + policy.Protocol + " not eligible in slice 1 (exec only)"
+	if policy.Protocol != "" && policy.Protocol != "exec" && policy.Protocol != "daemon" {
+		return "protocol " + policy.Protocol + " not eligible (exec or daemon only)"
+	}
+	if policy.Protocol == "daemon" {
+		// Daemon mode keeps node process memory between calls, which the
+		// platform cannot inspect: it needs the author's stateless attestation
+		// and a server command (the API enforces the tenant admin switch).
+		if !policy.Stateless {
+			return "daemon mode needs the node author's stateless attestation"
+		}
+		if len(policy.DaemonCmd) == 0 {
+			return "daemon mode needs daemon_cmd"
+		}
 	}
 	if policy.IdleSeconds <= 0 || policy.MaxMemoryMB <= 0 || policy.MaxCalls < 1 {
 		return "warm_policy values invalid"
@@ -175,7 +198,11 @@ func warmConfigFP(p transport.TaskPayload, hc *container.HostConfig, cfgUser str
 		"readonly":    strconv.FormatBool(hc.ReadonlyRootfs),
 		"devices":     len(hc.Devices),
 		"user":        cfgUser,
-		"envkeys":     envKeySet(p.ContainerEnv),
+	}
+	if p.WarmPolicy != nil && p.WarmPolicy.Protocol == "daemon" {
+		// A daemon reads its env keys once at start; an exec container is created
+		// with no env, so per-run extra variables must not fork the key.
+		m["envkeys"] = envKeySet(p.ContainerEnv)
 	}
 	var b bytes.Buffer
 	if err := json.NewEncoder(&b).Encode(m); err != nil {
@@ -314,8 +341,12 @@ func (e *Executor) warmMaxContainers() int {
 func (e *Executor) warmPosture(p transport.TaskPayload, networkName string) (*container.Config, *container.HostConfig, string) {
 	cfg := &container.Config{
 		// Keep-alive init prints nothing; NO per-task env at creation (R3).
-		Cmd: []string{"sh", "-c", "sleep 100000000"},
-		Env: []string{},
+		// KWCMD-113: an image with its own ENTRYPOINT would wrap this Cmd (the
+		// node script would run and exit, the container die, every exec 409).
+		// An empty Entrypoint overrides the image's, so the keep-alive is PID 1.
+		Entrypoint: []string{},
+		Cmd:        []string{"sh", "-c", "sleep 100000000"},
+		Env:        []string{},
 	}
 	hc := e.warmHostConfig(p, "pool-pending", networkName, cfg)
 	applyNodeLockdown(cfg, hc, e.tunables, p)
@@ -378,14 +409,33 @@ func (e *Executor) warmAcquire(ctx context.Context, taskID int, tenantID int,
 		nodeKind: strings.TrimSpace(p.NodeKind),
 		configFP: warmConfigFP(p, hc, cfgUser)}.str()
 	hash := warmEnvHash(env)
+	daemon := policy.Protocol == "daemon"
+	if daemon {
+		// A daemon container is NEVER the same entry as an exec container (or a
+		// daemon with another command/reset hook): the mode and command hash
+		// ride in the fingerprint segment (the last key segment, which the
+		// heartbeat slot key drops, so tenant|digest|node matching is unchanged).
+		sum := sha256.Sum256([]byte(strings.Join(policy.DaemonCmd, "\x00") + "\x01" +
+			strings.Join(policy.ResetCmd, "\x00")))
+		key = key + ".daemon." + hex.EncodeToString(sum[:6])
+	}
 
 	pool.mu.Lock()
 	if until := pool.coldOnlyUntil[warmCooldownKey(tenantID, digestImage)]; until > 0 && time.Now().Unix() < until {
 		pool.mu.Unlock()
 		return nil, fmt.Errorf("warm pool cooling down for this node")
 	}
+	if pool.draining {
+		pool.mu.Unlock()
+		return nil, fmt.Errorf("warm pool draining; run cold")
+	}
 	if ent := pool.entries[key]; ent != nil {
-		if ent.envHash != hash {
+		if ent.daemon && ent.envHash != hash {
+			// DAEMON mode only: the daemon process was started with the env of
+			// its first call, so an env change must retire it. EXEC mode applies
+			// the env per `docker exec` (the container is created with NONE, R3),
+			// so per-run values (task token, STS creds, extra variables) never
+			// outlive the call and must not defeat reuse (KEEPWARM-ANY-NODE-113).
 			// env change since the entry was created: retire, run cold.
 			pool.entries[key] = nil
 			pool.mu.Unlock()
@@ -451,6 +501,11 @@ func (e *Executor) warmAcquire(ctx context.Context, taskID int, tenantID int,
 	// The pool volume replaces the per-task bind; the fingerprint never includes
 	// either bind, so swapping it cannot change the key.
 	hc.Binds = []string{volName + ":/data:rw"}
+	if daemon {
+		// The daemon<->client channel (socket, ready file). tmpfs, so it dies
+		// with the container and never touches the pool volume.
+		hc.Tmpfs["/run/mod-daemon"] = ""
+	}
 	cfg.Image = digestImage
 	cfg.Labels = e.warmContainerLabels(taskID)
 
@@ -466,8 +521,21 @@ func (e *Executor) warmAcquire(ctx context.Context, taskID int, tenantID int,
 		return nil, fmt.Errorf("warm container start: %w", err)
 	}
 
+	if daemon {
+		// Start the node's server ONCE and wait until it says it can serve.
+		// Any failure retires the container (the caller runs the task cold).
+		if derr := e.warmStartDaemon(ctx, id, policy.DaemonCmd, env); derr != nil {
+			e.warmRetire(&warmEntry{containerID: id, volumeName: volName, key: key,
+				envHash: hash, idleSeconds: policy.IdleSeconds, maxCalls: policy.MaxCalls,
+				lastUse: time.Now()}, "daemon start failed")
+			return nil, fmt.Errorf("warm daemon start: %w", derr)
+		}
+	}
+
 	// L-7: capture the keep-alive init's own process count with the SAME ps
-	// pipeline the check uses, so the check compares like-for-like.
+	// pipeline the check uses, so the check compares like-for-like. In daemon
+	// mode the daemon (and its children) are PART of the baseline, so anything
+	// a call leaves running beyond them still retires the container.
 	pidBase, perr := e.warmPidCheck(ctx, id)
 	if perr != nil {
 		e.warmRetire(&warmEntry{containerID: id, volumeName: volName, key: key,
@@ -486,6 +554,8 @@ func (e *Executor) warmAcquire(ctx context.Context, taskID int, tenantID int,
 	}
 	ent := &warmEntry{containerID: id, volumeName: volName, key: key,
 		envHash: hash, calls: 0, idleSeconds: policy.IdleSeconds, maxCalls: policy.MaxCalls,
+		memoryMB: policy.MaxMemoryMB, daemon: daemon,
+		resetCmd: append([]string(nil), policy.ResetCmd...),
 		pidBaseline: pidBase, busy: true, lastUse: time.Now()}
 	pool.entries[key] = ent
 	pool.mu.Unlock()
@@ -630,8 +700,12 @@ func (e *Executor) warmWipeVerify(ctx context.Context, containerID string) (stri
 // files the wipe could not delete (and the wipe would fail-closed retire on
 // every call). The housekeeping execs are MOD's own, run as root.
 func (e *Executor) warmExecSh(ctx context.Context, containerID, script string) (string, error) {
+	return e.warmExecShAs(ctx, containerID, "0", nil, script)
+}
+
+func (e *Executor) warmExecShAs(ctx context.Context, containerID, user string, env []string, script string) (string, error) {
 	resp, err := e.docker.ContainerExecCreate(ctx, containerID, container.ExecOptions{
-		Cmd: []string{"sh", "-c", script}, User: "0", AttachStdout: true, AttachStderr: true})
+		Cmd: []string{"sh", "-c", script}, User: user, Env: env, AttachStdout: true, AttachStderr: true})
 	if err != nil { return "", err }
 	r, aerr := e.docker.ContainerExecAttach(ctx, resp.ID, container.ExecAttachOptions{})
 	if aerr != nil { return "", aerr }
@@ -672,6 +746,23 @@ func (e *Executor) warmRunExec(ctx context.Context, ent *warmEntry, p transport.
 		// another call.
 		e.warmRetireEntry(ent, "pre-call wipe failed")
 		return "", -1, false, err
+	}
+
+	if ent.daemon {
+		if derr := e.warmDaemonAlive(ctx, containerID); derr != nil {
+			e.warmRetireEntry(ent, "daemon not alive")
+			return "", -1, false, derr
+		}
+	}
+
+	if ent.io != nil && ent.io.stageIn {
+		// KEEPWARM-ANY-NODE-113: this call's own staged inputs, into the freshly
+		// wiped container. Nothing has run yet, so a failure retires the entry
+		// and Run() falls back to the cold path in the same attempt.
+		if serr := e.warmStageInputs(ctx, ent, ent.io); serr != nil {
+			e.warmRetireEntry(ent, "input staging failed")
+			return "", -1, false, fmt.Errorf("%w: %v", errWarmStageIn, serr)
+		}
 	}
 
 	resp, err := e.docker.ContainerExecCreate(ctx, containerID, container.ExecOptions{
@@ -805,6 +896,14 @@ func (e *Executor) warmRunExec(ctx context.Context, ent *warmEntry, p transport.
 	linesMu.Lock()
 	tail := tailLines(allLines, 5000)
 	linesMu.Unlock()
+	if ent.io != nil && ins.ExitCode == 0 {
+		// KEEPWARM-ANY-NODE-113: hand the call's outputs to the task volume so
+		// Run()'s result read / scan / upload see them (cold-path equivalence).
+		if cerr := e.warmCollectOutputs(ctx, ent, ent.io); cerr != nil {
+			e.warmRetireEntry(ent, "output collect failed")
+			return tail, -1, false, fmt.Errorf("warm output collect: %w", cerr)
+		}
+	}
 	return tail, ins.ExitCode, false, nil
 }
 
@@ -824,6 +923,14 @@ func (e *Executor) warmFinishCall(ent *warmEntry) error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 	defer cancel()
+	if ent.daemon && len(ent.resetCmd) > 0 {
+		// The node's own per-call reset hook (clears whatever the daemon holds).
+		// Non-zero exit or exec failure = the daemon state cannot be trusted.
+		if _, rerr := e.warmExecShAs(ctx, ent.containerID, "", nil, warmShJoin(ent.resetCmd)); rerr != nil {
+			e.warmRetireEntry(ent, "daemon reset hook failed")
+			return rerr
+		}
+	}
 	if _, err := e.warmWipeVerify(ctx, ent.containerID); err != nil {
 		e.warmRetireEntry(ent, "post-call wipe failed")
 		return err
@@ -843,7 +950,14 @@ func (e *Executor) warmFinishCall(ent *warmEntry) error {
 		ent.lastUse = time.Now()
 	}
 	ent.busy = false
+	ent.io = nil
+	drain := pool.draining
 	pool.mu.Unlock()
+	if drain {
+		// A3: the worker is draining; the call that just finished was the last
+		// use of this container. Retire it (container + pool volume) now.
+		e.warmRetireEntry(ent, "worker draining")
+	}
 	return nil
 }
 
@@ -859,3 +973,60 @@ func tailLines(lines []string, n int) string {
 	return strings.Join(lines, "\n")
 }
 
+
+// warmShJoin renders an argv as one POSIX shell command line, every word
+// single-quoted so no payload text is ever interpreted by the shell.
+func warmShJoin(argv []string) string {
+	q := make([]string, len(argv))
+	for i, a := range argv {
+		q[i] = "'" + strings.ReplaceAll(a, "'", `'\''`) + "'"
+	}
+	return strings.Join(q, " ")
+}
+
+const (
+	warmDaemonDir        = "/run/mod-daemon"
+	warmDaemonReadyProbe = `p=$(cat /run/mod-daemon/ready 2>/dev/null); ` +
+		`if [ -n "$p" ] && kill -0 "$p" 2>/dev/null && ! grep -q '^State:[[:space:]]*Z' "/proc/$p/status" 2>/dev/null; then echo DAEMON_READY; else echo DAEMON_DOWN; fi`
+	warmDaemonReadyDefault = 60 * time.Second
+)
+
+var warmDaemonReadyWait = warmDaemonReadyDefault
+
+// warmDaemonReadyWaitForTest swaps the readiness wait (tests only) and returns the old value.
+func warmDaemonReadyWaitForTest(d time.Duration) time.Duration {
+	old := warmDaemonReadyWait
+	warmDaemonReadyWait = d
+	return old
+}
+
+// warmDaemonAlive reports an error unless the daemon's pid (published in
+// /run/mod-daemon/ready) is still a live process in the container. A killed
+// daemon is a zombie (the keep-alive init does not reap it) and `kill -0`
+// still succeeds on a zombie, so the state is read from /proc too (found by
+// the live proof).
+func (e *Executor) warmDaemonAlive(ctx context.Context, containerID string) error {
+	out, err := e.warmExecShAs(ctx, containerID, "", nil, warmDaemonReadyProbe)
+	if err != nil { return fmt.Errorf("daemon probe: %w", err) }
+	if strings.TrimSpace(out) != "DAEMON_READY" {
+		return fmt.Errorf("warm daemon is not running")
+	}
+	return nil
+}
+
+// warmStartDaemon starts the node's server detached (as the container's own
+// non-root user, with the same env the calls get) and waits for readiness.
+func (e *Executor) warmStartDaemon(ctx context.Context, containerID string, cmd []string, env []string) error {
+	script := "(" + warmShJoin(cmd) + " >" + warmDaemonDir + "/daemon.log 2>&1 &) ; echo started"
+	if _, err := e.warmExecShAs(ctx, containerID, "", env, script); err != nil {
+		return err
+	}
+	deadline := time.Now().Add(warmDaemonReadyWait)
+	for {
+		if e.warmDaemonAlive(ctx, containerID) == nil { return nil }
+		if time.Now().After(deadline) {
+			return fmt.Errorf("daemon did not become ready in %s", warmDaemonReadyWait)
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+}

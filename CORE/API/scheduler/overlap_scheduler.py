@@ -1381,6 +1381,7 @@ class OverlapScheduler:
         # populated it; otherwise empty) so the packer's retry-aware path
         # can exclude already-broken workers from the candidate set.
         task_infos = []
+        _warm_cache: Dict = {}
         for t in pending:
             sched_meta = t.scheduling_metadata or {}
             prior_workers = sched_meta.get("prior_workers") or []
@@ -1389,14 +1390,24 @@ class OverlapScheduler:
             # worker counts.
             if (t.attempt_count or 0) > 0 and t.claimed_by_worker and t.claimed_by_worker not in prior_workers:
                 prior_workers = list(prior_workers) + [t.claimed_by_worker]
-            task_infos.append({
+            _nk = self._extract_node_kind(t)
+            _info = {
                 "task_id": t.id,
-                "node_kind": self._extract_node_kind(t),
+                "node_kind": _nk,
                 "priority": t.priority or 0,
                 "priority_class": getattr(t, "priority_class", "normal") or "normal",
                 "attempt_count": int(t.attempt_count or 0),
                 "prior_workers": prior_workers,
-            })
+            }
+            # KEEP-WARM-1.1.3 (c): the task half of the warm-slot key (its own
+            # tenant + the image digest it will run). Unresolvable -> no field
+            # -> no bonus; a slot only ever matches the same tenant.
+            try:
+                from services.warm_slots import resolve_task_warm_fields
+                _info.update(resolve_task_warm_fields(db, t, _nk, _warm_cache))
+            except Exception:
+                pass
+            task_infos.append(_info)
 
         # 5. Run the packer — pass the loaded ONNX predictor (may be None if
         # MinIO didn't have a model at startup; the packer tolerates None and
@@ -1407,7 +1418,21 @@ class OverlapScheduler:
         except Exception:
             onnx_pred = None
         packer = QueuePacker(onnx_predictor=onnx_pred)
-        result = packer.pack(task_infos, worker_timelines, predictions, db=db)
+        # KEEP-WARM-1.1.3 (c): feed each worker's reported idle warm slots
+        # (heartbeat -> hardware_specs["warm_slots"]) to the packer. Workers
+        # without slots, or with a stale reading, get no entry, so placement is
+        # unchanged for them. Observational only if it fails.
+        try:
+            from services.warm_slots import build_worker_metadata
+            worker_metadata = build_worker_metadata({
+                w.worker_name: w.hardware_specs for w in workers
+                if w.worker_name in worker_timelines
+            })
+        except Exception as e:
+            logger.debug("warm slot metadata skipped (non-fatal): %s", e)
+            worker_metadata = {}
+        result = packer.pack(task_infos, worker_timelines, predictions,
+                             worker_metadata=worker_metadata or None, db=db)
 
         if not result.assignments:
             return set()

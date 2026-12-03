@@ -7262,8 +7262,23 @@ async function _kwLoadRows() {
         } catch (err) {
             tenantRow.classList.add('hidden'); // key not registered yet -> hide, like KP.7
         }
+        // WARM-DAEMON-DASHBOARD-SWITCH [V:1.1.3]: daemon switch, enabled only
+        // while the tenant keep-warm switch is on.
+        try {
+            const w = await apiCall('/tenant/warm-pool');
+            const dRow = document.getElementById('keep-warm-daemon-row');
+            const dCb = document.getElementById('keep-warm-daemon-enabled');
+            if (dRow && dCb) {
+                dCb.checked = !!(w && w.daemon_enabled);
+                dCb.disabled = !tenantCb.checked;
+                dRow.classList.remove('hidden');
+            }
+        } catch (err) {
+            document.getElementById('keep-warm-daemon-row')?.classList.add('hidden');
+        }
     } else {
         tenantRow?.classList.add('hidden');
+        document.getElementById('keep-warm-daemon-row')?.classList.add('hidden');
         if (tenantHelp) {
             tenantHelp.classList.remove('hidden');
             tenantHelp.innerHTML = _wkpEscapeHtml('Sign in as a user of a tenant to change the tenant switch');
@@ -7298,6 +7313,31 @@ async function _kwOnTenantChange(checked) {
             : 'Tenant keep-warm switch saved: off for this tenant.');
     } catch (err) {
         _kwSetError(err?.detail?.reason || err?.detail || err?.message || 'Failed to save tenant keep-warm switch.');
+        throw err; // caller reverts the checkbox
+    }
+}
+
+function _kwSyncDaemonEnabled() {
+    // WARM-DAEMON-DASHBOARD-SWITCH: the daemon switch is usable only while the
+    // tenant keep-warm switch is on.
+    const t = document.getElementById('keep-warm-tenant-enabled');
+    const d = document.getElementById('keep-warm-daemon-enabled');
+    if (t && d) d.disabled = !t.checked;
+}
+
+async function _kwOnDaemonChange(checked) {
+    // PUT /tenant/warm-pool {daemon_enabled} (tenant-admin endpoint).
+    if (!_kwHasTenant()) return;
+    try {
+        await apiCall('/tenant/warm-pool', {
+            method: 'PUT',
+            body: JSON.stringify({ daemon_enabled: checked }),
+        });
+        _kwSetStatus(checked
+            ? 'Keep-warm daemon containers saved: on for this tenant.'
+            : 'Keep-warm daemon containers saved: off for this tenant.');
+    } catch (err) {
+        _kwSetError(err?.detail?.reason || err?.detail || err?.message || 'Failed to save keep-warm daemon switch.');
         throw err; // caller reverts the checkbox
     }
 }
@@ -7339,7 +7379,13 @@ async function _initKeepWarmSubTab() {
 
     document.getElementById('keep-warm-tenant-enabled')?.addEventListener(
         'change', (e) => {
-            _kwOnTenantChange(e.target.checked).catch(() => { e.target.checked = !e.target.checked; });
+            _kwOnTenantChange(e.target.checked)
+                .then(() => _kwSyncDaemonEnabled())
+                .catch(() => { e.target.checked = !e.target.checked; });
+        });
+    document.getElementById('keep-warm-daemon-enabled')?.addEventListener(
+        'change', (e) => {
+            _kwOnDaemonChange(e.target.checked).catch(() => { e.target.checked = !e.target.checked; });
         });
     document.getElementById('keep-warm-platform-allowed')?.addEventListener(
         'change', (e) => {

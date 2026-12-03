@@ -591,6 +591,12 @@ def _probe_binary_reality(
     return out[:4000] if out else None
 
 
+class RepairCredentialRejected(RuntimeError):
+    """The API answered 401 to the stage's own repair call: the per-stage
+    build credential is no longer valid (most often it expired while a long
+    build ran). Carries a plain message instead of a bare HTTPError trace."""
+
+
 def _call_repair_endpoint(
     api_url: str, api_key: str, spec_id: int, mode: str,
     attempt_number: int, failure: dict,
@@ -625,6 +631,12 @@ def _call_repair_endpoint(
         headers={"X-API-Key": api_key, "Content-Type": "application/json"},
         json=body, timeout=300,
     )
+    if r.status_code == 401:
+        raise RepairCredentialRejected(
+            "the build credential for this stage was rejected by the API (401) "
+            "while asking for a repair - it has most likely expired during a "
+            "long build. Re-run the build to get a fresh credential."
+        )
     r.raise_for_status()
     return r.json()
 
@@ -1370,4 +1382,9 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except RepairCredentialRejected as _exc:
+        # Plain, visible stage-log line instead of a silent traceback death.
+        _progress(f"ERROR: {_exc}")
+        sys.exit(1)

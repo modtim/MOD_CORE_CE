@@ -131,6 +131,32 @@ func TestSupportedQueues_LinuxStrayMetalTagUnchanged(t *testing.T) {
 	}
 }
 
+// NOAH.3.2-LIVE — the pinnable-gate opt-out marker is not an accelerator kind.
+// The live rollout run on a real worker host (WORKER_HARDWARE_TAGS=cpu,
+// service-host,not-pinnable) reported a NOT-PINNABLE queue, so the worker
+// subscribed to a pool no ApiTaskQueue row is ever enqueued under. The marker
+// must still reach the API on the heartbeat (that is the whole point of the
+// tag) but must never become a queue or flip hasAccelerator on its own.
+func TestSupportedQueues_NotPinnableMarkerIsNotAQueue(t *testing.T) {
+	p := &Profile{OS: "linux", HardwareTags: []string{"not-pinnable", "cpu"}}
+	got := p.SupportedQueues()
+	want := []string{"CPU", "default"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("not-pinnable marker leaked into queues: got %v, want %v", got, want)
+	}
+}
+
+// Same marker on a host that DOES have a real non-accelerator tag: the marker
+// drops out, the real tag keeps driving ACCELERATOR exactly as before.
+func TestSupportedQueues_NotPinnableMarkerWithServiceHost(t *testing.T) {
+	p := &Profile{OS: "linux", HardwareTags: []string{"cpu", "service-host", "not-pinnable"}}
+	got := p.SupportedQueues()
+	want := []string{"CPU", "default", "SERVICE-HOST", "ACCELERATOR"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("not-pinnable marker changed service-host queues: got %v, want %v", got, want)
+	}
+}
+
 // MAC.1.s8a — a darwin worker with the metal tag advertises the API's
 // METAL_QUEUE spelling ("Metal", queue_selector.py) and no longer
 // auto-subscribes to the CPU/default container pools.

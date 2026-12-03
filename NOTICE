@@ -404,6 +404,13 @@ Container image components (where each ships, pinned version, source):
   - Python 3.11 (python:3.11-slim, CORE/API/Dockerfile:2 and the Python node
     images listed in open-core/NODE-BASE-IMAGES.md), PSF-2.0; the Debian packages
     of that base image carry their own licenses (see docs/sbom.md).
+  - git 2.39.5 (the Debian `git` apt package in the curated base images: base-python:3.11
+    CORE/DockerContainers/BaseImages/python-3.11/Dockerfile:18, base-python:3.12
+    python-3.12/Dockerfile:12, base-cuda:12.4-python3.11 Dockerfile:21 and
+    base-rocm:6.1-python3.11 Dockerfile:20; also the git-gate sidecar
+    CORE/DockerContainers/git-gate/Dockerfile:16) GPL-2.0-only; source
+    https://git.kernel.org/pub/scm/git/git.git (the Debian packages of that base
+    image carry their own licenses, see docs/sbom.md).
 
 These third-party licenses were read from the pinned image or package
 metadata and from the upstream projects' published licence files.

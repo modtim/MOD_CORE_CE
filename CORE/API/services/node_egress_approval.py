@@ -115,15 +115,22 @@ def _live_row(db: Session, tenant_id: Optional[int],
     return q.order_by(models.NodeEgressApproval.id).first()
 
 
-def _node_row(db: Session, node_ref, tenant_id: Optional[int] = None):
-    """Resolve the NodeDefinition a dispatch/decision is about; None if absent.
+def _node_rows(db: Session, node_ref, tenant_id: Optional[int] = None):
+    """EVERY live NodeDefinition ``node_ref`` could mean, tenant scope first.
 
     ``node_ref`` is an int node id OR the node's kind/name string — the task
     queue carries ``node_id`` as a String(255) (models.ApiTaskQueue) and the
     existing enqueue hydration resolves by ``node_kind``, so the gate must
-    resolve the same way. Tenant rows win over system rows (a tenant that
-    re-registered a system node's kind gets ITS declaration reviewed), and
-    soft-deleted rows never resolve.
+    resolve the same way. A string ref matches node_kind OR name (a tenant-
+    authored node's node_kind is NULL, so the name is the only handle it has),
+    and one kind/name can legitimately sit on several rows (a tenant that
+    re-registered a system node's kind, or two tenant-owned rows colliding on
+    one name). The
+    list is ordered deterministically — tenant rows before system rows, then
+    lowest id — so every caller sees the SAME candidate set in the SAME order,
+    and an ambiguous string ref is VISIBLE to the caller instead of silently
+    pinned to whichever row ``.first()`` happened to return. An int id yields
+    at most one row, so it is unambiguous by construction.
     """
     q = (
         db.query(models.NodeDefinition)
@@ -142,10 +149,35 @@ def _node_row(db: Session, node_ref, tenant_id: Optional[int] = None):
             | (models.NodeDefinition.name == _ref)
         )
     if tenant_id is not None:
-        nd = q.filter(models.NodeDefinition.tenant_id == tenant_id).first()
-        if nd is not None:
-            return nd
-    return q.filter(models.NodeDefinition.tenant_id.is_(None)).first()
+        rows = (
+            q.filter(models.NodeDefinition.tenant_id == tenant_id)
+            .order_by(models.NodeDefinition.id)
+            .all()
+        )
+        if rows:
+            return rows
+    return (
+        q.filter(models.NodeDefinition.tenant_id.is_(None))
+        .order_by(models.NodeDefinition.id)
+        .all()
+    )
+
+
+def _node_row(db: Session, node_ref, tenant_id: Optional[int] = None):
+    """The ONE live NodeDefinition ``node_ref`` names; None when not exactly one.
+
+    STRICT by design (the review's determinism finding): an int id resolves to
+    at most one row, so it is unambiguous by construction; a kind/name string
+    that matches MORE than one row is never pinned to an arbitrary one — a
+    gate that reviewed whichever row ``.first()`` happened to return could
+    approve one row's declaration while running another's. Ambiguity reads as
+    None here (the fail-closed half: every gate that sees None refuses), and
+    the callers that must tell "absent" from "ambiguous" — the dispatch gate
+    and the app-node stamp — use ``_node_rows`` and name the ambiguity in
+    their own refusal.
+    """
+    rows = _node_rows(db, node_ref, tenant_id)
+    return rows[0] if len(rows) == 1 else None
 
 
 def approved_domains(db: Session, tenant_id: Optional[int],
@@ -300,6 +332,54 @@ def revoke(db: Session, tenant_id: Optional[int],
     }
 
 
+APPROVAL_NEEDED_PREFIX = "EGRESS APPROVAL NEEDED:"
+
+
+def approval_needed_message(node_name, node_id, tenant_id,
+                            declared=None) -> str:
+    """The ONE plain-words sentence for a node whose outside-network access
+    is not approved: the user-visible run/node error text and (behind
+    ``APPROVAL_NEEDED_PREFIX``) the server WARNING line. Names the node, the
+    tenant and the exact fix; hostnames only, no internal hosts, no secrets.
+    Works in every edition (shared code).
+    """
+    hosts = ""
+    if declared:
+        hosts = " (" + ", ".join(str(h) for h in list(declared)[:10]) + ")"
+    return (
+        f"Node '{node_name}' (id {node_id}) wants outside-network access"
+        f"{hosts} that tenant {tenant_id} has not approved, so it cannot "
+        f"reach the internet. A tenant admin must approve this node's network "
+        f"access: POST /v1/nodes/{node_id}/egress-approval, or in the "
+        f"Workflow Builder open the node > Network access > Approve network "
+        f"access."
+    )
+
+
+def log_line(message: str) -> str:
+    """Prefix a refusal sentence for the server log (WARNING level)."""
+    return f"{APPROVAL_NEEDED_PREFIX} {message}"
+
+
+def warn_unapproved_def_egress(tenant_id, node_ref, info,
+                               node_name=None) -> bool:
+    """WARNING when a tenant node declares outside access but the approval is
+    missing / stale / bound to another image, so dispatch silently granted it
+    NOTHING (approved_def_egress is default-deny). Log only; never changes
+    the grant. Returns True when a line was written.
+    """
+    reason = (info or {}).get("reason")
+    if reason not in ("not_approved", "image_mismatch"):
+        return False
+    nid = (info or {}).get("node_definition_id", node_ref)
+    logger.warning(
+        "%s (the node will run with NO outside network until then; "
+        "reason=%s)",
+        log_line(approval_needed_message(
+            node_name or node_ref, nid, tenant_id)), reason)
+    return True
+
+
 def gate_reason(db: Session, tenant_id: Optional[int],
                 node_ref) -> Optional[str]:
     """The DISPATCH gate: a refusal reason when approval is required and
@@ -330,22 +410,217 @@ def gate_reason(db: Session, tenant_id: Optional[int],
         return None
     if is_approved(db, tenant_id, nd.id):
         return None
-    reason = (
-        f"node '{nd.name}' (id {nd.id}) declares external egress "
-        f"{declared} that this tenant has not approved "
-        f"(nodes.egress_approval_required; re-approval needed after any "
-        f"change to the declared set)"
-    )
+    reason = approval_needed_message(nd.name, nd.id, tenant_id, declared)
     # The blocked attempt is logged here; the AUDIT row + SIEM feed for it
     # are FX.91 p3b's job (it owns the event name REQUIRED_EVENT and must not
     # commit mid-enqueue, where a partial session is open).
-    logger.error(
-        "FX.91 p2c egress approval required: node=%s tenant=%s declared=%s "
-        "approved=%s",
-        nd.id, tenant_id, declared,
+    logger.warning(
+        "%s node=%s tenant=%s declared=%s approved=%s",
+        log_line(reason), nd.id, tenant_id, declared,
         approved_domains(db, tenant_id, nd.id),
     )
     return reason
+
+
+def approved_def_egress(db: Session, tenant_id: Optional[int],
+                        node_ref, executable_path: Optional[str] = None,
+                        ) -> Tuple[List[str], Dict[str, Any]]:
+    """The dispatch-time egress a node DEFINITION is entitled to (backfill).
+
+    NODE-DEF-EGRESS-BACKFILL-113 [V:1.1.3]. A tenant-authored node (incl.
+    an app-key node, POST /v1/node-authoring/app-nodes) stores its egress on
+    the NodeDefinition row (``allowed_egress`` {host,ports,protocol} +
+    ``egress_domains`` hostnames). Neither reaches the task by itself; this is
+    the ONLY door by which the row's declaration becomes a task grant, and it
+    is closed unless a tenant admin approved the node's CURRENT hostname set
+    (``is_approved``: stored set == live ``egress_domains``, so editing the
+    hosts after approval invalidates the grant). Independent of
+    ``nodes.egress_approval_required`` (that flag only decides refuse-vs-run
+    for DECLARED egress; it never turns a declaration into a grant).
+
+    Returns ``(worker_hosts, info)``; ``[]`` is default-deny. A grant needs
+    ALL of: the node resolves, is tenant-owned by ``tenant_id`` (system rows
+    and rows owned by another tenant never grant), declares egress_domains AND an
+    allowed_egress entry for the same host, and has a live approval equal to
+    the current set. Per entry: only hosts in the approved set; internet-kind
+    only (no IP/CIDR/tailnet, which the p2a hostname grammar cannot approve);
+    ports narrowed to 80/443 (non-default ports are not bound by the stored
+    approval, so they are never granted). Never raises (fail closed).
+    """
+    info: Dict[str, Any] = {"granted": False, "reason": "no_declaration"}
+    try:
+        if tenant_id is None:
+            info["reason"] = "no_tenant"
+            return [], info
+        nd = _node_row(db, node_ref, tenant_id)
+        if nd is None or nd.tenant_id != tenant_id:
+            info["reason"] = "not_tenant_owned"
+            return [], info
+        declared = node_egress_domains.get_node_egress_domains(nd)
+        raw = getattr(nd, "allowed_egress", None)
+        if not declared or not raw:
+            return [], info
+        if not is_approved(db, tenant_id, nd.id):
+            info["reason"] = "not_approved"
+            info["node_definition_id"] = nd.id
+            info["node_name"] = nd.name
+            return [], info
+        # GRAPH-NODEDATA-EGRESS-APPROVAL-113: the approval is bound to the
+        # node DEFINITION's image. A graph node that names this definition but
+        # carries a DIFFERENT executable_path (graph value wins over the def in
+        # the orchestrator enrich) is another workload borrowing the grant.
+        if executable_path and nd.executable_path and \
+                str(executable_path) != str(nd.executable_path):
+            info["reason"] = "image_mismatch"
+            info["node_definition_id"] = nd.id
+            info["node_name"] = nd.name
+            return [], info
+        from services import egress_allowlist as _eal
+        entries = _eal.compile_allowlist(raw)
+        approved = set(declared)
+        keep = []
+        for e in entries:
+            if e.host not in approved or e.kind != _eal.KIND_INTERNET:
+                continue
+            ports = tuple(p for p in (e.ports or _eal.DEFAULT_PORTS)
+                          if p in _eal.DEFAULT_PORTS)
+            if ports:
+                keep.append(_eal.EgressEntry(host=e.host, ports=ports,
+                                             kind=e.kind))
+        hosts = _eal.to_worker_list(keep)
+        info = {"granted": bool(hosts), "reason": "approved" if hosts else
+                "no_matching_entry", "node_definition_id": nd.id}
+        return hosts, info
+    except Exception:  # noqa: BLE001 — fail closed: never an open grant
+        logger.warning("approved_def_egress failed (denying)", exc_info=True)
+        return [], {"granted": False, "reason": "error"}
+
+
+def system_def_egress(db: Session, tenant_id: Optional[int],
+                      node_ref) -> Tuple[List[str], Dict[str, Any]]:
+    """Egress a SYSTEM-scope (platform) node definition itself declares.
+
+    GRAPH-NODEDATA-EGRESS-APPROVAL-113 [V:1.1.3]. Granted ONLY when the node
+    resolves (tenant row first, as everywhere) to a row with tenant_id NULL
+    and that platform-owned row's own ``allowed_egress`` is non-empty: the
+    platform admin who authored the system definition is the approver, so the
+    graph can never supply or widen it. A tenant-owned row never grants here
+    (it goes through ``approved_def_egress``). Never raises (fail closed).
+    """
+    info: Dict[str, Any] = {"granted": False, "reason": "no_declaration"}
+    try:
+        nd = _node_row(db, node_ref, tenant_id)
+        if nd is None or nd.tenant_id is not None:
+            info["reason"] = "not_system_scope"
+            return [], info
+        raw = getattr(nd, "allowed_egress", None)
+        if not raw:
+            return [], info
+        from services import egress_allowlist as _eal
+        hosts = _eal.to_worker_list(_eal.compile_allowlist(raw))
+        info = {"granted": bool(hosts), "reason": "system_def" if hosts
+                else "no_matching_entry", "node_definition_id": nd.id}
+        return hosts, info
+    except Exception:  # noqa: BLE001 — fail closed
+        logger.warning("system_def_egress failed (denying)", exc_info=True)
+        return [], {"granted": False, "reason": "error"}
+
+
+GRAPH_EGRESS_STRIPPED_LABEL = "graph_egress_stripped"
+
+
+def record_stripped_graph_egress(db, *, tenant_id: Optional[int], node_ref,
+                                 attempted, workflow_run_id=None,
+                                 node_run_id=None) -> Dict[str, Any]:
+    """Audit (best effort, never raises) a graph/caller-supplied egress value
+    that dispatch ignored. Hostnames only; report-only shape (no denial rows).
+    """
+    try:
+        nd = _node_row(db, node_ref, tenant_id) if node_ref else None
+        hosts: List[str] = []
+        for e in (attempted if isinstance(attempted, (list, tuple)) else []):
+            h = e.get("host") if isinstance(e, dict) else e
+            if isinstance(h, str) and h:
+                hosts.append(h[:255])
+        decision = {
+            "node_definition_id": getattr(nd, "id", None),
+            "node_name": getattr(nd, "name", None) or (str(node_ref) if node_ref else None),
+            "denied": hosts[:50], "declared": [], "allowlist": [],
+            "reason": GRAPH_EGRESS_STRIPPED_LABEL,
+        }
+        return record_blocked_egress(
+            db, tenant_id=tenant_id, decision=decision,
+            gate=GRAPH_EGRESS_STRIPPED_LABEL, report_only=True,
+            workflow_run_id=workflow_run_id, node_run_id=node_run_id)
+    except Exception:  # noqa: BLE001 — audit must never move dispatch
+        logger.warning("stripped graph egress audit failed", exc_info=True)
+        return {"emitted": False}
+
+
+def app_node_egress_gate(db: Session, tenant_id: Optional[int],
+                         node_ref, *,
+                         resolved_node_id: Optional[int] = None) -> Optional[str]:
+    """APP-HANDOFF-RUNTIME-113 [V:1.1.3] — the egress gate for an APP-AUTHORED
+    node, ENFORCED and independent of ``nodes.egress_approval_required``.
+
+    The FX.91 p2c gate is deliberately inert while that setting is off, and
+    ``nodes.egress_approval_report_only`` (default True) makes it log-only,
+    because Tim's 12-02 decision keeps EXPLICIT approval as an opt-in for
+    ordinary tenant nodes. An APP-AUTHORED node is the case where "logged but
+    allowed to run" is not acceptable: customer-authored code that declares
+    outside-network access without a live tenant-admin approval is REFUSED at
+    dispatch. Same one-time contract as everywhere else (``is_approved``: the
+    stored set must equal the node's CURRENT declaration), and a node that
+    declares NOTHING external is fine — default-deny, nothing to grant, nothing
+    to approve — so it runs with no network rather than being blocked.
+
+    Returns the refusal reason (the same plain-words sentence the WARNING
+    carries, ``EGRESS APPROVAL NEEDED`` prefixed in the log) or None to proceed.
+    Never raises: a lookup failure is a refusal (fail closed), never an open
+    gate — the verdict comes from ``_app_authored_lookup``, which separates
+    NOT-app-authored (None, proceed) from LOOKUP-FAILED / AMBIGUOUS (a sentence,
+    refuse). Platform/system nodes and ordinary tenant nodes return None here
+    immediately — their behaviour is unchanged byte-for-byte.
+
+    ``resolved_node_id`` is the ONE node definition id the dispatch choke point
+    already resolved when it stamped the app-node marker; when present it
+    replaces the queue's string ref so the stamp and this gate review the SAME
+    row (an int id is unambiguous by construction).
+    """
+    try:
+        _ref = (resolved_node_id
+                if isinstance(resolved_node_id, int)
+                and not isinstance(resolved_node_id, bool) else node_ref)
+        nd, failure = _app_authored_lookup(db, _ref, tenant_id)
+        if failure is not None:
+            logger.warning(
+                "%s (app-authored node: dispatch refused; the ownership verdict "
+                "is unknown, and an unknown verdict must never open the gate); "
+                "node=%s tenant=%s",
+                log_line(failure), _ref, tenant_id,
+            )
+            return failure
+        if nd is None:
+            return None
+        declared = node_egress_domains.get_node_egress_domains(nd)
+        if not declared:
+            return None
+        if is_approved(db, tenant_id, nd.id):
+            return None
+        reason = approval_needed_message(nd.name, nd.id, tenant_id, declared)
+        logger.warning(
+            "%s (app-authored node: dispatch refused until the approval exists; "
+            "node=%s tenant=%s declared=%s approved=%s)",
+            log_line(reason), nd.id, tenant_id, declared,
+            approved_domains(db, tenant_id, nd.id),
+        )
+        return reason
+    except Exception:  # noqa: BLE001 — fail closed, never an open gate
+        logger.warning("app_node_egress_gate failed (refusing)", exc_info=True)
+        return (
+            "node egress approval: the app-authored node's approval could not "
+            "be evaluated (refusing dispatch)"
+        )
 
 
 def gate_setting(db: Session, tenant_id: Optional[int] = None) -> bool:
@@ -875,6 +1150,108 @@ def gov_undeclared_decision(declared: List[str],
 #: tenant cannot set it on its own payload — the API stamps it, never the
 #: caller. It can only ever RESTRICT a container, never widen one.
 INTERNAL_ONLY_MARKER = "MOD_GOV_UNDECLARED_INTERNAL_ONLY"
+
+# APP-HANDOFF-RUNTIME-113 [V:1.1.3] — the platform-reserved container_env key
+# the dispatch choke point writes when the node about to run is APP-AUTHORED
+# (created through POST /v1/node-authoring/app-nodes, ownership-stamped in
+# custom_metadata["app_id"]). Like MOD_GOV_UNDECLARED_INTERNAL_ONLY it lives in
+# TENANT_RESERVED_CONTAINER_ENV + the orchestrator's RESERVED_CONTAINER_ENV_KEYS,
+# so a tenant or a graph can never set it: the API stamps it, and its ABSENCE
+# means "not an app node" (behaviour unchanged byte-for-byte). The Go worker
+# reads it (CORE/Worker/internal/executor/node_lockdown.go appAuthored) to pin
+# the hardened profile, and dockproxy.go to force the ENFORCE socket proxy.
+APP_NODE_MARKER = "MOD_APP_AUTHORED_NODE"
+
+
+def _app_authored_lookup(db: Session, node_ref,
+                         tenant_id: Optional[int] = None):
+    """``(row, failure)`` for the APP-AUTHORED verdict — the fail-closed half.
+
+    Ownership is the reserved ``custom_metadata["app_id"]`` stamp, read through
+    services.app_key_scope.node_app_owner (the SAME reader the app-nodes routes
+    use) so a malformed stamp is "not app-authored", never an error.
+
+    The verdict has THREE outcomes and they must not collapse (the review's
+    hardening finding): a swallowed DB blip used to read as "not app-authored",
+    which ran the node UNSTAMPED and UNGATED. Here:
+
+      * ``(nd, None)``  — exactly one live row resolves and it carries the stamp;
+      * ``(None, None)`` — the node resolves to nothing, or to one row that is
+        NOT app-authored (ordinary tenant / platform node: behaviour unchanged);
+      * ``(None, sentence)`` — the lookup FAILED (DB error) or the string ref is
+        AMBIGUOUS (several rows share the kind/name, so the stamp could belong
+        to any of them). The sentence is a plain-words refusal the caller
+        returns verbatim; the caller must never treat it as "not app-authored".
+    """
+    try:
+        rows = _node_rows(db, node_ref, tenant_id)
+    except Exception:  # noqa: BLE001 — a lookup blip is a FAILURE, not a pass
+        logger.warning("app-authored lookup failed (refusing dispatch)",
+                       exc_info=True)
+        return None, (
+            "node egress approval: the app-authored node's ownership could not "
+            "be resolved (the node lookup failed), so the platform cannot tell "
+            "whether it needs an approval — refusing dispatch"
+        )
+    if not rows:
+        return None, None
+    if len(rows) > 1:
+        # Ambiguous string ref. Ordinary (unrelated) nodes keep their byte-for-
+        # byte behaviour when NONE of the candidates is app-authored — nothing
+        # app-related is at stake, so no verdict is being guessed about an app
+        # node. As soon as ONE candidate carries the stamp, the app verdict
+        # cannot be pinned (the marker/egress gate would apply to a row chosen
+        # by luck), and the dispatch is refused rather than resolved by order.
+        ids = ", ".join(str(r.id) for r in rows)
+        try:
+            from services import app_key_scope as _aks
+            _stamped = [r for r in rows if _aks.node_app_owner(r) is not None]
+        except Exception:  # noqa: BLE001 — a stamp read failure is a FAILURE
+            logger.warning("app-authored stamp read failed on an ambiguous ref "
+                           "(refusing dispatch)", exc_info=True)
+            return None, (
+                "node egress approval: the ownership stamp could not be read on "
+                f"the ambiguous ref {node_ref!r} (ids {ids}) — refusing dispatch"
+            )
+        if not _stamped:
+            return None, None
+        return None, (
+            f"node egress approval: node {node_ref!r} matches {len(rows)} node "
+            f"definitions (ids {ids}) for tenant {tenant_id}, at least one of "
+            f"them app-authored, so the app-ownership verdict cannot be pinned "
+            f"to one row — refusing dispatch"
+        )
+    nd = rows[0]
+    try:
+        from services import app_key_scope as _aks
+        owned = _aks.node_app_owner(nd) is not None
+    except Exception:  # noqa: BLE001 — a stamp read failure is a FAILURE
+        logger.warning("app-authored stamp read failed (refusing dispatch)",
+                       exc_info=True)
+        return None, (
+            "node egress approval: the node's ownership stamp could not be read, "
+            "so the platform cannot tell whether it is app-authored — refusing "
+            "dispatch"
+        )
+    return (nd if owned else None), None
+
+
+def is_app_authored_def(db: Session, node_ref,
+                        tenant_id: Optional[int] = None):
+    """The NodeDefinition row for ``node_ref`` if it is APP-AUTHORED, else None.
+
+    The CLEAN-LOOKUP reader only: a lookup failure or an ambiguous string ref
+    reads as None here, which is safe for a caller that merely wants to know
+    "is this row stamped", but NEVER for a gate — those use
+    ``_app_authored_lookup`` and refuse on the failure sentence (fail closed:
+    a swallowed blip used to run the node unstamped and ungated). Ownership is
+    the reserved ``custom_metadata["app_id"]`` stamp, read through
+    services.app_key_scope.node_app_owner (the SAME reader the app-nodes routes
+    use) so a malformed stamp is "not app-authored", never an error. Never
+    raises.
+    """
+    nd, _failure = _app_authored_lookup(db, node_ref, tenant_id)
+    return nd
 
 #: The payload keys that ask for EXTERNAL network. A node declaring nothing
 #: that carries one of these is the fail-closed BLOCK (reason

@@ -421,6 +421,15 @@ func (e *Executor) runStackOp(ctx context.Context, task *transport.Task, creds *
 		if attached := e.attachAPIContainer(ctx, cb, project, p.ComposeSpec); len(attached) > 0 && cb.OnLogBatch != nil {
 			cb.OnLogBatch(attached)
 		}
+		// 11-30.INTERNAL-API-TLS: the same attach for the TLS half of the hop.
+		// When stacks.identity_api_tls is on the injected URL is
+		// https://api-tls:443, so the name this stack dials is the api-tls
+		// terminator's alias; without this the terminator (modtex-network only)
+		// is invisible from the stack's own network. No terminator container
+		// here => one log line and a skip (see stackapiattach.go).
+		if attachedTLS := e.attachAPITLSContainer(ctx, cb, project, p.ComposeSpec); len(attachedTLS) > 0 && cb.OnLogBatch != nil {
+			cb.OnLogBatch(attachedTLS)
+		}
 		// Clear anything an interrupted download left in the shared model cache.
 		// Without this a killed deploy poisons that model permanently: the next
 		// container starts, publishes its port, and blocks on the stale lock for
@@ -531,6 +540,12 @@ func (e *Executor) runStackOp(ctx context.Context, task *transport.Task, creds *
 		// again. Best-effort, logged only (see stackapiattach.go).
 		if healedAPI := e.healAPIContainerAlias(ctx, cb, project, spec); len(healedAPI) > 0 {
 			out += "\n" + strings.Join(healedAPI, "\n")
+		}
+		// 11-30.INTERNAL-API-TLS: the terminator's alias needs the same repair
+		// after an api-tls recreate (see stackapiattach.go). Silent when there
+		// is no terminator container on this host.
+		if healedTLS := e.healAPITLSContainerAlias(ctx, cb, project, spec); len(healedTLS) > 0 {
+			out += "\n" + strings.Join(healedTLS, "\n")
 		}
 		if healed := e.healStackNetworks(ctx, cb, project, spec); len(healed) > 0 {
 			out += "\n" + strings.Join(healed, "\n")
@@ -853,6 +868,11 @@ func (e *Executor) runStackOp(ctx context.Context, task *transport.Task, creds *
 		// (or none at all, which the helper logs and skips).
 		if attached := e.attachAPIContainer(ctx, cb, project, p.ComposeSpec); len(attached) > 0 && cb.OnLogBatch != nil {
 			cb.OnLogBatch(attached)
+		}
+		// 11-30.INTERNAL-API-TLS: terminator alias on the same host (see
+		// stackapiattach.go) — skipped with one log line when absent.
+		if attachedTLS := e.attachAPITLSContainer(ctx, cb, project, p.ComposeSpec); len(attachedTLS) > 0 && cb.OnLogBatch != nil {
+			cb.OnLogBatch(attachedTLS)
 		}
 		out, err := e.migrateStack(ctx, p.MigrateFromProject, project, p.MigrateVolumes, p.SnapshotBucket, composePath, p.MigrateFreeze, migrateExtraEnv, migrateSecrets)
 		if err != nil {

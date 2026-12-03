@@ -234,6 +234,52 @@ def _is_loopback_host(value) -> bool:
         return False
 
 
+def _is_compose_internal_host(value) -> bool:
+    """True when an S3 host is a bare compose-network name (no dot, not loopback).
+
+    12-01.EXPORT-NODES-REMOTE-WORKER: the house storage gateway is addressed by
+    its docker-network name (``versitygw:7070``), which ONLY resolves for
+    containers sharing the manager's compose network — the embedded worker. A
+    remote worker (another host, its own docker daemon) gets DNS for neither the
+    bare name nor a dotless ``host:port`` form, so any endpoint it is handed
+    must be a real resolvable host. A dotted host (``s3.example.com``, a
+    public-cloud host, a proxy) is reachable from anywhere; loopback hosts are
+    handled by _is_loopback_host. Never raises: unparseable input is not
+    compose-internal.
+    """
+    if _is_loopback_host(value):
+        return False
+    try:
+        host = (value or "").strip().lower()
+        if not host:
+            return False
+        if "://" in host:
+            host = host.split("://", 1)[-1]
+        host = host.split("/", 1)[0]
+        if host.startswith("["):
+            end = host.find("]")
+            host = host[1:end] if end != -1 else host[1:]
+        elif host.count(":") > 1:
+            # Unbracketed IPv6 (``::1``) — a literal address, not a name.
+            return False
+        else:
+            host = host.split(":", 1)[0]
+        if not host:
+            return False
+        import ipaddress
+        try:
+            # A literal IP (even non-loopback, e.g. a LAN IP) is not a compose
+            # name — its reachability is the operator's, not ours to assume.
+            ipaddress.ip_address(host)
+            return False
+        except ValueError:
+            pass
+        # A bare name (no dot) is only resolvable inside the compose network.
+        return "." not in host
+    except Exception:  # noqa: BLE001 — a weird host is never compose-internal
+        return False
+
+
 def _derive_presigned_host():
     """House-default browser-facing presign host, derived from the room domain.
 

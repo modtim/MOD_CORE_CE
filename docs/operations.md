@@ -69,7 +69,7 @@ wipe and reinstall the stack.
 | Key | What it covers | Supported path |
 |---|---|---|
 | `POSTGRES_PASSWORD` | Database login used by the platform services | no supported online rotation: back up, reinstall |
-| `REDIS_PASSWORD` | Valkey (Redis) login | no supported online rotation: back up, reinstall |
+| `REDIS_PASSWORD` | Valkey (Redis-compatible) login | no supported online rotation: back up, reinstall |
 | `KEYCLOAK_DB_PASSWORD` | Keycloak's database login | no supported online rotation: back up, reinstall |
 | `KEYCLOAK_ADMIN_PASSWORD` | Keycloak admin console login | no supported online rotation: back up, reinstall |
 | `KEYCLOAK_REALM_ADMIN_PASSWORD` | Keycloak realm admin login | no supported online rotation: back up, reinstall |
@@ -235,7 +235,56 @@ join and GPU jobs run on it. The worker detects NVIDIA (CUDA), AMD (ROCm), Intel
 NPU accelerators. The `mod-worker` service only passes `HOST_GPU_TYPE`
 (default `none`), `HOST_VRAM_GB` and `HOST_GPU_NAME` through as hardware labels,
 and declares no GPU device reservations. GPU-bound nodes run on a separate GPU
-worker you add (see the [worker setup page](../CORE/docs-site/docs/worker-setup.md)).
+worker you add (see the [worker setup page](../worker-setup.md)).
+
+#### Remote GPU worker — bare `docker run` recipe
+
+Keep the standard path first: Dashboard → Add Worker → Generate Setup Command
+enrolls a remote worker and is the recommended way to run one. Use a bare
+`docker run` only for ad-hoc GPU work (testing a node against a GPU machine);
+it is not a full production deployment. A bare run with only `API_URL` and
+`BOOTSTRAP_TOKEN` does not work — the flags below are all needed.
+
+Enroll first: open **Workers → Add Worker** (platform admin), click **Generate Setup Command**, and copy the enrollment token into a file — never paste it into a shell command line.
+
+```bash
+mkdir -p /tmp/mod-gpu-state
+cat > /tmp/mod-gpu-worker.env <<'ENV'
+API_URL=http://<api-host>:<api-port>
+BOOTSTRAP_TOKEN=<token>
+WORKER_NAME=<worker-name>
+MOD_TASK_TOKEN_PORT=<free-port>
+MOD_TASK_TOKEN_HOST=127.0.0.1
+MOD_WORKER_STATE_DIR=/tmp/mod-gpu-state
+ENV
+docker run -d \
+  --network host \
+  --user 0 \
+  --gpus all \
+  --env-file /tmp/mod-gpu-worker.env \
+  -v /var/run/docker.sock:/var/run/docker.sock \
+  -v /tmp/mod-gpu-state:/tmp/mod-gpu-state \
+  <worker-image>
+```
+
+- `--network host`: the worker reaches the API over the host's own network; on a
+  bridge network `host.docker.internal` resolves to a gateway that refuses the
+  token endpoint.
+- `MOD_TASK_TOKEN_PORT`: pick a port no other worker on this machine uses — a
+  bare-metal worker already listens on its default token port, and a taken port
+  makes the container exit.
+- `MOD_TASK_TOKEN_HOST=127.0.0.1`: the token endpoint is reached over loopback.
+- `MOD_WORKER_STATE_DIR`: set it, and mount that same directory at the same
+  host path — the task credentials bind is resolved by the host daemon.
+- `--user 0`: the worker writes Docker credentials and runs node containers.
+- `--gpus all` passes NVIDIA GPUs; use the vendor flag for AMD or Intel so the worker detects the accelerator.
+- The docker socket mount lets the worker launch node containers.
+- Cleanup: `docker stop` + `docker rm` the container, `rm` the env file and the
+  state dir, and remove the worker image if nothing else uses it.
+
+> A worker that has the docker socket also runs its own disk cleanup: above
+> about 85% disk usage it light-prunes images on the machine's Docker daemon,
+> which can remove images other jobs on that shared daemon still need.
 
 `docker compose down` stops it and keeps your data. Adding `-v` deletes every named data volume, including the database and the OpenBao unseal key; the stored-files ciphertext directories and the host key file are not removed by `-v`; they survive it and must be removed separately, both together or neither (see the uninstall page). Back up first, and see [Stop, remove or fully uninstall a Community Edition install](../CORE/docs-site/docs/runbooks/uninstall-ce.md).
 
@@ -437,3 +486,65 @@ never printed by these scripts, and never committed. Still only appropriate
 for a single-host/trial deployment as shipped — put real secrets management
 (e.g. the bundled OpenBao, or your own) in front of anything you expose
 beyond localhost.
+
+### Node memory rails
+
+A node runs in a container the worker creates. Two rails bound what a node
+may use; neither is a per-process address-space limit.
+
+- **Shared memory (`/dev/shm`) defaults to 1 GiB.** The hardened node sandbox
+  sizes `/dev/shm` at 1 GiB when the node declares nothing. A node that passes
+  tensors through shared memory (DataLoader-style workers) can hit a bus
+  error / "no space on shm" at that default. Raise it **per node** in the
+  node's `custom_metadata`:
+  `{"ephemeral_resources": {"shm_mb": 2048}}` (MiB). The worker clamps the
+  request to a ceiling — `MOD_WORKER_MAX_SHM_MB` (default 8192 = 8 GiB);
+  the same pair of knobs covers the `/tmp` tmpfs (`ephemeral_resources.tmpfs_mb`
+  / `MOD_WORKER_MAX_TMPFS_MB`). A clamped node logs one line naming the
+  requested and applied sizes.
+- **Container memory is a share of host RAM, not a fixed cap.** The per-task
+  container rail defaults to 75% of host RAM (`MOD_WORKER_MEMORY_FRACTION`,
+  0..1) so one task may be large while the host keeps headroom; set
+  `MOD_WORKER_DEFAULT_MEMORY_MB` for a fixed MiB rail instead. A node that
+  dies because it cannot allocate is killed by the kernel against that rail
+  (the worker reports the OOM kill and the manager clears the pin so a retry
+  lands on a host with memory). No `RLIMIT_AS` / `ulimit -v` style virtual
+  address-space limit is set on node processes, so "address space exhausted"
+  wording in a node failure means the rail above, not a per-process rlimit.
+- In the compose install every service also has its own RSS rail, raised with
+  the `CE_*_MEM` variables in `.env` (e.g. `CE_WORKER_MEM` 0.4g for the
+  embedded worker, `CE_API_MEM` 1.5g for the API); the git broker sidecar
+  runs at 1g. Raise them on a bigger box, never lower them below what a
+  workload measured.
+
+### Approving a device code without a browser (automated tests)
+
+The device authorization grant asks a person to sign in at the verification
+URI and type a code. A browser cannot do that in CI, so the repo ships a
+small HTTP-client tool for **test realms only**:
+`open-core/tools/kc_device_approve.py`. It completes exactly what the
+browser does — start the device flow (it generates its own PKCE S256 pair,
+which server-held builds ignore), POST the throwaway user's credentials to
+the themed login form, follow the redirect chain (login-actions and any
+required-action page), POST the `user_code` to the device form (the
+approve/consent step), then poll the token endpoint until it answers.
+
+```bash
+open-core/tools/kc_device_approve.py \
+  --kc-base http://127.0.0.1:8080 --realm testrealm \
+  --client test-cli --user tester-1 --password-file ./pw.txt
+```
+
+It prints a small JSON summary (`result: token`, the token's claim NAMES,
+`azp`, whether a refresh token came back) and never prints the token or the
+password; the password is read from a file, never argv. Proven against a
+throwaway Keycloak realm (public client, device grant ON, PKCE S256, one
+throwaway user): start 200 with `verification_uri_complete`, login form
+POST, approve step landing on the "Device Login Successful" page, token
+200 with `azp` = the test client.
+
+⚠️ This is a test-harness convenience, not a product feature: it changes no
+Keycloak configuration, grants no capability anywhere, and production auth
+is unchanged — a real user still approves a device code in a browser. Run
+it only against a throwaway realm or the harness Keycloak with a throwaway
+user.

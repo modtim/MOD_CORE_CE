@@ -411,6 +411,15 @@ async function loadWorkflowRuns(silent = false) {
             const row = document.createElement('tr');
             row.className = 'hover:bg-gray-50 cursor-pointer';
 
+            // FIX-WF-RUN-LOGS-DETAILS-113 — the row is cursor-pointer, so a click
+            // anywhere on it opens Details too (the sticky Actions cell is the
+            // visible affordance; this is the fallback). Buttons/links keep
+            // their own behaviour.
+            row.addEventListener('click', (ev) => {
+                if (ev.target && ev.target.closest && ev.target.closest('button, a, input, select')) return;
+                viewWorkflowRunDetails(run.id);
+            });
+
             {
                 // Render database workflow run format (all users)
                 const stateColors = {
@@ -504,7 +513,7 @@ async function loadWorkflowRuns(silent = false) {
                     <td class="py-3 px-4 text-sm text-gray-600">${endedAt}</td>
                     <td class="py-3 px-4 text-sm text-gray-600">${duration}</td>
                     <td class="py-3 px-4 text-sm text-gray-600">${escapeHtml(outcome)}</td>
-                    <td class="py-3 px-4 text-right">
+                    <td class="py-3 px-4 text-right sticky right-0 bg-white">
                         <button
                             onclick="window.logsPage.viewWorkflowRunDetails(${run.id})"
                             class="text-sm text-primary hover:text-primary/80 font-medium mr-2"
@@ -1038,6 +1047,43 @@ async function analyzeWithAI(nodeKind, dagRunId) {
 // Workflow Run Details (using our API)
 // ========================================
 
+function formatOutputSize(n) {
+    if (n == null) return '';
+    if (n < 1024) return `${n} B`;
+    if (n < 1048576) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / 1048576).toFixed(1)} MB`;
+}
+
+function renderNodeOutputLi(o) {
+    const name = o.logical_name || `output-${o.output_index || 0}.${o.file_extension || 'bin'}`;
+    const h = String(o.content_hash || '');
+    const meta = [o.mime_type, formatOutputSize(o.size_bytes)].filter(Boolean).join(' · ');
+    return `<li class="flex items-center gap-2 text-xs" data-node-output-name="${escapeHtml(name)}">
+        <span class="font-mono text-gray-800 break-all">${escapeHtml(name)}</span>
+        <span class="text-gray-500">${escapeHtml(meta)}</span>
+        <button type="button" onclick="openNodeOutput('${escapeHtml(h)}')" class="px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200">Open</button>
+        <a href="#files?hash=${encodeURIComponent(h)}" title="View in Data" class="font-mono text-[11px] px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-700 border border-slate-200">${escapeHtml(h.slice(0, 12))}…</a>
+    </li>`;
+}
+
+// Fetch the output bytes (bearer-auth, tenant-scoped route) and open them in
+// a new tab; a plain link would not carry the token.
+async function openNodeOutput(contentHash) {
+    try {
+        const base = window.APP_CONFIG?.API_URL || 'http://api.localhost';
+        const token = sessionStorage.getItem('accessToken');
+        const res = await fetch(`${base}/files/content-by-hash/${encodeURIComponent(contentHash)}`, {
+            headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        const blob = await res.blob();
+        window.open(URL.createObjectURL(blob), '_blank', 'noopener');
+    } catch (e) {
+        console.warn('openNodeOutput failed', e);
+        showError('Could not open this output: ' + (e && e.message ? e.message : e));
+    }
+}
+
 async function viewWorkflowRunDetails(runId) {
     try {
         const data = await apiCall(`/road/workflow-runs/${runId}/detailed-log`);
@@ -1437,6 +1483,21 @@ async function viewWorkflowRunDetails(runId) {
                 `;
             }
 
+            // LOGS-MODAL-NODE-OUTPUTS — files this node produced
+            // (workflow_node_outputs), shown for passthrough and worker-task
+            // nodes alike so e.g. response.json is listed with a link.
+            const nodeOutputs = node.node_outputs || [];
+            if (nodeOutputs.length > 0) {
+                html += `
+                    <div class="mt-3 pt-3 border-t border-gray-200" data-node-outputs="${escapeHtml(node.node_id)}">
+                        <div class="text-xs font-semibold text-gray-700 mb-2">Node outputs (${nodeOutputs.length})</div>
+                        <ul class="space-y-1">
+                            ${nodeOutputs.map(renderNodeOutputLi).join('')}
+                        </ul>
+                    </div>
+                `;
+            }
+
             // #12 — node-scoped orchestrator events (worker pickup,
             // task COMPLETED/FAILED with log_tail, dispatch errors).
             // Renders inside the same expanded detail block so the
@@ -1717,6 +1778,7 @@ window.logsPage = {
 
 // Also expose globally since onclick attributes can't access module scope
 window.loadContainerLogs = loadContainerLogs;
+window.openNodeOutput = openNodeOutput;
 
 async function viewSystemTaskLogs(taskId, nodeId) {
     try {
@@ -1852,7 +1914,7 @@ async function loadSystemTasks() {
                 </td>
                 <td class="px-4 py-3 text-sm text-gray-600">${t.claimed_by_worker || 'API'}</td>
                 <td class="px-4 py-3 text-sm text-gray-500">${timeStr}${duration ? ` <span class="text-gray-400">(${duration})</span>` : ''}</td>
-                <td class="px-4 py-3 text-right">
+                <td class="px-4 py-3 text-right sticky right-0 bg-white">
                     <button onclick="viewSystemTaskLogs(${t.id}, '${taskName}')" class="text-primary hover:text-primary/80 text-sm">Details</button>
                     ${t.error_message ? `<div class="text-xs text-red-500 mt-1 max-w-xs truncate" title="${t.error_message}">${t.error_message}</div>` : ''}
                 </td>

@@ -48,6 +48,9 @@ from dependencies import get_db, require_active_and_onboarded_user
 from resource_permissions import authorize
 import services.node_source_revisions as nsr
 import services.node_code_edit_service as node_code_edit_service
+# APP-HANDOFF-RUNTIME-113 [V:1.1.3] — the SAME ownership reader the app-nodes
+# routes use (custom_metadata["app_id"]); CE-allowed shared service.
+import services.app_key_scope as app_key_scope
 from services._base import ConflictError
 
 logger = logging.getLogger(__name__)
@@ -77,6 +80,34 @@ def _must_fork() -> HTTPException:
     return HTTPException(
         status_code=status.HTTP_409_CONFLICT,
         detail={"code": "must_fork"},
+    )
+
+
+def _app_node_copy_refused(app_id: int) -> HTTPException:
+    """APP-HANDOFF-RUNTIME-113 [V:1.1.3] — an APP-AUTHORED node cannot be copied.
+
+    The copy path builds a fresh row field-by-field and carries no ownership
+    stamp, so a duplicate of an app node would run the app's image WITHOUT the
+    app-authored marker: no hardened profile, no enforce socket proxy, no
+    app_node_egress_gate — the customer's own node turned into an ordinary
+    tenant node by one click. Refusing is the honest half (the alternative —
+    carrying the stamp over — would let a tenant user mint more app-owned rows
+    than the app ever authored, and re-authoring through the app route is the
+    supported path).
+    """
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail={
+            "code": "app_node_copy_refused",
+            "app_id": app_id,
+            "message": (
+                "This node was authored by an App, so it cannot be copied: a "
+                "copy would lose the App ownership marker and run the node "
+                "without its hardened network profile. Author another node "
+                "through the App (POST /v1/node-authoring/app-nodes), or ask "
+                "a tenant admin to approve this node's network access."
+            ),
+        },
     )
 
 
@@ -279,6 +310,17 @@ def copy_node(
         node_code_edit_service.require_custom_nodes(db, current_user)
     except node_code_edit_service.EntitlementRequiredError:
         raise _entitlement_required()
+
+    # APP-HANDOFF-RUNTIME-113 [V:1.1.3] — an APP-AUTHORED node cannot be copied
+    # (the review's hardening finding). The row built below is field-by-field
+    # and carries NO custom_metadata, so a copy of an app node would run the
+    # app's image WITHOUT the app-authored marker: no enforce profile, no
+    # enforce socket proxy, no app_node_egress_gate. Refuse rather than mint an
+    # unmarked twin (carrying the stamp over would let a tenant user mint more
+    # app-owned rows than the App ever authored).
+    _src_app_id = app_key_scope.node_app_owner(source)
+    if _src_app_id is not None:
+        raise _app_node_copy_refused(_src_app_id)
 
     src_rev = nsr.latest(db, source.id) or node_code_edit_service.materialize_initial_safe(db, source)
 

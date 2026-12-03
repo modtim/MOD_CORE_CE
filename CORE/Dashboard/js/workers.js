@@ -968,7 +968,10 @@ function renderWorkerRow(worker) {
 // happening without opening any detail panel.
 function getVersionBadge(worker) {
     const cur = worker.agent_version || '';
-    const latest = worker.latest_agent_version || '';
+    // Only a version-looking string (vX.Y.Z[-pre]) counts as "latest". A
+    // poisoned manifest value like 'ce' must never render '-> ce'.
+    const latestRaw = worker.latest_agent_version || '';
+    const latest = /^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.+-]+)?$/.test(latestRaw) ? latestRaw : '';
     // Tooltip enrichment: include release date + changelog link when we have them.
     const releasedAt = _latestRelease.released_at
         ? new Date(_latestRelease.released_at).toLocaleString()

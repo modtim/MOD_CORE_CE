@@ -328,11 +328,111 @@ def get_quarantine(cog) -> Optional[dict]:
          "artefact": str|None, "detail": str|None,
          "released_at": iso, "released_by": int}   # set on release only
 
-    A released record keeps the trail (flag removed, history retained under
-    ``history``) — quarantine is a flag, never a delete.
+    A released record keeps the trail (flag removed, the released record is
+    appended to the artefact row's ``custom_metadata['malware_quarantine_history']``
+    list, and the audit row is the authoritative record) — quarantine is a flag,
+    never a delete.
     """
     rec = getattr(cog, "malware_quarantine", None)
     return rec if isinstance(rec, dict) and rec.get("flagged_at") else None
+
+
+#: The artefact row's bounded release trail (see _stamp_quarantine_history).
+#: The audit row stays the authoritative record; this list exists so the file
+#: list can answer "when did this file last change?" without a DB join into
+#: the audit log, and so a release is visible to a poller that never
+#: registered a webhook.
+QUARANTINE_HISTORY_KEY = "malware_quarantine_history"
+#: Newest-first, so the newest entry is what the list's max() reads; the bound
+#: keeps the JSONB column from growing without limit on a re-quarantine loop.
+QUARANTINE_HISTORY_MAX = 20
+#: Which path cleared the flag. ADDITIVE marker on the history entry: the list's
+#: reader (`newest_quarantine_release`) ignores it, it exists so an operator
+#: inspecting the row can tell a platform-admin release from a clean re-scan.
+QUARANTINE_CLEAR_SOURCE_ADMIN = "admin_release"
+QUARANTINE_CLEAR_SOURCE_SCAN_CLEAN = "quarantine_scan_clean"
+
+
+def _stamp_quarantine_history(cog, released: dict, *,
+                              source: str = QUARANTINE_CLEAR_SOURCE_ADMIN) -> None:
+    """Append the released record to the cog's bounded history (no commit).
+
+    Written as a NEW dict assigned back to the JSONB column: mutating the
+    loaded dict in place would not be tracked by SQLAlchemy (a JSONB column
+    needs a fresh value to be flagged dirty). Never raises — a history failure
+    must not block a release the audit row already records. `source` names the
+    clearing path (an admin release, or 12-01.SCAN-CLEAN-FILE-UPDATED-EVENT's
+    clean async-scan verdict); it is added to the entry, never replaces it.
+    """
+    try:
+        prior = getattr(cog, "custom_metadata", None)
+        meta = dict(prior) if isinstance(prior, dict) else {}
+        hist = meta.get(QUARANTINE_HISTORY_KEY)
+        hist = list(hist) if isinstance(hist, list) else []
+        cog.custom_metadata = {
+            **meta,
+            QUARANTINE_HISTORY_KEY: [{**released, "clear_source": source},
+                                     *hist][:QUARANTINE_HISTORY_MAX],
+        }
+    except Exception:  # noqa: BLE001 — the audit row is the authority
+        logger.debug("quarantine history stamp failed for cog=%s",
+                     getattr(cog, "id", None))
+
+
+def newest_quarantine_release(custom_metadata) -> Optional[str]:
+    """The newest malware-quarantine RELEASE timestamp on an artefact row.
+
+    Reads ONLY the bounded ``custom_metadata['malware_quarantine_history']``
+    list this module stamps on release (newest entry first). Public because
+    ``routers/app_key_run_outputs.py::_content_meta`` folds it into the file
+    list's ``updated_at`` max(), so a poller sees a release without webhooks.
+    Returns None when the artefact was never released (or the metadata is
+    missing/malformed — never raises).
+    """
+    if not isinstance(custom_metadata, dict):
+        return None
+    hist = custom_metadata.get(QUARANTINE_HISTORY_KEY)
+    if not isinstance(hist, list) or not hist:
+        return None
+    first = hist[0]
+    if not isinstance(first, dict):
+        return None
+    # `released_at` is the admin release's stamp; a clean async-scan verdict
+    # (12-01.SCAN-CLEAN-FILE-UPDATED-EVENT-113) stamps `cleared_at` instead.
+    # Either one is the moment the file became readable again, so the list
+    # reads whichever the entry carries.
+    return first.get("released_at") or first.get("cleared_at")
+
+
+#: The machine-readable `reason` values the two clearing paths put on a
+#: `file.updated` row. Never any free-text reason from the clearing path.
+QUARANTINE_REASON_RELEASED = "quarantine_released"
+QUARANTINE_REASON_SCAN_CLEAN = "quarantine_scan_clean"
+
+
+def notify_quarantine_cleared(tenant_id: int, cog_id: int, *,
+                              reason: str = QUARANTINE_REASON_RELEASED) -> None:
+    """Fire `file.updated` (reason=<the clearing path's kind>) after a clear.
+
+    Delegates to the indexing lane's helper so the envelope, the 500-row
+    batching, the opt-in-by-name event list and the never-raise contract are
+    shared with every other file event. Called AFTER the clear's commit, so
+    the background thread's own session sees the cleared flag.
+
+    Two paths clear a quarantine flag and both use this one helper:
+    a platform-admin release (`reason: "quarantine_released"`) and, since
+    12-01.SCAN-CLEAN-FILE-UPDATED-EVENT-113, an async malware scan whose
+    CLEAN verdict clears a flag that WAS set (`reason:
+    "quarantine_scan_clean"`). The value is a machine-readable event kind,
+    never any free-text reason from the clearing path.
+    """
+    try:
+        from services.cogs_assets_cogs_files_service import notify_file_updated
+
+        notify_file_updated(int(tenant_id), int(cog_id), reason=reason)
+    except Exception:  # noqa: BLE001 — a clear never fails on a notification
+        logger.debug("quarantine clear notification failed for cog=%s",
+                     cog_id)
 
 
 def quarantine_artefact(
@@ -421,6 +521,11 @@ def release_quarantined_artefact(
     }
     # The flag is cleared; the released record + reason live in the audit row
     # (append-only, ISO 27001) — the artefact row itself is never deleted.
+    # The artefact row ALSO keeps the bounded release trail in
+    # custom_metadata['malware_quarantine_history'] (what the file list's
+    # `updated_at` reads, see routers/app_key_run_outputs.py::_content_meta),
+    # so a poller that never registered a webhook still sees the release.
+    _stamp_quarantine_history(cog, released)
     cog.malware_quarantine = None
 
     log_security_event(
@@ -433,7 +538,51 @@ def release_quarantined_artefact(
                   "flagged_at": rec.get("flagged_at"), "reason": reason,
                   "released": True},
     )
+    # 12-01.QUARANTINE-RELEASE-EVENT-113 — an app that skipped this file on the
+    # 423 has no way to learn it may now be read until the bytes change, so a
+    # release fires `file.updated` with `reason: "quarantine_released"` (ids
+    # only, same envelope/batching/opt-in as every other file event). Best-effort
+    # AFTER the commit log_security_event just made durable; never fails the
+    # release. The free-text admin `reason` stays in the audit row only.
+    notify_quarantine_cleared(tenant_id, cog_id,
+                              reason=QUARANTINE_REASON_RELEASED)
     return released
+
+
+def clear_quarantine_on_scan_clean(cog) -> Optional[dict]:
+    """Clear a quarantine flag a CLEAN async malware-scan verdict just settled.
+
+    12-01.SCAN-CLEAN-FILE-UPDATED-EVENT-113 [V:1.1.3] — the async scan
+    (services/malware_scan_async.py) is the OTHER path that clears a file's
+    quarantine flag: a re-scan that comes back CLEAN. It must become visible
+    exactly like an admin release, so this helper does the same two things:
+    stamps the artefact row's bounded ``custom_metadata['malware_quarantine_history']``
+    (with ``clear_source: "quarantine_scan_clean"`` so an operator can tell the
+    paths apart) and clears the flag. Returns the cleared record, or None when
+    the artefact was NOT flagged — the common CLEAN scan (never quarantined, or
+    only scan-pending), which must stay a no-op: no history entry, no event.
+
+    No audit row here: a CLEAN verdict audits nothing on every scan path in this
+    repo (the inline paths audit only infected + error, and the ApiTaskQueue
+    row's ``result_payload.verdict`` is the record). The audit row is the
+    authority for the actions that have an actor (quarantine, admin release).
+    No commit — the scan worker owns the transaction; the notification is fired
+    by the caller AFTER that commit.
+    """
+    from datetime import datetime as _dt, timezone as _tz
+
+    rec = get_quarantine(cog)
+    if rec is None:
+        return None
+    cleared = {
+        **rec,
+        "cleared_at": _dt.now(_tz.utc).isoformat(),
+        "clear_source": QUARANTINE_CLEAR_SOURCE_SCAN_CLEAN,
+    }
+    _stamp_quarantine_history(cog, cleared,
+                              source=QUARANTINE_CLEAR_SOURCE_SCAN_CLEAN)
+    cog.malware_quarantine = None
+    return cleared
 
 
 def raise_if_quarantined(cog, *, cog_id: Optional[int] = None) -> None:

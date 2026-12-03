@@ -160,6 +160,11 @@ def extract_git_plan(
     if not (repo_url or "").strip():
         raise ValueError("repo_url must be non-empty")
 
+    # Browser URLs (/tree/<ref>, /blob/, .git, #frag) -> clean clone URL + ref.
+    from node_builder.git_url import split_repo_url
+    repo_url, _url_ref = split_repo_url(repo_url)
+    ref = (ref or "").strip() or (_url_ref or "")
+
     from node_builder.repo_docs.store import (
         chunks_from_row,
         get_or_extract,
@@ -198,6 +203,11 @@ def extract_git_plan(
     else:
         extraction = _extract_via_heuristic(relevant)
 
+    # F-3: the wizard's generic default is "image"; a repo whose docs show
+    # audio/video sample files must not be wired image-in (whisper:
+    # `arguments are required: audio`).
+    input_type = infer_input_type_from_docs(all_chunks, input_type)
+
     plan = _build_plan_from_extraction(
         extraction=extraction,
         used_chunks=relevant,
@@ -208,7 +218,53 @@ def extract_git_plan(
         container_env=container_env,
         used_llm=used_llm,
     )
+    plan.repo_url = repo_url
+    plan.repo_ref = ref or None
     return plan
+
+
+# ---------------------------------------------------------------------------
+# Input-kind inference from the repo docs (F-3)
+# ---------------------------------------------------------------------------
+
+_KIND_EXT = {
+    "audio": ("wav", "mp3", "flac", "m4a", "ogg", "opus"),
+    "video": ("mp4", "avi", "mov", "mkv", "webm"),
+    "image": ("jpg", "jpeg", "png", "bmp", "webp", "tif", "tiff"),
+}
+_KIND_EXT_RE = {
+    k: re.compile(r"[\w/\-]\.(?:%s)\b" % "|".join(v), re.IGNORECASE)
+    for k, v in _KIND_EXT.items()
+}
+_KIND_WORD_RE = {
+    "audio": re.compile(r"\b(?:audio file|speech|transcri\w+)\b", re.IGNORECASE),
+    "video": re.compile(r"\bvideo file\b", re.IGNORECASE),
+    "image": re.compile(r"\bimage file\b", re.IGNORECASE),
+}
+
+
+def infer_input_type_from_docs(chunks: list, declared: str) -> str:
+    """Return the input kind the repo's docs actually demonstrate.
+
+    Only overrides the wizard's generic default (``image`` / empty): an
+    explicit non-image choice is kept. Evidence = sample file extensions
+    (``audio.flac``) plus a few phrase hits. The winner must strictly beat
+    the image evidence and have at least one hit; otherwise the declared
+    kind is kept (safe fallback).
+    """
+    if (declared or "image") != "image":
+        return declared
+    text = "\n".join(getattr(c, "content", "") or "" for c in chunks)
+    if not text:
+        return declared or "image"
+    score = {
+        k: len(_KIND_EXT_RE[k].findall(text)) + len(_KIND_WORD_RE[k].findall(text))
+        for k in _KIND_EXT
+    }
+    best = max(("audio", "video"), key=lambda k: score[k])
+    if score[best] >= 1 and score[best] > score["image"]:
+        return best
+    return declared or "image"
 
 
 # ---------------------------------------------------------------------------
@@ -483,8 +539,10 @@ def _build_plan_from_extraction(
     gpu_required = bool(extraction.get("gpu_required") or False)
 
     # install_steps — run through sandbox filter.
+    # Browser-style `git+https://host/o/r/tree/<ref>` -> `git+...r.git@<ref>`.
+    from node_builder.git_url import normalise_pip_git_urls
     raw_steps = [
-        s for s in (extraction.get("install_steps") or [])
+        normalise_pip_git_urls(s) for s in (extraction.get("install_steps") or [])
         if isinstance(s, str) and s.strip()
     ]
     install_steps, rejected_steps = filter_install_steps(raw_steps)

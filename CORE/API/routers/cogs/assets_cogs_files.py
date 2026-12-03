@@ -1024,6 +1024,25 @@ async def complete_multipart_upload(
     except Exception:
         logger.exception("file_event emission failed for multipart upload=%s", upload_id)
 
+    # 12-01.DOROTHY-INDEXING-FOLLOWUPS-113 ask 2: the multipart path is a
+    # distinct create/new-version site, so the app-index event fires here too.
+    # `existing_cog_id` means the bytes landed as a NEW VERSION of a file the
+    # app already indexes (file.updated); otherwise it is a new file
+    # (file.created). Post-commit, background, ids only, never raises.
+    try:
+        from services.cogs_assets_cogs_files_service import (
+            notify_file_created, notify_file_updated)
+        if existing_cog_id:
+            notify_file_updated(current_user.tenant_id, target_cog.id,
+                                content_hash=content_hash)
+        else:
+            notify_file_created(current_user.tenant_id, target_cog.id,
+                                content_hash=content_hash,
+                                parent_id=parent_id)
+    except Exception:  # noqa: BLE001 — notification must not fail the upload
+        logger.exception("file.created/updated notification failed for "
+                         "multipart upload=%s", upload_id)
+
     return target_cog
 
 @router.post("/request-upload")
@@ -1670,6 +1689,25 @@ async def upload_file(
                           key=name, event_type="created")
     except Exception:
         logger.exception("file_event emission failed for upload-file cog=%s", target_cog.id)
+
+    # 12-01.DOROTHY-INDEXING-FOLLOWUPS-113 ask 2: POST /upload-file is the
+    # dashboard's direct upload path. A placeholder fill / re-upload onto an
+    # existing cog writes a NEW VERSION (file.updated); otherwise it creates
+    # the file (file.created). Post-commit, background, ids only, never raises.
+    try:
+        from services.cogs_assets_cogs_files_service import (
+            notify_file_created, notify_file_updated)
+        if existing_cog_id:
+            notify_file_updated(current_user.tenant_id, target_cog.id,
+                                content_hash=content_blob.id,
+                                version_number=next_version_number)
+        else:
+            notify_file_created(current_user.tenant_id, target_cog.id,
+                                content_hash=content_blob.id,
+                                parent_id=parent_id)
+    except Exception:  # noqa: BLE001 — notification must not fail the upload
+        logger.exception("file.created/updated notification failed for "
+                         "upload-file cog=%s", target_cog.id)
 
     return target_cog
 
@@ -2564,6 +2602,20 @@ async def upload_processed_file(
 
         logging.info(f"Uploaded processed file: {new_filename} (cog_id: {new_cog.id}, version_id: {version.id}, size: {len(file_data)} bytes)")
 
+        # 12-01.DOROTHY-INDEXING-FOLLOWUPS-113 ask 2: a processed workflow
+        # output is a new FILE cog in the tenant tree, so an app's index has
+        # to learn about it too. Post-commit, background, ids only, never
+        # raises (a notification failure must not fail the upload).
+        try:
+            from services.cogs_assets_cogs_files_service import (
+                notify_file_created)
+            notify_file_created(tenant_id, new_cog.id,
+                                content_hash=content_blob_id,
+                                parent_id=target_folder_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("file.created notification failed for processed "
+                             "output cog=%s", new_cog.id)
+
         return {"cog_id": new_cog.id, "filename": new_filename, "size_bytes": len(file_data), "content_hash": content_blob_id}
     except HTTPException:
         raise
@@ -2701,6 +2753,19 @@ async def upload_text_file(
         db.refresh(new_cog)
 
         logging.info(f"Uploaded text file: {filename} (cog_id: {new_cog.id}, version_id: {version.id})")
+
+        # 12-01.DOROTHY-INDEXING-FOLLOWUPS-113 ask 2: same create-site hook as
+        # the other upload paths (post-commit, background, ids only, never
+        # raises).
+        try:
+            from services.cogs_assets_cogs_files_service import (
+                notify_file_created)
+            notify_file_created(tenant_id, new_cog.id,
+                                content_hash=content_blob_id,
+                                parent_id=parent_id)
+        except Exception:  # noqa: BLE001
+            logger.exception("file.created notification failed for text-file "
+                             "cog=%s", new_cog.id)
 
         return {"cog_id": new_cog.id, "filename": filename, "size_bytes": len(file_data)}
 
@@ -3600,36 +3665,13 @@ async def download_file(
         raise _map_acf_service_error(e)
     # GY.V1b: forensic watermark ID on delivery (absent when the
     # delivery.watermark_policy says none applies to this cog/user).
-    headers = {}
-    if result.get("watermark_id"):
-        headers["X-MOD-Watermark"] = result["watermark_id"]
-    # GY.V2 R-133: delivery marking headers on EVERY labelled download.
-    #   X-MOD-Classification = the file's label (export banner ITAR /
-    #     EAR (ECCN ..) / CUI//.. wins over the bare level when present).
-    #   X-MOD-Handling = short CUI/EAR/ITAR handling caveat (only those).
-    # For a presigned S3 URL the object cannot carry response headers, so
-    # the API's JSON response carries the marking (the browser never sees
-    # extra headers on the direct S3 download) — noted per R-133.
-    _mark = result.get("marking") or result.get("label")
-    if _mark:
-        headers["X-MOD-Classification"] = _mark
-    if result.get("handling"):
-        headers["X-MOD-Handling"] = result["handling"]
-    # GSEC FX.79 p3b — an admin data-mark on this asset (CUI / ITAR /
-    # export-controlled, services/data_markings) stamps the delivery:
-    # X-MOD-Marking on the response, for BOTH the streamed bytes and the
-    # presigned-URL JSON (a presigned S3 object cannot carry response
-    # headers, so the JSON body is where the marking also rides — same
-    # R-133 note as the GY.V2 classification headers). Bytes untouched.
-    try:
-        from services import marking_stamps as _mk
-        _mk_stamp = _mk.export_stamp(db, current_user.tenant_id, "asset", cog_id)
-        headers.update(_mk.stamp_headers(_mk_stamp))
-        if _mk_stamp and isinstance(result, dict):
-            # The presigned-URL shape: the marking rides in the body too.
-            result = {**result, **_mk.manifest_fields(_mk_stamp)}
-    except Exception:  # noqa: BLE001 — a stamp must never break a download
-        pass
+    # GY.V1b watermark id + GY.V2 R-133 classification/handling + FX.79 p3b
+    # X-MOD-Marking stamp: ONE shared block (also used by the app-key content
+    # route, 12-01.APP-FILES-CONTENT-HARDENING). For a presigned URL the
+    # object cannot carry response headers, so the JSON body carries the
+    # stamp's manifest fields too.
+    headers, result = _acf_svc.delivery_marking_headers(
+        db, tenant_id=current_user.tenant_id, cog_id=cog_id, result=result)
     if result.get("watermarked"):
         # Watermarked bytes are streamed, not presigned: the client cannot get
         # the original object, so the payload id is only in the header + audit.

@@ -714,7 +714,11 @@ def _cached_eligible_host(db, row, demand) -> Optional[str]:
                       if isinstance(m, str)}
             if not (repos & cached):
                 continue
-            if satisfies(available_devices(db, w), demand):
+            # FIX-NO-CROSS-TENANT-GPU-SHARING-113: pass the asking tenant so a
+            # card another tenant already holds is not room here — a host
+            # pinned by this preference must also pass the claim-time guard.
+            if satisfies(available_devices(
+                    db, w, tenant_id=getattr(row, "tenant_id", None)), demand):
                 return w.worker_name
     except Exception:  # noqa: BLE001 — the preference must never fail the wake
         note_controller_failure("placement.host_locality")
@@ -782,7 +786,9 @@ def plan_placement(db, ref: StackRef, row, *, for_prewarm: bool = False) -> tupl
     if worker is None:
         return "fits", []  # unknown host inventory → let claim-time guard decide
     row_id = getattr(row, "id", None)
-    avail = available_devices(db, worker, exclude_stack_id=row_id)
+    _ask_tenant = getattr(row, "tenant_id", None)
+    avail = available_devices(db, worker, exclude_stack_id=row_id,
+                              tenant_id=_ask_tenant)
     if satisfies(avail, demand):
         return "fits", []
 
@@ -792,7 +798,8 @@ def plan_placement(db, ref: StackRef, row, *, for_prewarm: bool = False) -> tupl
         # available_devices already excludes `row`; excluding the evicted
         # competitors too models the state after they sleep.
         exclude = [row_id] + [c.id for c in evict_list]
-        return satisfies(available_devices(db, worker, exclude_stack_id=exclude),
+        return satisfies(available_devices(db, worker, exclude_stack_id=exclude,
+                                           tenant_id=_ask_tenant),
                          demand)
 
     # Tier 1 — safely-freeable (idle / owned-no-inflight): evicting these is free.

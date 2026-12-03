@@ -34,13 +34,14 @@ add_builder_profile() {
   if cmp -s "$tmp" "$ENV_FILE"; then rm -f "$tmp"; echo "install.sh: node builder already in COMPOSE_PROFILES ($ENV_FILE): nothing to change"
   else chmod 600 "$tmp"; mv "$tmp" "$ENV_FILE"; echo "install.sh: added builder to COMPOSE_PROFILES in $ENV_FILE"; fi
 }
-mode=""; host=""; bind=""; kport=""; yes=0; start=1; pull=1; enable_builder=0
+mode=""; host=""; bind=""; kport=""; yes=0; start=1; pull=1; enable_builder=0; public_url=""
 while [ $# -gt 0 ]; do case "$1" in
   --enable-builder) enable_builder=1 ;;
   --lan) mode=lan ;; --no-lan) mode=local ;; --yes|-y) yes=1 ;; --no-start) start=0 ;; --no-pull) pull=0 ;;
   --host) host="${2:?--host needs a name or IP}"; mode=lan; shift ;;
   --bind) bind="${2:?--bind needs an address}"; shift ;;
   --keycloak-port) kport="${2:?--keycloak-port needs a number}"; shift ;;
+  --public-url) public_url="${2:?--public-url needs a URL (e.g. https://mod.example.com)}"; shift ;;
   -h|--help) sed -n 2,8p "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   *) echo "install.sh: unknown option $1 (try --help)" >&2; exit 2 ;; esac; shift; done
 [ "$enable_builder" = 1 ] && { add_builder_profile; exit $?; }
@@ -162,6 +163,20 @@ else host=localhost; [ -z "$bind" ] || echo "install.sh: --bind ignored without 
 case "$kport" in *[!0-9]*|'') echo "install.sh: bad keycloak port - pass --keycloak-port <number 1-65535> and run scripts/install.sh again." >&2; exit 2 ;; esac
 case "$bind" in *[!0-9.]*|''|.*|*.|*..*) echo "install.sh: bad bind address - pass --bind <dotted-ipv4> together with --lan, then run scripts/install.sh again." >&2; exit 2 ;; esac
 
+# 3b. PUBLIC_URL: the address the admin reaches MOD on (for the discovery doc).
+#     --public-url wins; when not given, derive from the install's own address:
+#     http://<host>:<api_port> when --lan, else http://localhost:<api_port>.
+#     The value is written to .env as MOD_PUBLIC_API_URL and passed to the API
+#     container so platform.public_api_url resolves from it (env_fallback).
+_api_port=8000
+if [ -n "$public_url" ]; then
+  : # explicit: use as-is
+elif [ "$mode" = lan ]; then
+  public_url="http://${host}:${_api_port}"
+else
+  public_url="http://localhost:${_api_port}"
+fi
+
 # 4. rewrite ONLY the managed block (atomic; keys outside the block are never touched)
 if [ -f "$ENV_FILE" ]; then
   n0="$(grep -cxF -- "$B0" "$ENV_FILE" || true)"; n1="$(grep -cxF -- "$B1" "$ENV_FILE" || true)"
@@ -188,6 +203,9 @@ NEXT_PUBLIC_API_URL=http://$host:8000/v1
 NEXT_PUBLIC_DASHBOARD_URL=http://$host:3000
 EOF
   printf 'KEYCLOAK_HOST_PORT=%s\nKEYCLOAK_EXTERNAL_URL=http://%s:%s\n' "$kport" "$host" "$kport"
+  # MOD_PUBLIC_API_URL: the discovery doc reads this env var (platform_settings
+  # env_fallback) so the document always names the public API origin.
+  echo "MOD_PUBLIC_API_URL=$public_url"
   echo "$B1"; } >> "$tmp"; fi
 chmod 600 "$tmp"; mv "$tmp" "$ENV_FILE"
 [ -n "$prev_host" ] && [ "$prev_host" != "$host" ] && echo "install.sh: address changed $prev_host -> $host"

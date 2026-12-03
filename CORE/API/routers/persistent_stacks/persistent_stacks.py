@@ -400,6 +400,7 @@ def create_from_wizard(body: WizardCreate,
 
 @router.get("/{stack_id}/endpoint")
 def resolve_stack_endpoint(stack_id: int,
+                           request: Request = None,
                            db: Session = Depends(get_db),
                            user: models.User = Depends(get_current_user)):
     """add-persistent-stacks §4.2 / add-multi-region-mesh §8.3 — manager-as-directory
@@ -410,7 +411,26 @@ def resolve_stack_endpoint(stack_id: int,
     region that an approved peer manager owns, return that region's entry endpoint so
     the caller is directed to the manager that actually hosts the work (instead of
     being silently served a local/empty endpoint). This is the seam that makes a
-    region-stamped workload reachable through the mesh rather than always-local."""
+    region-stamped workload reachable through the mesh rather than always-local.
+
+    FIX-REVIEW-HOSTPORT-GRANTS-113 (finding 10): this answer IS the dial
+    address (worker host, published host port, per-service MagicDNS names), so
+    it now runs the SAME caller-grant check a stack call runs — a caller with
+    no grant gets the call's 403 sentence (observe mode: a warning, today's
+    behaviour). The tenant pin runs FIRST so a cross-tenant stack id keeps
+    answering 404 and a 403 never confirms someone else's stack exists.
+
+    `request` is always injected by FastAPI for the real route, so the grant
+    check there sees the verified credential (stack identity token / App key).
+    It defaults to None only for INTERNAL callers (reconciler tests, in-process
+    use) that call this function directly: they carry no HTTP credential, so
+    only the request-derived part of the caller identity is skipped and the
+    caller resolves as the verified `user` principal (`member_keys`). The grant
+    check still runs and still refuses an ungranted caller in enforce mode;
+    omitting the request never skips it."""
+    stack = _get_owned(db, stack_id, user)  # tenant pin -> 404, before any grant answer
+    from services import stack_call_grants as _grants
+    _grants.check_endpoint(db, user, stack, request=request)
     return _psd_svc.resolve_stack_endpoint(db, stack_id, user)
 
 @router.get("/accelerator-kinds", dependencies=[Depends(_require_platform_admin)])
@@ -1398,6 +1418,19 @@ def set_stack_host_ports(stack_id: int,
     new_top_xmod = dict(top_xmod)
     new_top_xmod["host_ports"] = normalized
     spec["x-mod"] = new_top_xmod
+
+    # FIX-REVIEW-HOSTPORT-GRANTS-113 (finding 8): create, the definition PUT and
+    # deploy all run the host-port publish gate; this route stored
+    # `x-mod.host_ports` with NO gate at all, so a tenant could publish a host
+    # port through the UI while every other path refused it. Same helper, same
+    # observe/enforce mode (`stacks.host_ports_enforce`): observe logs the loud
+    # warning and saves; enforce refuses with the plain sentence. `trust_admin_ack`
+    # is True because the ack marker this check reads lives in the STORED spec
+    # (only POST /{stack_id}/acknowledge-host-access writes it) — this route
+    # writes only top-level `host_ports`, so nothing here is forged input.
+    _host_port_publish_check(spec, is_admin=bool(
+        getattr(user, "is_platform_admin", False)),
+        trust_admin_ack=True, tenant_id=user.tenant_id, db=db)
 
     _psr.latest(db, stack.id) or _psr.materialize_initial(db, stack)
     rev = _psr.create_revision(

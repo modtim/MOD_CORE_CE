@@ -261,7 +261,7 @@ def start_scheduler_watchdog():
             try:
                 import redis
                 r = redis.from_url(os.getenv("REDIS_URL", "redis://redis:6379/0"))
-                holder = r.get("mod:scheduler:leader")
+                holder = r.get(LEADER_LOCK_KEY)
                 if holder is None:
                     # Lock expired without re-acquisition. Try to grab
                     # it here. start_scheduler() does the SET NX EX
@@ -308,9 +308,48 @@ def _process_start_ticks(pid: int) -> str:
         return ""
 
 
+#: The Redis key holding the scheduler leader identity, and the lock TTL.
+#: Named once so the election, the watchdog probe and the renewal job cannot
+#: drift apart (a typo in one of the four literals is invisible until the
+#: scheduler silently hands itself to another process).
+LEADER_LOCK_KEY = "mod:scheduler:leader"
+
+
+def _lock_ttl_seconds() -> int:
+    """Leader-lock TTL, from MOD_SCHEDULER_LOCK_TTL_S (default 300s)."""
+    return int(os.getenv("MOD_SCHEDULER_LOCK_TTL_S", "300"))
+
+
+def _process_scope() -> str:
+    """This process's PID namespace: the container/pod hostname.
+
+    Two API REPLICAS are two containers, and PIDs are namespaced per container:
+    PID 7 in replica A and PID 7 in replica B are unrelated processes, so a
+    lock written by A can never be verified from inside B by looking at
+    /proc. The scope makes that visible: a holder from ANOTHER scope is
+    foreign, and its liveness is not checkable here.
+
+    Empty string where the hostname cannot be read, which degrades to the
+    pre-scope behaviour (PID + start ticks alone) — no worse than before.
+    """
+    try:
+        import socket
+        return socket.gethostname() or ""
+    except Exception:  # noqa: BLE001
+        return ""
+
+
 def _process_identity() -> str:
-    """`<pid>:<start-ticks>` — unique across restarts and PID reuse."""
+    """`<pid>:<start-ticks>[@<scope>]` — unique across restarts and PID reuse.
+
+    The `@<scope>` suffix is what distinguishes a holder in ANOTHER container
+    from a holder in THIS one. Values written by an older build carry no
+    `@`, and are read as same-scope (see `_holder_is_alive`).
+    """
     pid = os.getpid()
+    scope = _process_scope()
+    if scope:
+        return f"{pid}:{_process_start_ticks(pid)}@{scope}"
     return f"{pid}:{_process_start_ticks(pid)}"
 
 
@@ -321,11 +360,24 @@ def _holder_is_alive(raw) -> bool:
     except Exception:  # noqa: BLE001
         return False
 
-    pid_part, _, ticks = value.partition(":")
+    pid_part, _, rest = value.partition(":")
+    ticks, _, scope = rest.partition("@")
     try:
         pid = int(pid_part)
     except ValueError:
         return False
+
+    if scope and scope != _process_scope():
+        # The holder is in ANOTHER container's PID namespace. Its PID means
+        # nothing here: os.kill(pid, 0) would test a process of THIS container
+        # (often a live one, often not), and the start ticks cannot match.
+        # Reading such a holder as dead is what makes a second replica STEAL
+        # the lock from a perfectly healthy first replica — both then run a
+        # scheduler, and every scheduled job double-fires. So a foreign holder
+        # is trusted: the leader's own renewal keeps the TTL alive, and a
+        # replica that really did die stops renewing, so its lock lapses and
+        # this process's watchdog re-acquires it (δ §20.4).
+        return True
 
     try:
         os.kill(pid, 0)
@@ -338,6 +390,28 @@ def _holder_is_alive(raw) -> bool:
         # behaviour, kept so a rolling upgrade does not double-elect.
         return True
     return _process_start_ticks(pid) == ticks
+
+
+def _elect_leader_lock(r) -> bool:
+    """Acquire the scheduler leader lock against a real Redis client.
+
+    The exact sequence `start_scheduler()` runs (kept here so tests and a
+    live two-replica run drive the REAL code path instead of restating it):
+
+        existing = r.get(LOCK)
+        if existing is not None and not _holder_is_alive(existing):
+            r.delete(LOCK)
+        acquired = r.set(LOCK, _process_identity(), nx=True, ex=TTL)
+
+    SET NX EX is the atomic step, so when two replicas race, exactly one wins.
+    """
+    existing = r.get(LEADER_LOCK_KEY)
+    if existing is not None and not _holder_is_alive(existing):
+        r.delete(LEADER_LOCK_KEY)
+        logger.info("Scheduler: cleared stale lock (holder=%s not alive)",
+                    existing)
+    return bool(r.set(LEADER_LOCK_KEY, _process_identity(),
+                      nx=True, ex=_lock_ttl_seconds()))
 
 
 #: Q9 part 1 — monotonic timestamp of the last Vault seal probe. The job is
@@ -1309,8 +1383,7 @@ def start_scheduler():
         try:
             import redis
             r = redis.from_url(os.getenv("REDIS_URL", "redis://redis:6379/0"))
-            r.expire("mod:scheduler:leader",
-                     int(os.getenv("MOD_SCHEDULER_LOCK_TTL_S", "300")))
+            r.expire(LEADER_LOCK_KEY, _lock_ttl_seconds())
         except Exception:
             pass
         return
@@ -1324,35 +1397,21 @@ def start_scheduler():
             logger.warning("scheduler: shutdown of stale instance failed: %s", e)
         _scheduler = None
 
-    # Acquire Redis lock — only one worker should run the scheduler
+    # Acquire Redis lock — only one worker should run the scheduler.
+    # The sequence lives in _elect_leader_lock() so a live two-replica run
+    # (SCALE.3.3-LIVE) and the tests exercise the REAL path, not a restatement
+    # of it (SCALE.3.3 finding F-1).
     try:
         import redis
         redis_url = os.getenv("REDIS_URL", "redis://redis:6379/0")
         r = redis.from_url(redis_url)
-        existing = r.get("mod:scheduler:leader")
-        if existing is not None:
-            # A bare PID cannot identify a process across a container restart.
-            # PIDs are namespaced and restart from 1, so the recycled PID of a
-            # dead leader is very often alive in the NEW container — os.kill()
-            # then reports the stale lock as held and the scheduler never
-            # starts until the TTL lapses. Harmless when that was 120s;
-            # a five-minute blackout at the new TTL.
-            #
-            # The process start time makes the identity exact: a recycled PID
-            # has a different one, so it can never be mistaken for the original.
-            if not _holder_is_alive(existing):
-                r.delete("mod:scheduler:leader")
-                logger.info("Scheduler: cleared stale lock (holder=%s not alive)",
-                            existing)
-        acquired = r.set("mod:scheduler:leader", _process_identity(), nx=True,
-                         ex=int(os.getenv("MOD_SCHEDULER_LOCK_TTL_S", "300")))
-        if not acquired:
+        if not _elect_leader_lock(r):
             logger.info("Scheduler already running in another worker — skipping")
             return
         logger.info("Scheduler leader elected (pid=%d)", os.getpid())
     except Exception as e:
         # Redis unavailable — allow scheduler to start (better than no scheduler)
-        logger.warning("Could not acquire scheduler lock (Redis): %s — starting anyway", e)
+        logger.warning("Could not acquire scheduler lock (Valkey): %s — starting anyway", e)
 
     try:
         from apscheduler.executors.pool import ThreadPoolExecutor
@@ -1779,6 +1838,57 @@ def start_scheduler():
         )
     else:
         logger.info("fortress_59_certification_expiry skipped (services.workflow_certifications not in this edition)")
+
+    # --- BUILD-LLM-CHAT-RECORDING-113 [V:1.1.3]: recorded-conversation retention
+    # tick (every 30 min). SOFT expiry only, mirroring services/output_retention:
+    # rows past `llm.conversation_retention_days` get a status flip + deleted_at
+    # + one audit tombstone; nothing is hard-deleted, and a tenant under an
+    # active legal hold is skipped (the hold refuses the erasure). Shared code:
+    # CE runs this tick too.
+    if _module_available("services.conversation_recording"):
+        def _conversation_retention_lock() -> bool:
+            """Per-tick Redis lock (the leader-lock SET NX EX pattern) so only
+            one API container expires per window even if two schedulers ever
+            run (Redis-down start-anyway). Fails OPEN: expiry is idempotent."""
+            try:
+                import redis
+                r = redis.from_url(os.getenv("REDIS_URL", "redis://redis:6379/0"))
+                return bool(r.set("mod:llm_conversation_retention_tick",
+                                  _process_identity(), nx=True, ex=25 * 60))
+            except Exception as e:  # noqa: BLE001
+                logger.warning("llm retention tick lock unavailable: %s", e)
+                return True
+
+        def _conversation_retention_tick():
+            from database import SessionLocal as _SL
+            from services import platform_settings as _ps
+            from services.conversation_recording import expire_older_than
+            try:
+                if not _conversation_retention_lock():
+                    return
+                db = _SL()
+                try:
+                    # days=None: each tenant's own retention override applies.
+                    stats = expire_older_than(db)
+                    if (stats.get("expired") or stats.get("purged")
+                            or stats.get("skipped_held")):
+                        logger.info("llm conversation retention tick: %s", stats)
+                finally:
+                    db.close()
+            except Exception as e:  # noqa: BLE001
+                logger.exception("llm conversation retention tick raised: %s", e)
+
+        _scheduler.add_job(
+            _conversation_retention_tick,
+            IntervalTrigger(minutes=30),
+            id="llm_conversation_retention",
+            name="Recorded LLM conversation retention sweep "
+                 "(BUILD-LLM-CHAT-RECORDING-113)",
+            replace_existing=True,
+        )
+    else:
+        logger.info("llm_conversation_retention skipped "
+                    "(services.conversation_recording not in this edition)")
 
     # --- Permission-update digest (every 15 min) ---
     # Drains pending_permission_emails for users whose local time is
@@ -4602,7 +4712,7 @@ def start_scheduler():
             import redis
             redis_url = os.getenv("REDIS_URL", "redis://redis:6379/0")
             r = redis.from_url(redis_url)
-            r.expire("mod:scheduler:leader", _LOCK_TTL_S)
+            r.expire(LEADER_LOCK_KEY, _LOCK_TTL_S)
         except Exception:
             pass
 
@@ -11565,7 +11675,7 @@ def _run_auto_retrain_eval(db=None, retrain_runner=None):
                 db.commit()
                 return False
         except Exception as e:
-            logger.warning("auto_retrain_eval: Redis unavailable for lock — proceeding without: %s", e)
+            logger.warning("auto_retrain_eval: Valkey unavailable for lock — proceeding without: %s", e)
 
         # Submit the retrain task. Tests can swap this for a stub.
         if retrain_runner is None:

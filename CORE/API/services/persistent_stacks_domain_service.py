@@ -670,7 +670,8 @@ def deploy_stack(db: Session, stack_id: int, to_worker: Optional[str], user: "mo
         from utils.accelerator_fit import hardware_gap, installed_devices
         _devs, _dead = installed_devices(db, target)
         gap = hardware_gap(_devs, _aggregate_accelerator_demand(
-            stack.accelerator_requirements or {}), _dead)
+            stack.accelerator_requirements or {}), _dead,
+            stack.accelerator_requirements or {})
         if gap:
             raise HTTPException(
                 status_code=409,
@@ -777,6 +778,10 @@ def deploy_stack(db: Session, stack_id: int, to_worker: Optional[str], user: "mo
     # merges these names over any node_id/status just minted above, so this never
     # clobbers a real mint record — it only fills in the deterministic name.
     stack.mesh_endpoints = _stack_mesh_endpoints(stack) or None
+    # 1.1.3 — an x-mod.ports stack with no host port and no mesh identity is not
+    # routable: say so in the log and on the record instead of a silent success.
+    from routers.persistent_stacks._shared import _record_endpoint_warning
+    _record_endpoint_warning(stack)
     # GX.S10a — a secret_file/storage_file stack needs a worker release that can
     # materialise file secrets; refuse (409) before dispatch when a NAMED target
     # is known to lack it (claim-time placement cannot know, so it is allowed
@@ -1062,7 +1067,7 @@ def set_host_pin(db: Session, stack_id: int, body, user: "models.User"):
     from utils.accelerator_fit import hardware_gap, installed_devices
     demand = _aggregate_accelerator_demand(stack.accelerator_requirements or {})
     _devs, _dead = installed_devices(db, worker)
-    gap = hardware_gap(_devs, demand, _dead)
+    gap = hardware_gap(_devs, demand, _dead, stack.accelerator_requirements or {})
     if gap:
         raise HTTPException(
             status_code=409,
@@ -1080,7 +1085,11 @@ def set_host_pin(db: Session, stack_id: int, body, user: "models.User"):
             # CANDIDATE demand for the named stack — resolve to measured serving
             # VRAM (behind FIT_GATE_MEASURED_VRAM; no-op when off / unprofiled).
             demand = resolve_stack_demand(db, stack.name, demand)
-            fits = worker_can_host(db, worker, demand, exclude_stack_id=stack.id)
+            # FIX-NO-CROSS-TENANT-GPU-SHARING-113: the pin must agree with the
+            # claim planner (two tenants never share a card), so the stack's
+            # tenant is passed and a foreign tenant's card is not room.
+            fits = worker_can_host(db, worker, demand, exclude_stack_id=stack.id,
+                                   tenant_id=getattr(stack, "tenant_id", None))
         except Exception:  # noqa: BLE001
             logger.debug("host-pin fit check failed for stack %s", stack.id,
                          exc_info=True)

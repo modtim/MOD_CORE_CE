@@ -26,7 +26,15 @@ from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
 
-QDRANT_USER_URL = os.getenv("QDRANT_USER_URL", "http://qdrant-user:6333")
+# KB-QDRANT-DNS-ALIAS-HARDENING (V:1.1.3): the store is reached over its UNIQUE
+# compose DNS alias, never the generic service name `qdrant-user`. A compose
+# service name is a Docker DNS alias on every network it joins, so a stray/scratch
+# container named `qdrant-user` on a shared network shadowed the real store and
+# every KB ingest answered 401 "Invalid API key or JWT" (the 11-30 KB 401,
+# results-1110/CLOSE-K-KB-QDRANT-401-1130.md F-2). Both composes (private tree +
+# CE overlay) declare this alias on vectorstore-net; the service key and the
+# container_name (mod_qdrant_user) are unchanged.
+QDRANT_USER_URL = os.getenv("QDRANT_USER_URL", "http://mod-qdrant-user-store:6333")
 # qdrant enables auth whenever QDRANT__SERVICE__API_KEY is present — INCLUDING
 # an empty string (an empty key still rejects keyless requests). Compose always
 # sets it (empty until provisioned, then the real value), so the client must

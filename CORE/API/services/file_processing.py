@@ -411,6 +411,20 @@ def _register_uploaded_file_inline(
     except Exception as e:
         logger.warning("raster thumbnail precompute failed for cog=%s: %s", cog.id, e)
 
+    # 12-01.DOROTHY-INDEXING-FOLLOWUPS-113 ask 2: the confirm-upload path
+    # (request-upload -> PUT -> confirm-upload) is the MAIN way the dashboard
+    # creates a file, so `file.created` must fire here too or an app's index
+    # misses every normal upload. Post-commit (the commit above), background,
+    # ids only — the helper never raises.
+    try:
+        from services.cogs_assets_cogs_files_service import notify_file_created
+
+        notify_file_created(tenant_id, cog.id, content_hash=content_hash,
+                            parent_id=parent_id)
+    except Exception as e:  # noqa: BLE001 — notification must not fail the upload
+        logger.warning("file.created notification failed for cog=%s: %s",
+                       cog.id, e)
+
     return cog.id
 
 

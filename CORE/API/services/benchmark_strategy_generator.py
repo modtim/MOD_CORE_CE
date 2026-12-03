@@ -148,8 +148,7 @@ def dispatch_strategy_generation(
     env, runs Ollama, and writes JSON to stdout. When it completes,
     _process_llm_strategy_result() is called to validate and persist.
     """
-    from utils.registries import platform_registry
-    registry = platform_registry()
+    from utils.registries import platform_image
     prompt = build_prompt(kind, vendor_id, device_id, name, driver_version, runtimes)
 
     task = ApiTaskQueue(
@@ -162,7 +161,7 @@ def dispatch_strategy_generation(
         task_type="system",
         task_payload={
             "node_kind": "llm_generate_strategy",
-            "processing_image": f"{registry}/modtim/mod-llm-runner-granite-8b-cpu:latest",
+            "processing_image": platform_image("mod-llm-runner-granite-8b-cpu:latest"),
             "container_env": {
                 "PROMPT": prompt,
                 "MAX_TOKENS": "4096",
@@ -249,9 +248,8 @@ def validate_and_persist_strategy(
         logger.error("LLM strategy script does not reference TARGET_INDEX")
         return None
 
-    from utils.registries import platform_registry
-    registry = platform_registry()
-    image_ref = f"{registry}/modtim/accelerator-benchmark-generic:latest"
+    from utils.registries import platform_image
+    image_ref = platform_image("accelerator-benchmark-generic:latest")
 
     # iso-soft-delete-sweep (2026-09-22): AcceleratorBenchmarkStrategy carries
     # SoftDeleteMixin (rejected strategies are soft-deleted in

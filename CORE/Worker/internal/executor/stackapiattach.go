@@ -45,6 +45,19 @@ const apiNetworkAlias = "api"
 const apiContainerEnvVar = "MOD_API_CONTAINER"
 const apiContainerDefault = "my_fastapi_app"
 
+// 11-30.INTERNAL-API-TLS (1.1.3): the SAME repair for the TLS half of the hop.
+// When stacks.identity_api_tls is on, the injected URL is
+// https://api-tls:443, so the name a stack dials is the api-tls terminator's
+// alias, not the API's. The terminator is a sidecar on modtex-network only,
+// so a stack on its own (worker-created) network would resolve neither name
+// without this attach. Absent sidecar (setting off, or an edition that does
+// not ship it) => the helper logs once and skips, exactly like a REMOTE worker
+// with no API container: a deploy must never fail over DNS for a name the
+// stack may not use.
+const apiTLSContainerEnvVar = "MOD_API_TLS_CONTAINER"
+const apiTLSContainerDefault = "mod_api_tls"
+const apiTLSNetworkAlias = "api-tls"
+
 // apiPostureMode is the one egress posture that ALLOWS reaching the API
 // (CORE/API/services/stack_egress_enforcement.py: none / hosts / api, plus
 // stack-mesh-fabric's mesh-only). Anything else is "no posture declared",
@@ -244,6 +257,138 @@ func (e *Executor) attachAPIContainer(ctx context.Context, cb Callbacks, project
 	 logf("stack->API DNS: API container %s already on %s (alias %s) — no change", ctr, strings.Join(already, ", "), apiNetworkAlias)
 	}
 	 return lines
+}
+
+// ---------------------------------------------------------------------------
+// 11-30.INTERNAL-API-TLS (1.1.3): the same DNS repair for the TLS half.
+//
+// With stacks.identity_api_tls on, the injected MOD_API_URL is
+// https://api-tls:443, so the name a stack dials is the api-tls TERMINATOR's
+// alias rather than the API's. The terminator is a compose sidecar attached to
+// modtex-network only, so a stack on its own (worker-created) network resolves
+// neither name without this attach. It forwards to the API, so the posture
+// rule is IDENTICAL: a service whose egress posture forbids API reach must not
+// get the terminator either — hence the same stackAPINetworks() set.
+//
+// Absent terminator (setting off, or an install without it) => one log line and
+// a skip, exactly like a REMOTE worker with no API container: a deploy must
+// never fail over DNS for a name the stack may not use, and the API side already
+// fell back to http://api:80 in that case (services/stack_identity.py
+// internal_api_url requires the CA bundle).
+// ---------------------------------------------------------------------------
+
+// apiTLSContainerName is the container this host's worker should treat as the
+// internal TLS terminator — only a NAME is read, nothing secret.
+func apiTLSContainerName() string {
+	if v := strings.TrimSpace(os.Getenv(apiTLSContainerEnvVar)); v != "" {
+		return v
+	}
+	return apiTLSContainerDefault
+}
+
+// attachAPITLSContainer connects the api-tls terminator container to the
+// stack's networks with alias `api-tls`, right after the deploy path ensured
+// those networks exist. Best-effort and idempotent, exactly like
+// attachAPIContainer.
+func (e *Executor) attachAPITLSContainer(ctx context.Context, cb Callbacks, project, composeYAML string) []string {
+	var lines []string
+	logf := func(format string, a ...interface{}) {
+		lines = append(lines, fmt.Sprintf(format, a...))
+	}
+	defer func() {
+		if cb.OnLogBatch != nil && len(lines) > 0 {
+			cb.OnLogBatch(lines)
+		}
+	}()
+
+	ctr := apiTLSContainerName()
+	name, attached := apiContainerAttach(ctx, ctr)
+	if name == "" {
+		logf("stack->API TLS DNS: no api-tls container %s on this host — skipped", ctr)
+		return lines
+	}
+	if name != ctr {
+		logf("stack->API TLS DNS: %s is an alias of container %s, not the api-tls container — skipped", ctr, name)
+		return lines
+	}
+	nets := stackAPINetworks(composeYAML, project)
+	if len(nets) == 0 {
+		logf("stack->API TLS DNS: no API-reachable network in this spec — skipped")
+		return lines
+	}
+	var already []string
+	for _, net := range nets {
+		if attached[net].hasAlias(apiTLSNetworkAlias) {
+			already = append(already, net)
+			continue
+		}
+		// docker network connect --alias api-tls <net> <ctr>
+		if out, err := dockerCLI(ctx, "network", "connect", "--alias", apiTLSNetworkAlias, net, ctr); err != nil {
+			logf("stack->API TLS DNS: connect of %s to %s FAILED: %v %s", ctr, net, err, strings.TrimSpace(out))
+		} else {
+			logf("stack->API TLS DNS: attached api-tls container %s to %s with alias %s", ctr, net, apiTLSNetworkAlias)
+		}
+	}
+	if len(already) > 0 {
+		logf("stack->API TLS DNS: api-tls container %s already on %s (alias %s) — no change", ctr, strings.Join(already, ", "), apiTLSNetworkAlias)
+	}
+	return lines
+}
+
+// healAPITLSContainerAlias is the terminator's heal leg: an api-tls RECREATE
+// (a compose up of the platform, a rebuild) drops its network membership, so
+// the alias the deploy leg added is gone and every stack->https hop is dead
+// again. Same comparison + repair as healAPIContainerAlias, same best-effort
+// contract (a heal failure is logged, never returned), silent on a remote host
+// so it cannot spam after every compose up.
+func (e *Executor) healAPITLSContainerAlias(ctx context.Context, cb Callbacks, project, composeYAML string) []string {
+	var lines []string
+	logf := func(format string, a ...interface{}) {
+		lines = append(lines, fmt.Sprintf(format, a...))
+	}
+	defer func() {
+		if cb.OnLogBatch != nil && len(lines) > 0 {
+			cb.OnLogBatch(lines)
+		}
+	}()
+
+	ctr := apiTLSContainerName()
+	name, attached := apiContainerAttach(ctx, ctr)
+	if name == "" {
+		return lines // no terminator container on this host — nothing to heal
+	}
+	if name != ctr {
+		logf("stack->API TLS DNS: %s is an alias of container %s, not the api-tls container — skipped", ctr, name)
+		return lines
+	}
+	nets := stackAPINetworks(composeYAML, project)
+	if len(nets) == 0 {
+		return lines
+	}
+	expected := []expectedAttach{}
+	for _, net := range nets {
+		expected = append(expected, expectedAttach{Network: net, Aliases: []string{apiTLSNetworkAlias}})
+	}
+	liveIDs := dockerNetworkIDs(ctx, nets)
+	stale := staleOrMissing(expected, attached, liveIDs)
+	if len(stale) == 0 {
+		return lines
+	}
+	for _, m := range stale {
+		if m.WasConnected {
+			if out, derr := dockerCLI(ctx, "network", "disconnect", "-f", m.Network, ctr); derr != nil {
+				logf("stack->API TLS DNS: disconnect of %s from %s FAILED: %v %s", ctr, m.Network, derr, strings.TrimSpace(out))
+				continue
+			}
+		}
+		if out, err := dockerCLI(ctx, "network", "connect", "--alias", apiTLSNetworkAlias, m.Network, ctr); err != nil {
+			logf("stack->API TLS DNS: reconnect of %s to %s FAILED: %v %s", ctr, m.Network, err, strings.TrimSpace(out))
+		} else {
+			logf("stack->API TLS DNS: api-tls container %s was %s on %s; repaired (reconnected with alias %s)",
+				ctr, m.Reason, m.Network, apiTLSNetworkAlias)
+		}
+	}
+	return lines
 }
 
 // healAPIContainerAlias is the second leg: the deploy attach above is gone if

@@ -293,11 +293,15 @@ func PublishIfNewer(ctx context.Context, binaries []ReleaseBinary, version strin
 	if existing != nil {
 		existingCmp, existingOK := parseSemver(existing.Version)
 		if !existingOK {
-			log.Error("refusing to publish release: manifest version is not parseable",
+			// A manifest version that is not semver ("ce", "dev", "nightly-x")
+			// carries no ordering information, so it is treated as OLDER than
+			// any real release: the correct manifest overwrites the poisoned
+			// one on the next start. (Before 1.1.3 this failed closed, which
+			// left a head build's version "ce" in the manifest forever and
+			// made every worker show an endless "update to ce".)
+			log.Warn("existing release manifest version is not semver; treating it as older and overwriting",
 				"manifest_version", existing.Version, "version", version)
-			return version, false, fmt.Errorf("unparseable existing manifest version %q: refusing to publish over it (fail closed; republish requires an operator override of the manifest)", existing.Version)
-		}
-		if cmp := compareSemver(newCmp, existingCmp); cmp < 0 {
+		} else if cmp := compareSemver(newCmp, existingCmp); cmp < 0 {
 			// The new version is OLDER than the manifest's. Refuse unless the
 			// operator explicitly allowed a downgrade.
 			if !po.AllowDowngrade {

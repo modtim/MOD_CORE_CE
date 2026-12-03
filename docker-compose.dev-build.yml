@@ -132,6 +132,17 @@ services:
         org.opencontainers.image.version: "${CE_IMAGE_TAG:-latest}"
         org.opencontainers.image.source: "https://github.com/modtim/MOD_CORE_CE"
 
+  # CE-QDRANT-ENCRYPT-AT-REST [V:1.1.3]: the Knowledge Base vector store self-encrypts
+  # the same way (qdrant-enc, the 3rd Dockerfile in the shared encrypted-store context).
+  qdrant-user:
+    build:
+      context: ./CORE/DockerContainers/encrypted-store
+      dockerfile: qdrant-enc/Dockerfile
+      labels:
+        org.opencontainers.image.revision: "${CE_IMAGE_REVISION:-}"
+        org.opencontainers.image.version: "${CE_IMAGE_TAG:-latest}"
+        org.opencontainers.image.source: "https://github.com/modtim/MOD_CORE_CE"
+
   # Optional H.264 add-on images (profile `h264` in docker-compose.yml, OFF BY DEFAULT).
   # CE-authored build-list entries so CI/release builds and publishes
   # ghcr.io/modtim/video-converter-h264 and ghcr.io/modtim/ffmpeg_cpu-h264 (the compose

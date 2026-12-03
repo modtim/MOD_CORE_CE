@@ -21,7 +21,7 @@ import os
 import socket
 import threading
 from datetime import datetime, timezone
-from typing import Iterable, List, Optional
+from typing import Any, Dict, Iterable, List, Optional
 from urllib.parse import urlparse
 
 import models
@@ -42,6 +42,118 @@ _STATUS_TO_EVENT = {
     "canceled": "workflow.canceled",
     "cancelled": "workflow.canceled",
 }
+
+# 12-01.DOROTHY-3 — permission + file-change events. An app that keeps its own
+# index of the files a user may read goes stale the moment MOD shares or
+# revokes access, so every share/revocation/update and every file delete/restore
+# also fires a signed delivery to the tenant's subscribed endpoints. The
+# generic event (`access.changed` / `file.changed`) is what an app subscribes
+# to when it wants all of them; the specific event names let a subscriber
+# pick only revocations.
+EVENT_ACCESS_CHANGED = "access.changed"
+EVENT_ACCESS_GRANTED = "access.granted"
+EVENT_ACCESS_REVOKED = "access.revoked"
+EVENT_ACCESS_UPDATED = "access.updated"
+EVENT_FILE_CHANGED = "file.changed"
+EVENT_FILE_CREATED = "file.created"
+EVENT_FILE_UPDATED = "file.updated"
+EVENT_FILE_DELETED = "file.deleted"
+EVENT_FILE_RESTORED = "file.restored"
+
+# Message-size bound ONLY: a bulk share of 500 folders to 50 grantees would
+# otherwise ship one 25 000-row body. A big batch is SPLIT into several events
+# (never dropped), so a subscriber still learns about every row; `batch_index`
+# / `batch_count` let it tell where in the batch a slice sits.
+_EVENT_ROWS_PER_POST = 500
+
+
+def dispatch_access_event(
+    db,
+    tenant_id: int,
+    primary_event: str,
+    changes: List[Dict[str, Any]],
+) -> int:
+    """Fire signed `access.*` / `file.*` events for a batch of changes.
+
+    `changes` rows are ``{"resource_type": "cog"|"workflow", "resource_id":
+    int, "target_user_id": int|None, "permission_id": int|None}`` — ids only.
+    Never names, never paths, never the reason a grant was refused: a subscriber
+    that is not allowed to see a file must not learn its name or why it was
+    denied from the webhook body (same rule as the DOROTHY-1 access-check
+    response).
+
+    One POST per subscribed endpoint per 500-row slice (not one per row), so a
+    bulk revoke of 300 grants is a single call an app can apply to its index
+    atomically. Returns the number of endpoint deliveries attempted.
+    """
+    if not changes:
+        return 0
+    candidate_events = [
+        EVENT_ACCESS_CHANGED if primary_event.startswith("access.")
+        else EVENT_FILE_CHANGED,
+        primary_event,
+    ]
+    attempted = 0
+    total = (len(changes) + _EVENT_ROWS_PER_POST - 1) // _EVENT_ROWS_PER_POST
+    for i in range(total):
+        rows = changes[i * _EVENT_ROWS_PER_POST:(i + 1) * _EVENT_ROWS_PER_POST]
+        payload = {
+            "change_type": primary_event,
+            "count": len(rows),
+            "batch_index": i,
+            "batch_count": total,
+            "changes": rows,
+        }
+        attempted += dispatch_event(
+            db, tenant_id, candidate_events, primary_event, payload,
+        )
+    return attempted
+
+
+def dispatch_access_event_background(
+    tenant_id: int,
+    primary_event: str,
+    changes: List[Dict[str, Any]],
+) -> None:
+    """Schedule an access/file event on a daemon thread with its own session.
+
+    Same fire-and-forget contract as `dispatch_workflow_completion_background`:
+    the caller is usually mid-request holding a session that has ALREADY
+    committed the grant (permissions_router_service / bulk_permissions_service
+    commit before their audit row), so it must not be pinned through an
+    outbound HTTP round-trip, and a webhook failure must never surface to a
+    share/revoke/delete that already succeeded.
+    """
+
+    def _run() -> None:
+        try:
+            db = _default_session_factory()
+        except Exception:
+            logger.exception(
+                "outbound webhook: background session creation failed "
+                "(event=%s tenant=%s)", primary_event, tenant_id,
+            )
+            return
+        try:
+            dispatch_access_event(
+                db=db,
+                tenant_id=tenant_id,
+                primary_event=primary_event,
+                changes=changes,
+            )
+        except Exception:
+            logger.exception(
+                "outbound webhook: access/file dispatch failed (event=%s "
+                "tenant=%s)", primary_event, tenant_id,
+            )
+        finally:
+            db.close()
+
+    threading.Thread(
+        target=_run,
+        name=f"outbound-webhook-{primary_event}-{tenant_id}",
+        daemon=True,
+    ).start()
 
 
 def _delivery_url_refusal(url: str) -> Optional[str]:

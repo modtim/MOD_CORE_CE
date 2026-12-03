@@ -172,7 +172,7 @@ Community Edition: no plan limits.
 ## System Status (platform admin)
 
 **What it does**
-A platform-admin-only panel on the Dashboard home page that shows the live health of the core platform services the API probes: the API itself, the PostgreSQL database, Keycloak (sign-in), object storage (versitygw), Redis, the platform registry, the model cache, workers, and the crypto self-test. Each service is shown as up, degraded, or down, with error detail when it is not healthy.
+A platform-admin-only panel on the Dashboard home page that shows the live health of the core platform services the API probes: the API itself, the PostgreSQL database, Keycloak (sign-in), object storage (versitygw), Valkey, the platform registry, the model cache, workers, and the crypto self-test. Each service is shown as up, degraded, or down, with error detail when it is not healthy.
 
 **How to use it**
 1. Sign in as a platform admin.

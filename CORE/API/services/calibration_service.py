@@ -155,7 +155,7 @@ def submit_retrain(db: Session, *, force: bool, tenant_id: Optional[int], user_i
     except RetrainLockHeldError:
         raise
     except Exception as e:
-        logger.warning("Redis unavailable for retrain lock — proceeding without it: %s", e)
+        logger.warning("Valkey unavailable for retrain lock — proceeding without it: %s", e)
         rdb = None
 
     def _release_lock():

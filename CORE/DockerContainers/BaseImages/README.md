@@ -14,6 +14,10 @@ Platform-wide floor that tenant Dockerfile/Git/Script-mode nodes must
 
 ## Variants
 
+Image refs are public: `ghcr.io/modtim/base-<name>:<tag>`, anonymously
+pullable. The published list is `PUBLISHED_IMAGES` in this directory; the
+14 rows below match it one for one.
+
 | Dir                            | Image ref                                                            | Purpose                      |
 |--------------------------------|----------------------------------------------------------------------|------------------------------|
 | `python-3.11`                  | `ghcr.io/modtim/base-python:3.11`                   | Default Python workloads     |
@@ -31,6 +35,7 @@ Platform-wide floor that tenant Dockerfile/Git/Script-mode nodes must
 | `distroless-python-3.11`       | `ghcr.io/modtim/base-distroless-python:3.11`        | Minimal Python (no apt)      |
 | `distroless-node-20`           | `ghcr.io/modtim/base-distroless-node:20`            | Minimal Node (no apt)        |
 
+<!-- internal: private dev flow only (Harbor side); the CE copy of this section is rewritten by the scrub rules to the public registry. -->
 ## Nightly rebuild (Layer 4)
 
 the nightly base-image rebuild job rebuilds each of these and republishes it under the same version tag to the CE release registry (`ghcr.io/modtim`, via `open-core/build_node_images.sh --base-images`; see `PUBLISHED_IMAGES`). CE has no Harbor and no `base_image_bumped` webhook - downstream tenant images rebuild on their own schedule.

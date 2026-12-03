@@ -33,6 +33,7 @@ CAPABILITIES = [
     (ResourceType.TENANT, "export_usage_analytics", "Export Analytics", "Export analytics data", "Analytics", 60, False, ["view_usage_analytics"]),
     (ResourceType.TENANT, "view_audit_logs", "View Audit Logs", "View security and compliance logs", "Compliance", 70, False, []),
     (ResourceType.TENANT, "export_audit_logs", "Export Audit Logs", "Export audit log data", "Compliance", 80, True, ["view_audit_logs"]),
+    (ResourceType.TENANT, "read_conversation_bodies", "Read Conversation Bodies", "Read the full recorded text of model conversations (reason required, every read audited)", "Compliance", 85, True, []),
     (ResourceType.TENANT, "manage_sso", "Manage SSO", "Configure SSO/SAML settings", "Security", 90, True, []),
     (ResourceType.TENANT, "manage_security_policies", "Manage Security Policies", "Configure password policies and session settings", "Security", 100, True, []),
     (ResourceType.TENANT, "manage_retention_policies", "Manage Retention", "Configure data retention rules", "Compliance", 110, True, []),

@@ -30,6 +30,7 @@ default-deny until that rule lands.
 """
 from __future__ import annotations
 
+import asyncio
 import time
 from typing import Optional
 
@@ -42,7 +43,7 @@ from starlette.background import BackgroundTask
 import models
 from dependencies import get_db, require_bearer_or_api_key
 
-from services import stack_call_shared
+from services import stack_call_recording, stack_call_shared
 
 from product_names import themed_logger
 
@@ -107,16 +108,32 @@ async def stack_call(
     raw = request.scope.get("raw_path", b"") or b""
     raw_s = raw.decode("latin-1").split("/call/", 1)[-1] if b"/call/" in raw else ""
     norm = stack_call_shared._normalize_path(path, raw_s)
+    # BUILD-STACKCALL-BODY-RECORDING-113: one recorder per call (never raises).
+    rec = None
+    try:
+        rec = stack_call_recording.StackCallRecorder(
+            user=current_user, stack_id=stack_id, service=service,
+            method=method, path=norm, request=request,
+            has_query=bool(request.query_params), started=started)
+        rec.resolve_cap(db)
+    except Exception:  # noqa: BLE001 — recording never blocks a call
+        rec = None
     declared = request.headers.get("content-length")
     if declared and declared.isdigit() and int(declared) > MAX_BODY_BYTES:
+        if rec is not None:
+            rec.reject(413, db=db, declared_bytes=int(declared))
         raise HTTPException(status_code=413, detail="Request body too large")
     parts, size = [], 0
     async for part in request.stream():  # cap while reading (chunked uploads have no length)
         size += len(part)
         if size > MAX_BODY_BYTES:
+            if rec is not None:
+                rec.reject(413, db=db, declared_bytes=size)
             raise HTTPException(status_code=413, detail="Request body too large")
         parts.append(part)
     body = b"".join(parts)
+    if rec is not None:
+        rec.set_request_body(body)
 
     try:
         stack, base, resp, _caller_jti, _obo_claims, client = await stack_call_shared.call_stack(
@@ -127,7 +144,7 @@ async def stack_call(
             max_response_bytes=0,
             identity_claim_enabled=_identity_claim_enabled,
             client_factory=_client_factory, max_body_bytes=MAX_BODY_BYTES,
-            max_stream_s=MAX_STREAM_S,
+            max_stream_s=MAX_STREAM_S, recorder=rec,
         )
     # The 503 audit (stack not running / no routable endpoint) is written by
     # the shared core with the SAME details the route used to write here.
@@ -147,6 +164,8 @@ async def stack_call(
     up_te = (resp.headers.get("transfer-encoding") or "").lower()
     up_ct = (resp.headers.get("content-type") or "").lower()
     sse = "text/event-stream" in up_ct
+    if rec is not None:
+        rec.response_started(resp.status_code, up_ct)
     identity = "content-encoding" not in resp.headers
     expected = (int(up_declared) if up_declared.isdigit() and not sse
                 and "chunked" not in up_te and identity else None)
@@ -156,13 +175,24 @@ async def stack_call(
         # short-body check) - an event stream is incremental by design.
         async def _gen_sse():
             deadline = time.monotonic() + MAX_STREAM_S
+            outcome = "complete"
             try:
                 async for chunk in resp.aiter_bytes():
+                    if rec is not None:
+                        rec.tee(chunk)  # bounded prefix only; never buffers
                     yield chunk
                     if time.monotonic() > deadline:
                         break
+            except (asyncio.CancelledError, GeneratorExit):
+                outcome = "cancelled"  # client went away mid-stream
+                raise
+            except Exception:
+                outcome = "failed"
+                raise
             finally:
                 await _close()
+                if rec is not None:
+                    await rec.finish_awaited(outcome)
 
         return StreamingResponse(_gen_sse(), status_code=resp.status_code,
                                  headers=stack_call_shared._response_headers(resp),
@@ -184,6 +214,8 @@ async def stack_call(
             "stack_call: upstream aborted before first byte route=%s stack=%s "
             "svc=%s sent=0 reason=%s",
             norm[:200], stack.id, service, type(exc).__name__)
+        if rec is not None:
+            rec.finish("failed", db=db)
         raise HTTPException(status_code=502, detail="upstream_aborted")
     if first_chunk is None and expected:
         await _close()
@@ -191,6 +223,8 @@ async def stack_call(
             "stack_call: upstream sent nothing vs declared length route=%s "
             "stack=%s svc=%s sent=0 expected=%s reason=short_of_declared_length",
             norm[:200], stack.id, service, expected)
+        if rec is not None:
+            rec.finish("failed", db=db)
         raise HTTPException(status_code=502, detail="upstream_aborted")
 
     out_headers = stack_call_shared._response_headers(resp)
@@ -204,13 +238,18 @@ async def stack_call(
         # decoded bytes (Content-Encoding is dropped); max-duration cap; close on exit
         nonlocal sent
         deadline = time.monotonic() + MAX_STREAM_S
+        outcome = "complete"
         try:
             if first_chunk is not None:
                 sent += len(first_chunk)
+                if rec is not None:
+                    rec.tee(first_chunk)
                 yield first_chunk
             if time.monotonic() <= deadline:
                 async for chunk in stream:
                     sent += len(chunk)
+                    if rec is not None:
+                        rec.tee(chunk)  # bounded prefix only; never buffers
                     yield chunk
                     if time.monotonic() > deadline:
                         break
@@ -228,9 +267,15 @@ async def stack_call(
                 "stack_call: upstream aborted mid-body route=%s stack=%s svc=%s "
                 "sent=%s reason=%s",
                 norm[:200], stack.id, service, sent, type(exc).__name__)
+            outcome = "failed"
+            raise
+        except (asyncio.CancelledError, GeneratorExit):
+            outcome = "cancelled"  # client went away mid-stream
             raise
         finally:
             await _close()
+            if rec is not None:
+                await rec.finish_awaited(outcome)
 
     return StreamingResponse(_gen(), status_code=resp.status_code,
                              headers=out_headers,

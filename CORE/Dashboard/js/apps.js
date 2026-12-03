@@ -62,6 +62,19 @@ function _hostnameSuffix() {
     return '';
 }
 
+// Slug suggested from the app Name: lowercase, runs of other characters -> one
+// dash, no leading/trailing dash, max 63 chars (a DNS label).
+function _slugFromName(name) {
+    return (name || '').toLowerCase().replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+/, '').slice(0, 63).replace(/-+$/, '');
+}
+
+// True when the platform base domain is an IP address (e.g. ".203.0.113.70"
+// or ".203.0.113.70:3000"): an app hostname built on it is not a DNS name.
+function _suffixIsIp(suffix) {
+    return /^\.?(\d{1,3}\.){3}\d{1,3}(:\d+)?$/.test(suffix || '');
+}
+
 function _statusBadge(status, failureDetail) {
     const detail = failureDetail && failureDetail.error
         ? ` title="${escapeHtml(failureDetail.error)}"` : '';
@@ -649,12 +662,22 @@ function _scopeIds(value) {
     return (value || '').split(',').map(v => parseInt(v.trim(), 10)).filter(n => !isNaN(n) && n > 0);
 }
 
+// The Service control is a select of the detected services plus a last
+// 'Other (type a name)...' option that reveals a text input. The value sent is
+// the detected name, or the typed name when Other is chosen.
+const _OTHER_SERVICE = '__other__';
+function _resolveService(selValue, typedValue) {
+    if (selValue === _OTHER_SERVICE) return String(typedValue || '').trim();
+    return selValue || '';
+}
+
 function _targetPayload(kind) {
     const $ = (id) => document.getElementById(id);
     const payload = { target_kind: kind };
     if (kind === 'stack-service') {
         payload.stack_id = parseInt($('app-target-stack').value, 10) || null;
-        payload.stack_service = $('app-target-service').value || null;
+        payload.stack_service = _resolveService($('app-target-service').value,
+            ($('app-target-service-other') || {}).value) || null;
         const port = parseInt($('app-target-port').value, 10);
         payload.stack_port = (!isNaN(port) && port > 0) ? port : null;
     } else {
@@ -673,6 +696,7 @@ async function openRegisterAppModal(app) {
     }
     const isEdit = !!app;
     const suffix = _hostnameSuffix();
+    const hasScope = !!(app && ((app.allowed_workflow_ids || []).length || (app.allowed_folder_ids || []).length));
     openSimpleModal('app-register-modal', isEdit ? `Edit ${app.name || app.slug}` : 'Register app', `
         <form id="app-register-form" class="mt-4" novalidate>
             <div>
@@ -680,11 +704,18 @@ async function openRegisterAppModal(app) {
                 <input type="text" id="app-register-name" class="block w-full mt-1 px-3 py-2 border border-gray-300 rounded-md text-sm"
                        placeholder="My external tool" value="${isEdit ? escapeHtml(app.name || '') : ''}" required />
             </div>
-            <div class="mt-3">
-                <label class="block text-sm font-medium text-gray-700" for="app-register-slug">Slug (hostname label)</label>
-                <input type="text" id="app-register-slug" class="block w-full mt-1 px-3 py-2 border border-gray-300 rounded-md text-sm"
-                       pattern="^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" placeholder="myapp" value="${isEdit ? escapeHtml(app.slug || '') : ''}" ${isEdit ? 'disabled' : 'required'} />
-                <p class="text-xs text-gray-400 mt-1">Hostname preview: <span id="app-register-hostname-preview" class="font-mono text-gray-600">—</span>${isEdit ? ' (fixed at registration)' : ''}</p>
+            <div class="mt-3" id="app-register-web">
+                <p class="block text-sm font-medium text-gray-700">Web address (optional)</p>
+                <p class="text-sm text-gray-600 mt-1">Name in the address: <span id="app-register-slug-text" class="font-mono text-gray-800">${isEdit ? escapeHtml(app.slug || '') : '—'}</span>
+                    ${isEdit ? '' : '<button type="button" id="app-register-slug-edit" class="ml-2 text-xs text-primary underline" aria-expanded="false" aria-controls="app-register-slug-box">Edit</button>'}</p>
+                <div id="app-register-slug-box" class="mt-2 hidden">
+                    <label class="block text-sm font-medium text-gray-700" for="app-register-slug">Name used in the web address</label>
+                    <input type="text" id="app-register-slug" class="block w-full mt-1 px-3 py-2 border border-gray-300 rounded-md text-sm"
+                           pattern="^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$" placeholder="myapp" value="${isEdit ? escapeHtml(app.slug || '') : ''}" ${isEdit ? 'disabled' : 'required'} />
+                    <p class="text-xs text-gray-600 mt-1">Letters, numbers and dashes. Filled in from the Name.</p>
+                </div>
+                <p id="app-register-hostname-line" class="text-xs text-gray-600 mt-1">Web address: <span id="app-register-hostname-preview" class="font-mono text-gray-800">—</span>${isEdit ? ' (fixed at registration)' : ''}</p>
+                <p id="app-register-no-domain" class="text-xs text-gray-600 mt-1 hidden"></p>
             </div>
             <div class="mt-3">
                 <label class="block text-sm font-medium text-gray-700" for="app-target-kind">Target</label>
@@ -696,19 +727,31 @@ async function openRegisterAppModal(app) {
             <div id="app-target-stack-fields" class="mt-3 ${app && app.target_kind === 'external-url' ? 'hidden' : ''}">
                 <label class="block text-sm font-medium text-gray-700" for="app-target-stack">Stack</label>
                 <select id="app-target-stack" class="block w-full mt-1 px-3 py-2 border border-gray-300 rounded-md text-sm">${_stackOptions(app ? app.stack_id : null)}</select>
-                <div class="grid grid-cols-2 gap-3 mt-2">
-                    <div>
-                        <label class="block text-sm font-medium text-gray-700" for="app-target-service">Service</label>
-                        <input type="text" id="app-target-service" class="block w-full mt-1 px-3 py-2 border border-gray-300 rounded-md text-sm"
-                               placeholder="web" value="${app ? escapeHtml(app.stack_service || '') : ''}" required />
-                    </div>
-                    <div>
-                        <label class="block text-sm font-medium text-gray-700" for="app-target-port">Port</label>
-                        <input type="number" id="app-target-port" min="1" max="65535" class="block w-full mt-1 px-3 py-2 border border-gray-300 rounded-md text-sm"
-                               placeholder="8000" value="${app && app.stack_port ? app.stack_port : ''}" required />
+                <div id="app-target-detected" class="mt-2 rounded-md border border-gray-300 bg-gray-50 px-3 py-2 text-sm text-gray-800" role="status" aria-live="polite">
+                    <span id="app-target-detected-text" class="font-medium"></span>
+                    <label id="app-target-detected-pick-label" class="hidden ml-2 text-xs text-gray-800" for="app-target-detected-pick">Service
+                        <select id="app-target-detected-pick" class="ml-1 px-2 py-1 border border-gray-300 rounded-md text-xs bg-white text-gray-800"></select>
+                    </label>
+                    <button type="button" id="app-target-change" class="ml-2 text-xs font-medium text-primary underline" aria-expanded="false" aria-controls="app-target-manual">Change</button>
+                </div>
+                <div id="app-target-manual" class="mt-2 hidden">
+                    <p class="text-xs text-gray-600">An app opens ONE service. Pick it here; the rest of the stack stays private. Need another service to open? Register another app for it.</p>
+                    <div class="grid grid-cols-2 gap-3 mt-2">
+                        <div>
+                            <label class="block text-sm font-medium text-gray-700" for="app-target-service">Which service should open when someone visits this app?</label>
+                            <select id="app-target-service" class="block w-full mt-1 px-3 py-2 border border-gray-300 rounded-md text-sm" required>${app && app.stack_service ? `<option value="${escapeHtml(app.stack_service)}" selected>${escapeHtml(app.stack_service)}</option>` : ''}</select>
+                            <div id="app-target-service-other-box" class="mt-2 hidden">
+                                <label class="block text-sm font-medium text-gray-700" for="app-target-service-other">Service name</label>
+                                <input type="text" id="app-target-service-other" class="block w-full mt-1 px-3 py-2 border border-gray-300 rounded-md text-sm" placeholder="name of the service in the stack" autocomplete="off" />
+                            </div>
+                        </div>
+                        <div>
+                            <label class="block text-sm font-medium text-gray-700" for="app-target-port">Port</label>
+                            <input type="number" id="app-target-port" min="1" max="65535" class="block w-full mt-1 px-3 py-2 border border-gray-300 rounded-md text-sm"
+                                   placeholder="8000" value="${app && app.stack_port ? app.stack_port : ''}" required />
+                        </div>
                     </div>
                 </div>
-                <p class="text-xs text-gray-400 mt-1">Service names: <span id="app-target-service-hints" class="font-mono"></span></p>
             </div>
             <div id="app-target-url-fields" class="mt-3 ${app && app.target_kind !== 'external-url' ? 'hidden' : ''}">
                 <label class="block text-sm font-medium text-gray-700" for="app-target-url">External URL</label>
@@ -716,15 +759,18 @@ async function openRegisterAppModal(app) {
                        placeholder="https://api.example.com" value="${app ? escapeHtml(app.external_url || '') : ''}" required />
             </div>
             <div class="mt-3">
-                <label class="block text-sm font-medium text-gray-700" for="app-register-workflows">Scope — allowed workflow IDs</label>
-                <input type="text" id="app-register-workflows" class="block w-full mt-1 px-3 py-2 border border-gray-300 rounded-md text-sm"
-                       placeholder="blank = all" value="${isEdit ? escapeHtml((app.allowed_workflow_ids || []).join(', ')) : ''}" />
-                <p class="text-xs text-gray-400 mt-1">Comma-separated workflow IDs; blank means no workflow restriction.</p>
-            </div>
-            <div class="mt-3">
-                <label class="block text-sm font-medium text-gray-700" for="app-register-folders">Scope — allowed folder IDs</label>
-                <input type="text" id="app-register-folders" class="block w-full mt-1 px-3 py-2 border border-gray-300 rounded-md text-sm"
-                       placeholder="blank = all" value="${isEdit ? escapeHtml((app.allowed_folder_ids || []).join(', ')) : ''}" />
+                <button type="button" id="app-register-limit-toggle" class="text-sm font-medium text-gray-700" aria-expanded="${hasScope ? 'true' : 'false'}" aria-controls="app-register-limit-box">
+                    <span id="app-register-limit-arrow" aria-hidden="true">${hasScope ? '&#9662;' : '&#9656;'}</span> Limit access (optional)
+                </button>
+                <div id="app-register-limit-box" class="mt-2 ${hasScope ? '' : 'hidden'}">
+                    <p class="text-xs text-gray-600">By default this app can use all workflows and folders. Open to limit it.</p>
+                    <label class="block text-sm font-medium text-gray-700 mt-2" for="app-register-workflows">Only these workflows (IDs, comma-separated)</label>
+                    <input type="text" id="app-register-workflows" class="block w-full mt-1 px-3 py-2 border border-gray-300 rounded-md text-sm"
+                           placeholder="e.g. 12, 40" value="${isEdit ? escapeHtml((app.allowed_workflow_ids || []).join(', ')) : ''}" />
+                    <label class="block text-sm font-medium text-gray-700 mt-2" for="app-register-folders">Only these folders (IDs, comma-separated)</label>
+                    <input type="text" id="app-register-folders" class="block w-full mt-1 px-3 py-2 border border-gray-300 rounded-md text-sm"
+                           placeholder="e.g. 12, 40" value="${isEdit ? escapeHtml((app.allowed_folder_ids || []).join(', ')) : ''}" />
+                </div>
             </div>
             <div id="app-register-error" class="mt-3 hidden text-sm text-red-600"></div>
             <div class="mt-6 flex justify-between">
@@ -736,37 +782,140 @@ async function openRegisterAppModal(app) {
     const $ = (id) => document.getElementById(id);
     const kindSel = $('app-target-kind');
     const slugInput = $('app-register-slug');
+    const nameInput = $('app-register-name');
+    const svcSel = $('app-target-service');
+    const otherInput = $('app-target-service-other');
+    const otherBox = $('app-target-service-other-box');
+    const serviceName = () => _resolveService(svcSel.value, otherInput.value);
+    const syncOther = () => otherBox.classList.toggle('hidden', svcSel.value !== _OTHER_SERVICE);
+    // Until the user types in the slug, it follows the Name (create only).
+    let slugTouched = isEdit;
+    const currentStack = () => _stacks.find(s => s.id === parseInt($('app-target-stack').value, 10));
 
-    const updatePreview = () => {
-        const slug = slugInput.value.trim().toLowerCase();
-        $('app-register-hostname-preview').textContent = isEdit
-            ? (app.hostname || '—')
-            : (slug ? slug + suffix : '—' + (suffix || ' (tenant domain)'));
-        updateServiceHints();
+    const portInput = $('app-target-port');
+    const manualBox = $('app-target-manual');
+    const changeBtn = $('app-target-change');
+    const pickSel = $('app-target-detected-pick');
+    let firstDetect = true;   // edit mode keeps the saved service/port on first load
+
+    // Show/hide a panel behind a button and keep aria-expanded honest.
+    const setOpen = (btn, panel, open) => {
+        btn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        panel.classList.toggle('hidden', !open);
     };
-    const updateServiceHints = () => {
+    const wireToggle = (btn, panel, arrow) => {
+        btn.addEventListener('click', () => {
+            const open = btn.getAttribute('aria-expanded') !== 'true';
+            setOpen(btn, panel, open);
+            if (arrow) arrow.innerHTML = open ? '&#9662;' : '&#9656;';
+        });
+    };
+    wireToggle($('app-register-limit-toggle'), $('app-register-limit-box'), $('app-register-limit-arrow'));
+    wireToggle(changeBtn, manualBox);
+    if (!isEdit) wireToggle($('app-register-slug-edit'), $('app-register-slug-box'));
+
+    // The summary card always mirrors the service + port that will be sent.
+    const renderCard = (stack) => {
+        const svc = serviceName();
+        const port = parseInt(portInput.value, 10);
+        const text = $('app-target-detected-text');
+        const pickLabel = $('app-target-detected-pick-label');
+        pickLabel.classList.toggle('hidden', pickSel.options.length < 2);
+        if (svc && port > 0) {
+            text.textContent = `MOD detected: service ${svc} on port ${port}`;
+        } else if (svc) {
+            text.textContent = `MOD found service ${svc} but no published port. Press Change and enter the port.`;
+        } else if (svcSel.value === _OTHER_SERVICE && !svc) {
+            text.textContent = 'Type the service name and its port below.';
+        } else {
+            text.textContent = stack
+                ? 'MOD found no services in this stack. Press Change to enter one.'
+                : 'Pick a stack and MOD will find the service and port for you.';
+        }
+        if (!(svc && port > 0)) setOpen(changeBtn, manualBox, true);
+    };
+    const applyServicePort = (stack) => {
+        // A typed (undetected) service has no known port: keep what was typed.
+        if (svcSel.value === _OTHER_SERVICE) return;
+        const port = _firstPortForService(stack, svcSel.value);
+        portInput.value = port || '';
+    };
+    // Auto-detect from the chosen stack: the service that exposes a port.
+    const detect = () => {
         const stackId = parseInt(kindSel.value === 'stack-service' ? $('app-target-stack').value : '', 10);
         const stack = _stacks.find(s => s.id === stackId);
         const names = _servicesForStack(stack);
-        const hints = $('app-target-service-hints');
-        hints.textContent = names.length ? names.join(', ') : '';
-        if (names.length && !$('app-target-service').value) {
-            $('app-target-service').value = names[0];
-            const port = _firstPortForService(stack, names[0]);
-            if (port && !isEdit) $('app-target-port').value = port;
+        const exposing = names.filter(n => _firstPortForService(stack, n) != null);
+        const keep = serviceName();
+        const list = names;
+        const otherOpt = `<option value="${_OTHER_SERVICE}">Other (type a name)...</option>`;
+        svcSel.innerHTML = list.map(n => `<option value="${escapeHtml(n)}">${escapeHtml(n)}</option>`).join('') + otherOpt;
+        const keepSaved = isEdit && firstDetect && !!keep;
+        if (keepSaved && list.includes(keep)) {
+            svcSel.value = keep;
+        } else if (keepSaved) {
+            // Saved service MOD did not detect: show it as a typed name.
+            svcSel.value = _OTHER_SERVICE;
+            otherInput.value = keep;
+        } else {
+            svcSel.value = exposing[0] || list[0] || _OTHER_SERVICE;
+            if (svcSel.value !== _OTHER_SERVICE) otherInput.value = '';
+            else portInput.value = '';
+            applyServicePort(stack);
         }
+        syncOther();
+        firstDetect = false;
+        pickSel.innerHTML = exposing.map(n =>
+            `<option value="${escapeHtml(n)}">${escapeHtml(n)} (port ${_firstPortForService(stack, n)})</option>`).join('');
+        if (exposing.includes(svcSel.value)) pickSel.value = svcSel.value;
+        renderCard(stack);
+    };
+    const updatePreview = () => {
+        const slug = slugInput.value.trim().toLowerCase();
+        const ipBase = _suffixIsIp(suffix);
+        $('app-register-no-domain').classList.toggle('hidden', !ipBase);
+        $('app-register-no-domain').textContent = ipBase
+            ? 'Web addresses need a domain name; this platform is reached by IP, so this app is reached by its stack port for now.'
+            : '';
+        if (!isEdit) $('app-register-slug-text').textContent = slug || '—';
+        $('app-register-hostname-preview').textContent = isEdit
+            ? (app.hostname || '—')
+            : (slug ? slug + suffix : '—' + (suffix || ' (tenant domain)'));
     };
 
-    if (!isEdit) slugInput.addEventListener('input', updatePreview);
+    if (!isEdit) {
+        nameInput.addEventListener('input', () => {
+            if (!slugTouched) slugInput.value = _slugFromName(nameInput.value);
+            updatePreview();
+        });
+        slugInput.addEventListener('input', () => { slugTouched = true; updatePreview(); });
+    }
+    pickSel.addEventListener('change', () => {
+        svcSel.value = pickSel.value;
+        syncOther();
+        applyServicePort(currentStack());
+        renderCard(currentStack());
+    });
+    otherInput.addEventListener('input', () => renderCard(currentStack()));
+    svcSel.addEventListener('change', () => {
+        syncOther();
+        applyServicePort(currentStack());
+        if (pickSel.querySelector(`option[value="${svcSel.value}"]`)) pickSel.value = svcSel.value;
+        renderCard(currentStack());
+    });
+    portInput.addEventListener('input', () => {
+        renderCard(currentStack());
+    });
     kindSel.addEventListener('change', () => {
         const isStack = kindSel.value === 'stack-service';
         $('app-target-stack-fields').classList.toggle('hidden', !isStack);
         $('app-target-url-fields').classList.toggle('hidden', isStack);
-        updateServiceHints();
+        detect();
     });
-    $('app-target-stack').addEventListener('change', updateServiceHints);
+    $('app-target-stack').addEventListener('change', detect);
 
     updatePreview();
+    detect();
 
     $('app-register-cancel').addEventListener('click', () => closeModal('app-register-modal'));
     $('app-register-form').addEventListener('submit', async (e) => {
@@ -774,6 +923,29 @@ async function openRegisterAppModal(app) {
         const errBox = $('app-register-error');
         errBox.classList.add('hidden');
         const kind = kindSel.value;
+        if (!isEdit && !/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/.test(slugInput.value.trim())) {
+            // The slug lives in a collapsed section: open it so the problem is visible.
+            setOpen($('app-register-slug-edit'), $('app-register-slug-box'), true);
+            errBox.textContent = 'Enter a name for the web address: letters, numbers and dashes only.';
+            errBox.classList.remove('hidden');
+            slugInput.focus();
+            return;
+        }
+        if (kind === 'stack-service') {
+            // The API accepts any service name (it is not checked against the
+            // stack), so a wrong name only fails later: catch blanks here.
+            const svcName = serviceName();
+            const portNum = parseInt(portInput.value, 10);
+            const bad = !svcName ? 'Enter the name of the service that should open.'
+                : !(portNum > 0 && portNum <= 65535) ? 'Enter the port that service listens on (1 to 65535).' : '';
+            if (bad) {
+                setOpen(changeBtn, manualBox, true);
+                errBox.textContent = bad;
+                errBox.classList.remove('hidden');
+                (!svcName ? (svcSel.value === _OTHER_SERVICE ? otherInput : svcSel) : portInput).focus();
+                return;
+            }
+        }
         const body = {
             target_kind: kind,
             allowed_workflow_ids: _scopeIds($('app-register-workflows').value),

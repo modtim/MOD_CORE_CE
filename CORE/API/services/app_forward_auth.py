@@ -175,6 +175,21 @@ def config_for(app: models.App) -> dict:
     }
 
 
+def device_login_opt_in_for(app: models.App) -> bool:
+    """BUILD-APP-CLIENT-DEVICE-GRANT-113 (V:1.1.3) — the app's per-app Keycloak
+    device-authorization-grant opt-in (owner Tim 12-01: opt-in per app, default
+    OFF). Stored in the same JSONB column as the forward-auth config under the
+    extra key `device_login_opt_in`; config_for() deliberately does NOT return
+    it (the ingress contract and the contract goldens stay byte-identical), and
+    no Caddy rendering ever reads it. Only ensure_app_client (private tree +
+    CE overlay copy) turns it into the
+    `oauth2.device.authorization.grant.enabled` client attribute."""
+    raw = getattr(app, "forward_auth_config", None)
+    if not isinstance(raw, dict):
+        return False
+    return bool(raw.get("device_login_opt_in", False))
+
+
 def validate_config(require_login: bool, allowed_groups: List[str],
                     public_paths: List[str],
                     fail_closed: Optional[bool] = None) -> dict:

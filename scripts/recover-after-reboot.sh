@@ -86,7 +86,7 @@ WAIT_POLL="${MOD_CE_RECOVER_WAIT_POLL_SECONDS:-5}"
 ACTIONS=0
 PROBLEMS=0
 
-INFRA_ORDER="openbao postgres-app keycloak-db redis versitygw"
+INFRA_ORDER="openbao postgres-app keycloak-db redis versitygw qdrant-user"
 APP_ORDER="keycloak versitygw api mod-worker mod-dashboard workflow-builder mod-docs caddy"
 
 usage() { awk 'NR>2 && /^# ====/{exit} NR>2{sub(/^# ?/,""); print}' "$0"; }
@@ -132,7 +132,7 @@ excluded() {
 # /run/secrets/gocryptfs-pass, so when the restore failed they must NOT be started
 # (starting them with no key would mount an empty passfile and make the data
 # unreadable). The restore failure itself is counted once, in the key step.
-key_svc() { case " $1 " in *" versitygw "*|*" redis "*) return 0 ;; esac; return 1; }
+key_svc() { case " $1 " in *" versitygw "*|*" redis "*|*" qdrant-user "*) return 0 ;; esac; return 1; }
 key_svc_blocked() { # idx -> 0 if this service must be skipped because the key is gone
   local i="$1"
   [ "$KEY_BROKEN" = 1 ] || return 1

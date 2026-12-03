@@ -20,9 +20,16 @@ terminal write goes through `_agent_node_advance`, the same helper a worker
 completion uses. The run's initiating user (`WorkflowRun.triggered_by_user_id`,
 the authority the run acts under) is the principal: the call token is minted for
 that user's tenant and the audit row names that user, tagged
-`source="workflow_node"` + `run_id` + `node_id`. The node mints NO OBO token and
-sends NO `X-MOD-On-Behalf-Of` header (a node has no inbound caller token to
-delegate); no token or secret is ever echoed into an output or a log.
+`source="workflow_node"` + `run_id` + `node_id`. BUILD-DOROTHY6-PLATFORM-IDENTITY-113
+changed ONE thing on that sentence: the node now DOES mint an OBO delegation token
+and send `X-MOD-On-Behalf-Of` — but only for a stack that opted in
+(`caller_identity_config.on_behalf_of`: `enabled` True AND a NON-EMPTY
+`allowed_workflow_ids`) and only for the RUN's initiating user, the same DB row the
+audit already names. A node has no inbound caller token to delegate, so the subject
+comes from that row (`_obo_for_run_user`), never from a config field, a header or
+`extra_variables`. A stack that did not opt in gets no token, no header and no
+audit row — byte-identical to before. No token or secret is ever echoed into an
+output or a log.
 """
 from __future__ import annotations
 
@@ -404,6 +411,13 @@ def run_stack_service_call_node(db: Session, *, tenant_id: Optional[int],
                 path=args["path"], query=args["query"], body=args["body"],
                 inbound_headers=args["headers"],
                 max_response_bytes=MAX_RESPONSE_BYTES,
+                # BUILD-DOROTHY6-PLATFORM-IDENTITY-113 — hand the stack the
+                # platform-verified identity of the run: the OBO delegation
+                # minted from THIS run's initiating user row (the same `user`
+                # resolved and guarded above). The mint is opt-in gated and
+                # never raises, so a stack that did not opt in sees exactly
+                # today's bytes.
+                obo_from_run_user=True,
                 source="workflow_node", run_id=workflow_run_id, node_id=node_id,
             ))[2]
     except HTTPException as exc:

@@ -23,7 +23,7 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional, Union
 
-from fastapi import Depends, Header, HTTPException, status
+from fastapi import Depends, Header, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 import models
@@ -38,6 +38,7 @@ def _run_task_claims(x_api_key: Optional[str]) -> Optional[Dict[str, Any]]:
 
 
 def node_or_service_principal(
+    request: Request,
     x_api_key: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None),
     db: Session = Depends(get_db),
@@ -53,10 +54,16 @@ def node_or_service_principal(
     claims = _run_task_claims(x_api_key)
     if claims is not None:
         return claims
-    return require_bearer_or_api_key(authorization=authorization, x_api_key=x_api_key, db=db)
+    # The Request MUST be passed through: require_bearer_or_api_key records
+    # request.state.auth_api_key_id (conversation-recording attribution) and
+    # resolves the caller IP for the tenant IP allowlist from it. Without it the
+    # api_key_id was NULL and the allowlist ran with client_ip=None.
+    return require_bearer_or_api_key(
+        authorization=authorization, x_api_key=x_api_key, request=request, db=db)
 
 
 def node_or_onboarded_user_principal(
+    request: Request,
     x_api_key: Optional[str] = Header(None),
     authorization: Optional[str] = Header(None),
     db: Session = Depends(get_db),
@@ -72,7 +79,8 @@ def node_or_onboarded_user_principal(
     claims = _run_task_claims(x_api_key)
     if claims is not None:
         return claims
-    user = require_bearer_or_api_key(authorization=authorization, x_api_key=x_api_key, db=db)
+    user = require_bearer_or_api_key(
+        authorization=authorization, x_api_key=x_api_key, request=request, db=db)
     if not getattr(user, "onboarding_complete", False):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
