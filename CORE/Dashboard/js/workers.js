@@ -1863,7 +1863,7 @@ async function showWorkerDetail(workerId, workerName) {
         } else {
             // We know a GPU is there (via tags) but no tool reported
             // its VRAM number. Benchmark will fill this in.
-            vramDisplay = '<span class="text-gray-500">Service host - no accelerator benchmark applicable</span>';
+            vramDisplay = '<span class="text-gray-500">Hardware benchmarking is not included in this edition</span>';
         }
 
         let html = '<div class="space-y-3">';
@@ -1963,7 +1963,7 @@ async function showWorkerDetail(workerId, workerName) {
                         html += '<div class="flex-1" data-system-body>';
                         html += _renderSystemCardInner(sysBench);
                         html += '</div>';
-                        html += '<span class="ml-auto text-xs text-gray-400">Benchmark: skipped</span>';
+                        html += '<span class="ml-auto text-xs text-gray-400">Benchmark: not included in this edition</span>';
                         html += '</div></div>';
                     } else {
                         const sysBtn = `<button onclick="triggerBenchmark(${jsNumStr(workerId)}, 'system')" class="text-[10px] px-2 py-0.5 rounded bg-primary/10 text-primary hover:bg-primary/25 border border-primary ${sysRunning ? 'opacity-50 cursor-not-allowed' : ''}" ${sysRunning ? 'disabled' : ''} title="Run the SYSTEM benchmark only">Run</button>`;
@@ -1985,7 +1985,7 @@ async function showWorkerDetail(workerId, workerName) {
                         const pretty = tag === 'cuda' ? 'NVIDIA CUDA' : tag === 'rocm' ? 'AMD ROCm' : tag === 'intel' ? 'Intel GPU' : tag === 'npu' ? 'NPU' : tag.toUpperCase();
                         html += `<div class="flex items-center gap-2 p-2 bg-gray-50 rounded text-xs">
                             <span class="px-1.5 py-0.5 rounded font-mono bg-gray-100 text-gray-600">${escapeHtml(tag.toUpperCase())}</span>
-                            <span class="text-gray-500">Service host - no accelerator benchmark applicable</span>
+                            <span class="text-gray-500">Hardware benchmarking is not included in this edition</span>
                         </div>`;
                     }
                     html += '</div>';
@@ -2042,7 +2042,7 @@ async function showWorkerDetail(workerId, workerName) {
         }
 
         html += `<div class="border-t pt-3 flex gap-2">
-            ${serviceHostNoBench ? '<div class="text-xs text-gray-400">No benchmarks apply to this service host (no accelerator detected to benchmark).</div>' : `<button onclick="triggerBenchmark(${jsNumStr(workerId)})" class="px-4 py-2 bg-primary text-white text-sm rounded hover:bg-primary/90 transition-colors ${p.benchmark_status === 'running' ? 'opacity-50 cursor-not-allowed' : ''}" ${p.benchmark_status === 'running' ? 'disabled' : ''}>
+            ${serviceHostNoBench ? '<div class="text-xs text-gray-400">Hardware benchmarking is not included in this edition, so there is nothing to run here. This page shows CPU, RAM, disk and the agent version.</div>' : `<button onclick="triggerBenchmark(${jsNumStr(workerId)})" class="px-4 py-2 bg-primary text-white text-sm rounded hover:bg-primary/90 transition-colors ${p.benchmark_status === 'running' ? 'opacity-50 cursor-not-allowed' : ''}" ${p.benchmark_status === 'running' ? 'disabled' : ''}>
                 ${p.benchmark_status === 'running' ? 'Benchmarking...' : 'Run All Benchmarks'}
             </button>`}
             <button onclick="showWorkerQueueModal(${jsAttrStr(workerName)})" class="px-4 py-2 bg-primary text-white text-sm rounded hover:bg-primary/90 transition-colors">

@@ -1075,8 +1075,20 @@ def start_stack_service_call_node(
     orchestration path. No feature gate: the node ships in CE ungated (owner rule
     11-10: CE has no gates and no quantity caps).
     """
+    # CAP-10 (paid-only optional hook): the Stack Lifecycle node rides the same
+    # API-side thread. The module is absent in CE (optional_paid -> None), so
+    # there the node kind is simply not recognised and behaviour is unchanged.
+    _lifecycle = None
     if node_kind != STACK_SERVICE_CALL_NODE_KIND:
-        return False
+        try:
+            from utils.paid_import import optional_paid
+            _lifecycle = optional_paid(
+                "node_definitions_domains.stack_lifecycle")
+        except Exception:  # noqa: BLE001 - a broken optional module never breaks dispatch
+            _lifecycle = None
+        if (_lifecycle is None
+                or node_kind != _lifecycle.STACK_LIFECYCLE_NODE_KIND):
+            return False
 
     from models import (NodeRun, TaskStatus, WorkflowNode, WorkflowRun)
 
@@ -1119,9 +1131,13 @@ def start_stack_service_call_node(
             result: Dict[str, Any] = {"status": "failed",
                                       "failure_reason": "stack call node returned no envelope"}
             try:
-                from node_definitions_domains.stack_service_call import (
-                    run_stack_service_call_node,
-                )
+                if _lifecycle is not None:
+                    run_stack_service_call_node = (
+                        _lifecycle.run_stack_lifecycle_node)
+                else:
+                    from node_definitions_domains.stack_service_call import (
+                        run_stack_service_call_node,
+                    )
                 result = run_stack_service_call_node(
                     bg,
                     tenant_id=tenant_id,
@@ -1152,7 +1168,7 @@ def start_stack_service_call_node(
                                else result.get("failure_reason")
                                or "stack call node failed"),
                 dp_spec=(node_data or {}).get("dp"),
-                task_node_kind=STACK_SERVICE_CALL_NODE_KIND,
+                task_node_kind=node_kind,
             )
             if completed:
                 # V112-STACKCALL-NODE-OUTPUT-VISIBLE-1130: the receipt is also a

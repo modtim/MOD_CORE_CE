@@ -173,6 +173,12 @@ type VaultWarningsProvider func() string
 // two-secret window lives in internal/vault).
 type VaultDeliveryReceiver func(*VaultDelivery)
 
+// ReleaseKeyReceiver is called with a server-offered release public key PEM
+// and its expected fingerprint. Set by main.go during bootstrap; nil means
+// the worker should not attempt pinning. The callback must not block the
+// heartbeat loop — errors are logged.
+type ReleaseKeyReceiver func(pemPEM, fpExpected string)
+
 // VaultDelivery is the heartbeat `vault` object shape.
 type VaultDelivery struct {
 	Status                 string `json:"status"`
@@ -280,6 +286,10 @@ type Heartbeat struct {
 	noahHandback atomic.Value // noahHandback
 	onNoah    NoahSettingsReceiver
 	onNoahMode NoahModeReceiver
+	// onReleaseKey delivers a server-offered release public key PEM to the
+	// worker's pin store. Set by main.go during bootstrap; nil if the worker
+	// should not attempt pinning (older manager). Never blocks the heartbeat.
+	onReleaseKey ReleaseKeyReceiver
 
 	rdb *redis.Client // nil in remote mode
 	log *slog.Logger
@@ -307,7 +317,7 @@ type Heartbeat struct {
 	onCancelTasks    CancelTasksReceiver
 	onTunables       TunablesReceiver
 	hostedStacks     HostedStacksProvider
-	stackLoop        bool // worker-controlled stack start is on (review2 L6)
+	stackLoop        bool         // worker-controlled stack start is on (review2 L6)
 	hostBoundPorts   HostBoundPortsProvider
 	hostBoundByProj  HostBoundPortsByProjectProvider
 	warmSlots        WarmSlotsProvider
@@ -465,6 +475,7 @@ func (h *Heartbeat) OnHostedStacks(fn HostedStacksProvider) {
 func (h *Heartbeat) SetStackLoop(on bool) {
 	h.stackLoop = on
 }
+
 
 // OnHostBoundPorts registers the provider whose result is reported as
 // `host_bound_ports` on every beat (gw-stack-networking GW.2). See
@@ -929,6 +940,11 @@ func (h *Heartbeat) OnNoahSettings(fn NoahSettingsReceiver) { h.onNoah = fn }
 // so "lend this machine" from the Dashboard and from the tray are one switch.
 func (h *Heartbeat) OnNoahMode(fn NoahModeReceiver) { h.onNoahMode = fn }
 
+// OnReleaseKey sets the callback for server-offered release public keys.
+// The manager may offer a new signing key; the worker validates the
+// fingerprint before persisting. The callback must not block the heartbeat.
+func (h *Heartbeat) OnReleaseKey(fn ReleaseKeyReceiver) { h.onReleaseKey = fn }
+
 // SetAvailability records the worker's current NOAH availability for
 // reporting. nextFree is the learned-availability prediction of when this
 // machine will next be free (WS3.24/OD-3, local-only history); pass the
@@ -1203,6 +1219,7 @@ func (h *Heartbeat) send(ctx context.Context) {
 	if addr := advertiseAddress(h.cfg.APIURL); addr != "" {
 		data["advertise_address"] = addr
 	}
+
 
 	// dual-anchor-mesh-federation §2.3 — per-anchor advertise addresses + which
 	// anchors this worker currently reaches. The manager's heartbeat registry
@@ -1561,6 +1578,17 @@ func (h *Heartbeat) sendAPI(ctx context.Context, data map[string]interface{}) ([
 		// worker.approle_per_worker_enforced is off; today it carries masked
 		// status only, and the secret fields are honoured when present.
 		Vault *VaultDelivery `json:"vault"`
+
+		// GS.PSR.11.4 — optional release signing key offered by the manager.
+		// When present the worker must pin it (and verify the fingerprint) so
+		// self-update verification trusts it in addition to the compiled key.
+		// Absent on older manager: the worker then uses the compiled key only.
+		ReleasePubkeyPEM string `json:"release_pubkey_pem"`
+
+		// GS.PSR.11.4 — the expected fingerprint (SHA-256 DER SPKI hex) of the
+		// ReleasePubkeyPEM. The worker validates that the offered PEM's digest
+		// equals this before persisting it; a mismatch is a hard-reject.
+		ReleasePubkeyFP string `json:"release_pubkey_fp"`
 	}
 	var roster []string
 	if err := json.NewDecoder(resp.Body).Decode(&hbResp); err == nil {
@@ -1609,6 +1637,12 @@ func (h *Heartbeat) sendAPI(ctx context.Context, data map[string]interface{}) ([
 		if h.vaultDelivery != nil {
 			h.vaultDelivery(hbResp.Vault)
 		}
+
+		// GS.PSR.11.4 — offer a release signing key to the pin store.
+		// The manager may send a new signing key in every heartbeat.
+		// When ReleasePubkeyPEM is non-empty, the worker validates the
+		// fingerprint before persisting it; a mismatch is logged and ignored.
+		h.offerReleaseKey(hbResp.ReleasePubkeyPEM, hbResp.ReleasePubkeyFP)
 
 		// §3.4 — adopt the manager's lease. Only applied when the manager
 		// actually sent one; a zero means an older manager that does not know

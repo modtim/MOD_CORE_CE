@@ -435,6 +435,32 @@ for _k in $INFRA_KEYS; do
   fi
 done
 
+# MOD_PUBLIC_API_URL: not a random secret — it is derived from the install's
+# own address, the same way install.sh computes it.  On an upgrade the managed
+# block may have been rewritten without it (old checkout), so we add it when
+# missing.  Detection order:
+#   1. PUBLIC_HOST in .env -> mode=lan, host=$PUBLIC_HOST
+#   2. No PUBLIC_HOST or PUBLIC_HOST=localhost -> mode=local, host=localhost
+#   3. --public-url flag (if the caller passes it via CE_PUBLIC_URL env var)
+#      wins over auto-detection.
+# The value is appended to .env ONLY if absent; an existing value is never
+# rewritten.  Idempotent.
+_api_port=8000
+_public_url="${CE_PUBLIC_URL:-}"
+if [ -z "$_public_url" ]; then
+  _prev_host="$(grep '^PUBLIC_HOST=' "$ENV_FILE" 2>/dev/null | tail -n1 | cut -d= -f2- || true)"
+  if [ -n "$_prev_host" ] && [ "$_prev_host" != localhost ]; then
+    _public_url="http://${_prev_host}:${_api_port}"
+  else
+    _public_url="http://localhost:${_api_port}"
+  fi
+fi
+# Append MOD_PUBLIC_API_URL if missing (never overwrite an existing value).
+if ! grep -qE '^MOD_PUBLIC_API_URL=.' "$ENV_FILE" 2>/dev/null; then
+  echo "MOD_PUBLIC_API_URL=$_public_url" >> "$ENV_FILE"
+  echo "first-run-secrets: added MOD_PUBLIC_API_URL=$_public_url (derived from install address)"
+fi
+
 if [ -z "$missing_keys" ]; then
   apply_sizing
   note_docker_gid

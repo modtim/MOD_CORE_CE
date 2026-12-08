@@ -29,6 +29,14 @@ import (
 	"github.com/modtim/MOD_CORE_CE/CORE/Worker/internal/transport"
 )
 
+// warmIOTimingFunc is the MEASURE-KEEPWARM-REAL-IMAGE-114-1203 measurement hook:
+// when Executor.warmIOTimingHook is set, each bridge leg calls it once with its
+// own elapsed wall time ("copy_in" for warmStageInputs, "copy_out" for
+// warmCollectOutputs). nil in production, so the legs run exactly as before:
+// measurement only, no behaviour change, no new env var (tunables stay in the
+// platform-settings registry; this is not a tunable).
+type warmIOTimingFunc func(leg string, elapsed time.Duration)
+
 // warmCallIO tells warmRunExec which task volume this call's files live in.
 // nil = the pre-1.1.3 behaviour (no file bridging; used by unit tests that only
 // exercise the pool mechanics).
@@ -82,6 +90,17 @@ func (e *Executor) warmVolumeHelper(ctx context.Context, volName, image string, 
 // warmStageInputs streams the task volume's /data/input into the (already
 // wiped) warm container. Each call gets exactly the files its own task staged.
 func (e *Executor) warmStageInputs(ctx context.Context, ent *warmEntry, io *warmCallIO) error {
+	// MEASURE-KEEPWARM-REAL-IMAGE-114-1203: the copy-in leg is timed as ONE
+	// wall-clock span (helper create + archive read + archive write) and reported
+	// through the bench hook. The body is unchanged; a nil hook costs one
+	// time.Now() and one nil check.
+	legStart := time.Now()
+	err := warmStageInputsLeg(e, ctx, ent, io)
+	e.reportWarmIOTiming("copy_in", time.Since(legStart))
+	return err
+}
+
+func warmStageInputsLeg(e *Executor, ctx context.Context, ent *warmEntry, io *warmCallIO) error {
 	id, done, err := e.warmVolumeHelper(ctx, io.taskVolume, io.helperImage, false)
 	if err != nil {
 		return err
@@ -103,6 +122,15 @@ func (e *Executor) warmStageInputs(ctx context.Context, ent *warmEntry, io *warm
 // volume so Run()'s result-JSON read, output scan and upload see the same bytes
 // a cold container would have left there.
 func (e *Executor) warmCollectOutputs(ctx context.Context, ent *warmEntry, io *warmCallIO) error {
+	// MEASURE-KEEPWARM-REAL-IMAGE-114-1203: same one-span timing for the copy-out
+	// leg; body unchanged.
+	legStart := time.Now()
+	err := warmCollectOutputsLeg(e, ctx, ent, io)
+	e.reportWarmIOTiming("copy_out", time.Since(legStart))
+	return err
+}
+
+func warmCollectOutputsLeg(e *Executor, ctx context.Context, ent *warmEntry, io *warmCallIO) error {
 	rc, _, err := e.docker.CopyFromContainer(ctx, ent.containerID, warmOutputArchiveSrc)
 	if err != nil {
 		return fmt.Errorf("read warm outputs: %w", err)
@@ -118,6 +146,13 @@ func (e *Executor) warmCollectOutputs(ctx context.Context, ent *warmEntry, io *w
 		return fmt.Errorf("write warm outputs to task volume: %w", err)
 	}
 	return nil
+}
+
+// reportWarmIOTiming hands one leg's elapsed time to the bench hook. nil hook =
+// production: nothing happens.
+func (e *Executor) reportWarmIOTiming(leg string, elapsed time.Duration) {
+	if e.warmIOTimingHook == nil { return }
+	e.warmIOTimingHook(leg, elapsed)
 }
 
 // warmTaskEligible is Run()'s ONE warm gate: tunable on, a warm_policy, a keyed

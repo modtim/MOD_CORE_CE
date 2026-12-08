@@ -503,7 +503,8 @@ async def _call_stack_core(*, db: Session, user: models.User, stack_id: int,
         from services import stack_call_grants as _grants
         try:
             _grants.check_call(db, user, _tstack, request=obo_request,
-                               run_id=run_id, source=source)
+                               run_id=run_id, source=source, service=service,
+                               method=method, path=norm)
         except HTTPException as exc:
             if exc.status_code == 403:
                 _audit(db, user, stack_id, service, method, norm, 403,

@@ -23,7 +23,9 @@ tenant pin (``get_owned_stack``) answers 404 first.
 """
 from __future__ import annotations
 
+import re
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import unquote
 
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
@@ -136,6 +138,169 @@ def _rows(db: Session, stack_id: int, tenant_id: int):
                     models.StackCallGrant.tenant_id == int(tenant_id)))
 
 
+# --- optional path-level limits (12-06.STACKCALL-PATH-GRANTS) -------------------
+# A grant may carry ``allowed_rules``: [{"service"?: str, "methods"?: [verb],
+# "path": pattern}]. No rules (NULL / []) = the whole target stack, exactly as
+# before. Patterns are matched on the NORMALIZED call path
+# (stack_call_shared._normalize_path): an exact path, ``{param}`` segments that
+# match exactly one segment, or a trailing ``/*`` that matches everything under
+# a prefix. Matching is case-sensitive on the path (upstream paths are), methods
+# are compared upper-cased, and a path that still hides an empty / '.' / '..' /
+# encoded-slash segment never matches any rule.
+
+HTTP_METHODS = ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
+MAX_RULES = 50
+MAX_RULE_FIELD_CHARS = 200
+_RULE_KEYS = {"service", "methods", "path"}
+_PARAM_SEG = re.compile(r"^\{[A-Za-z_][A-Za-z0-9_]*\}$")
+_SERVICE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
+
+
+def _bad(msg: str) -> HTTPException:
+    return HTTPException(status_code=422, detail=f"allowed_rules: {msg}")
+
+
+def validate_rules(rules: Any) -> Optional[List[Dict[str, Any]]]:
+    """Return the cleaned rule list (None for null/empty) or raise 422."""
+    if rules is None:
+        return None
+    if not isinstance(rules, list):
+        raise _bad("must be a list of rules")
+    if not rules:
+        return None
+    if len(rules) > MAX_RULES:
+        raise _bad(f"at most {MAX_RULES} rules per grant")
+    out: List[Dict[str, Any]] = []
+    for i, r in enumerate(rules):
+        where = f"rule {i + 1}"
+        if not isinstance(r, dict):
+            raise _bad(f"{where} must be an object with a path (and optional service, methods)")
+        extra = set(r) - _RULE_KEYS
+        if extra:
+            raise _bad(f"{where} has unknown field(s): {', '.join(sorted(map(str, extra)))}")
+        path = r.get("path")
+        if not isinstance(path, str) or not path.strip():
+            raise _bad(f"{where} needs a non-empty path")
+        path = path.strip()
+        if len(path) > MAX_RULE_FIELD_CHARS:
+            raise _bad(f"{where} path is longer than {MAX_RULE_FIELD_CHARS} characters")
+        if not path.startswith("/"):
+            raise _bad(f"{where} path must start with '/'")
+        segs = path.split("/")[1:]
+        for j, seg in enumerate(segs):
+            last = j == len(segs) - 1
+            if seg in ("..", "."):
+                raise _bad(f"{where} path must not contain a '{seg}' segment")
+            if seg == "" and not (last and j > 0):
+                if path != "/":
+                    raise _bad(f"{where} path must not contain empty segments")
+            if "*" in seg and not (seg == "*" and last):
+                raise _bad(f"{where} path may only use '*' as a trailing '/*'")
+            if ("{" in seg or "}" in seg) and not _PARAM_SEG.match(seg):
+                raise _bad(f"{where} path parameters must be a whole segment like {{repo}}")
+            if "%" in seg or "\\" in seg or "\x00" in seg or "@" in seg:
+                raise _bad(f"{where} path contains a character that is not allowed")
+        clean: Dict[str, Any] = {"path": path}
+        svc = r.get("service")
+        if svc is not None:
+            if (not isinstance(svc, str) or not _SERVICE_RE.match(svc)
+                    or len(svc) > MAX_RULE_FIELD_CHARS):
+                raise _bad(f"{where} service must be a compose service name")
+            clean["service"] = svc
+        methods = r.get("methods")
+        if methods is not None:
+            if not isinstance(methods, list):
+                raise _bad(f"{where} methods must be a list of HTTP verbs")
+            ms: List[str] = []
+            for m in methods:
+                mu = m.strip().upper() if isinstance(m, str) else ""
+                if mu not in HTTP_METHODS:
+                    raise _bad(f"{where} method {m!r} is not one of {', '.join(HTTP_METHODS)}")
+                if mu not in ms:
+                    ms.append(mu)
+            if ms:  # an empty list means any method, same as omitted
+                clean["methods"] = ms
+        out.append(clean)
+    return out
+
+
+def _path_segments(path: str) -> Optional[List[str]]:
+    """Segments of a normalized call path, or None when the path hides an
+    empty / '.' / '..' / encoded-slash segment (never matches a rule)."""
+    if not isinstance(path, str) or not path.startswith("/"):
+        return None
+    body = path[1:]
+    if body.endswith("/"):
+        body = body[:-1]  # '/v1/repos/' is the same resource as '/v1/repos'
+    if body == "":
+        return []
+    segs = body.split("/")
+    for seg in segs:
+        dec = unquote(unquote(seg))
+        if dec in ("", ".", "..") or "/" in dec or "\\" in dec or "\x00" in dec:
+            return None
+    return segs
+
+
+def path_matches(pattern: str, path: str) -> bool:
+    psegs = _path_segments(path)
+    if psegs is None or not isinstance(pattern, str) or not pattern.startswith("/"):
+        return False
+    pat = pattern[1:]
+    if pat.endswith("/") and pat != "":
+        pat = pat[:-1]
+    tsegs = pat.split("/") if pat else []
+    prefix = bool(tsegs) and tsegs[-1] == "*"
+    if prefix:
+        tsegs = tsegs[:-1]
+        if len(psegs) < len(tsegs) + (1 if tsegs else 0):
+            return False
+        psegs = psegs[:len(tsegs)]
+    elif len(psegs) != len(tsegs):
+        return False
+    for t, p in zip(tsegs, psegs):
+        if _PARAM_SEG.match(t):
+            continue
+        if t != p:
+            return False
+    return True
+
+
+def rule_allows(rule: Dict[str, Any], service: Optional[str],
+                method: Optional[str], path: str) -> bool:
+    if not isinstance(rule, dict):
+        return False
+    rs = rule.get("service")
+    if rs and rs != service:
+        return False
+    ms = rule.get("methods")
+    if ms and (method or "").upper() not in [str(m).upper() for m in ms]:
+        return False
+    return path_matches(rule.get("path") or "", path)
+
+
+def grants_allow(rows: List[Any], service: Optional[str], method: Optional[str],
+                 path: Optional[str]) -> bool:
+    """True when ANY grant row allows the call; a rule-less row allows all."""
+    for g in rows:
+        rules = getattr(g, "allowed_rules", None)
+        if not rules:
+            return True
+        if path is None:
+            continue
+        if any(rule_allows(r, service, method, path) for r in rules):
+            return True
+    return False
+
+
+def _caller_rows(db: Session, stack, kind: str, caller_id: int) -> List[Any]:
+    q = _rows(db, stack.id, stack.tenant_id)
+    if kind == "member_keys":
+        return q.filter(models.StackCallGrant.caller_kind == "member_keys").all()
+    return q.filter(models.StackCallGrant.caller_kind == kind,
+                    models.StackCallGrant.caller_id == int(caller_id)).all()
+
+
 def has_grant(db: Session, stack, kind: str, caller_id: int) -> bool:
     q = _rows(db, stack.id, stack.tenant_id)
     if kind == "member_keys":
@@ -152,16 +317,59 @@ def _how_to_grant(stack_id: int, kind: str, caller_id: int) -> str:
             f"stacks.call_grants_enforce to observe.")
 
 
+def _app_targets_stack(db: Session, app_id: int, stack) -> bool:
+    """True when ``app_id`` is a same-tenant App whose target is exactly ``stack``."""
+    try:
+        app = db.query(models.App).filter(models.App.id == int(app_id)).first()
+    except Exception:  # noqa: BLE001 - never widen access on a lookup error
+        return False
+    return bool(app is not None
+                and getattr(app, "target_kind", None) == "stack-service"
+                and getattr(app, "stack_id", None) is not None
+                and int(app.stack_id) == int(stack.id)
+                and int(getattr(app, "tenant_id", -1)) == int(stack.tenant_id))
+
+
 def check_call(db: Session, user: models.User, stack, request=None,
-               run_id: Optional[int] = None, source: Optional[str] = None) -> None:
+               run_id: Optional[int] = None, source: Optional[str] = None,
+               service: Optional[str] = None, method: Optional[str] = None,
+               path: Optional[str] = None) -> None:
     """Raise 403 when ``stack`` has no grant matching the caller and the
-    platform is in ``enforce`` mode; in ``observe`` mode log and allow."""
+    platform is in ``enforce`` mode; in ``observe`` mode log and allow.
+
+    ``service`` / ``method`` / ``path`` (the NORMALIZED call path) are used only
+    by grants that carry ``allowed_rules``; a rule-less grant allows the whole
+    stack as before. With several grants for the caller, ANY one allowing wins.
+    """
     kind, cid, label = resolve_caller(db, request, user, run_id=run_id)
     if kind == "stack" and int(cid) == int(stack.id):
         return  # a stack may always call itself
-    if has_grant(db, stack, kind, cid):
+    if kind == "app" and _app_targets_stack(db, int(cid), stack):
+        # An App's own target stack IS "itself": a stack that has an App resolves
+        # as that App (see resolve_caller), so without this its own calls, and an
+        # App key calling its own stack, would be refused in enforce mode.
         return
-    if enforce_mode(db) == "enforce":
+    rows = _caller_rows(db, stack, kind, cid)
+    if rows and grants_allow(rows, service, method, path):
+        return
+    mode = enforce_mode(db)
+    if rows:  # a grant exists but its path limits do not cover this call
+        what = f"{(method or 'GET').upper()} {path or '/'}" + (
+            f" on service {service}" if service else "")
+        if mode == "enforce":
+            raise HTTPException(
+                status_code=403,
+                detail=(f"{label} is not allowed to call {what} on stack "
+                        f"{int(stack.id)}: its grant is limited to specific paths "
+                        f"and this one is not listed. Widen the grant by adding "
+                        f"this path to allowed_rules with PUT "
+                        f"/v1/stacks/{int(stack.id)}/call-grants (stack owner or "
+                        f"admin), or turn the check off by setting "
+                        f"stacks.call_grants_enforce to observe."))
+        logger.warning("STACK CALL WOULD BE REFUSED: %s -> stack %s: %s not in the "
+                       "grant's allowed paths", label, int(stack.id), what)
+        return
+    if mode == "enforce":
         raise HTTPException(
             status_code=403,
             detail=(f"{label} is not allowed to call stack {int(stack.id)}: "
@@ -189,7 +397,9 @@ def check_endpoint(db: Session, user: models.User, stack, request=None,
     kind, cid, label = resolve_caller(db, request, user, run_id=run_id)
     if kind == "stack" and int(cid) == int(stack.id):
         return  # a stack always sees itself
-    if has_grant(db, stack, kind, cid):
+    # A path-limited grant does not reveal the stack's dial address: only a
+    # whole-stack (rule-less) grant does.
+    if any(not g.allowed_rules for g in _caller_rows(db, stack, kind, cid)):
         return
     if enforce_mode(db) == "enforce":
         raise HTTPException(
@@ -261,6 +471,7 @@ def grant_dict(g) -> Dict[str, Any]:
     return {"id": int(g.id), "stack_id": int(g.stack_id),
             "caller_kind": g.caller_kind, "caller_id": int(g.caller_id or 0),
             "created_by": g.created_by,
+            "allowed_rules": (getattr(g, "allowed_rules", None) or None),
             "created_at": g.created_at.isoformat() if g.created_at else None}
 
 
@@ -279,8 +490,19 @@ def _audit(db: Session, user: models.User, name: str, details: Dict[str, Any]) -
         logger.exception("stack_call_grants: audit write failed")
 
 
+_UNSET: Any = object()
+
+
 def add_grant(db: Session, stack, user: models.User, kind: str,
-              caller_id: Optional[int]) -> Dict[str, Any]:
+              caller_id: Optional[int], allowed_rules: Any = _UNSET,
+              replace: bool = False) -> Dict[str, Any]:
+    """Add (idempotent) a grant. ``allowed_rules`` (optional path limits, see
+    ``validate_rules``): omitted = whole stack / leave an existing grant alone.
+    On an EXISTING grant, ``replace=True`` (PUT) sets/replaces/clears its rules;
+    without it (POST) differing rules are refused with 409 so a plain add never
+    silently narrows or widens a grant."""
+    rules_given = allowed_rules is not _UNSET
+    rules = validate_rules(allowed_rules) if rules_given else None
     kind = (kind or "").strip().lower()
     if kind not in KINDS:
         raise HTTPException(status_code=422,
@@ -307,14 +529,30 @@ def add_grant(db: Session, stack, user: models.User, kind: str,
         models.StackCallGrant.caller_kind == kind,
         models.StackCallGrant.caller_id == cid).first()
     if existing is not None:
-        return grant_dict(existing)  # idempotent add
+        if not rules_given or (existing.allowed_rules or None) == rules:
+            return grant_dict(existing)  # idempotent add
+        if not replace:
+            raise HTTPException(
+                status_code=409,
+                detail=(f"A grant for this caller already exists with different "
+                        f"path limits. Change them with PUT "
+                        f"/v1/stacks/{int(stack.id)}/call-grants."))
+        existing.allowed_rules = rules
+        db.commit()
+        db.refresh(existing)
+        _audit(db, user, "stack_call_grant_updated",
+               {"stack_id": int(stack.id), "caller_kind": kind, "caller_id": cid,
+                "allowed_rules": rules})
+        return grant_dict(existing)
     g = models.StackCallGrant(tenant_id=stack.tenant_id, stack_id=stack.id,
-                              caller_kind=kind, caller_id=cid, created_by=user.id)
+                              caller_kind=kind, caller_id=cid, created_by=user.id,
+                              allowed_rules=rules)
     db.add(g)
     db.commit()
     db.refresh(g)
     _audit(db, user, "stack_call_grant_added",
-           {"stack_id": int(stack.id), "caller_kind": kind, "caller_id": cid})
+           {"stack_id": int(stack.id), "caller_kind": kind, "caller_id": cid,
+            "allowed_rules": rules})
     return grant_dict(g)
 
 

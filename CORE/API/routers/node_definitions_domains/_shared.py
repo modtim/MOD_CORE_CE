@@ -2705,6 +2705,17 @@ class WizardLLMStatusResponse(PydanticBaseModel):
     size_bytes: int = 0
     expires_at: Optional[str] = None
     detail: str = ""
+    # WIZARD-PREFLIGHT-NO-MODEL (1.1.4): additive, derived server-side from the
+    # fields above with NO model call, so the wizard UI can STOP a user before
+    # they type anything instead of failing 100% of the time at the end.
+    #   state: ready | warming | not_configured | unreachable
+    #   ready: False only when a build would certainly fail (not_configured,
+    #          unreachable); warming is ready=True (a cold load still works).
+    ready: bool = True
+    state: str = "ready"
+    reason: str = ""
+    settings_route: str = ""
+    actions: List[Dict[str, str]] = []
 
 
 

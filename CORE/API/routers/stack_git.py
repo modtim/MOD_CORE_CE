@@ -1145,7 +1145,8 @@ def _merge_audit(db, *, stack_id, tenant_id, alias, upstream, result,
                  deny_reason=None, pr_number=None, head_sha=None,
                  source=None, row_id=None, update=False,
                  source_branch=None, into_branch=None,
-                 requester=None) -> bool:
+                 requester=None, upstream_status=None,
+                 upstream_message=None) -> bool:
     """ONE stack_git_merge row per merge attempt (C11 details). Written with
     result allowed BEFORE the first Gitea call (fail closed: a failed write
     refuses 503 git_audit_unavailable and NOTHING is called); updated best
@@ -1153,17 +1154,37 @@ def _merge_audit(db, *, stack_id, tenant_id, alias, upstream, result,
     ``update=True`` patches the SAME row (r5-lock-ok: the merge route's own
     audit helper, same pattern as _audit_git_close)."""
     if update:
+        final_details = {
+            "stack_id": stack_id, "alias": alias, "repo": upstream,
+            "source": source_branch, "into": into_branch,
+            "pr_number": pr_number, "head_sha": head_sha,
+            "result": result, "deny_reason": deny_reason,
+            "requester": requester,
+            # sanitised upstream text (services.stack_git_merge,
+            # <= 200 chars, no secret/URL); absent when not set
+            **({"upstream_status": upstream_status,
+                "upstream_message": upstream_message}
+               if upstream_message else {})}
         try:
             res = (db.query(models.AuditEvent)  # r5-lock-ok: merge route audit update
                    .filter(models.AuditEvent.id == int(row_id))
-                   .update({"details": {
-                       "stack_id": stack_id, "alias": alias, "repo": upstream,
-                       "source": source_branch, "into": into_branch,
-                       "pr_number": pr_number, "head_sha": head_sha,
-                       "result": result, "deny_reason": deny_reason,
-                       "requester": requester}}))
+                   .update({"details": final_details}))
             db.commit()
             return getattr(res, "rowcount", 1) >= 1
+        except Exception:  # noqa: BLE001 — best effort only
+            db.rollback()
+        # FIX-BROKER-MERGE-RETRY-ON-CHECKING-114: on a migrated database
+        # the audit table is APPEND-ONLY (trigger audit_append_only_guard,
+        # migration 20261003c: UPDATE raises feature_not_supported), so the
+        # UPDATE above can never land there. Fall back to a NEW row that
+        # carries the final outcome and points at the allowed row.
+        try:
+            db.add(models.AuditEvent(  # r5-lock-ok: merge route final row
+                tenant_id=tenant_id, user_id=None,
+                event_name=_git_merge.MERGE_RESULT_EVENT,
+                details={**final_details, "allowed_row_id": int(row_id)}))
+            db.commit()
+            return True
         except Exception:  # noqa: BLE001 — best effort only
             db.rollback()
             return False
@@ -1308,7 +1329,11 @@ async def stack_git_merge(
                             pr_number=(payload_ or {}).get("pr_number"),
                             head_sha=(payload_ or {}).get("head_sha"),
                             source_branch=body.source, into_branch=body.into,
-                            requester=req, row_id=row_id, update=True):
+                            requester=req, row_id=row_id, update=True,
+                            upstream_status=(payload_ or {}).get(
+                                "upstream_status"),
+                            upstream_message=(payload_ or {}).get(
+                                "upstream_message")):
                 return True
     try:
         status, code, reason, payload = await _git_merge.run_merge(

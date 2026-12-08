@@ -998,6 +998,18 @@ class App(SoftDeleteMixin, Base):
     # "allowed_groups": [str], "public_paths": [str]}. NULL = defaults
     # (public app, no forward_auth rendered). Migration 20261002_app_forward_auth.
     forward_auth_config = Column(JSONB, nullable=True)
+    # 12-03.APPS-MULTI-SERVICE-ROUTES (1.1.4) — one App may serve several
+    # stack services by path prefix. Shape (JSONB array, order-independent;
+    # prefixes are matched longest-first in code, never by array order):
+    #   [{"path_prefix": "/", "service": "web", "port": 3000},
+    #    {"path_prefix": "/api", "service": "api", "port": 8000}]
+    # NULL (or an empty list) means "use stack_service/stack_port as the single
+    # '/' route", so no existing row needs rewriting to keep working. Exactly
+    # one route with path_prefix '/' is required for a stack-service app that
+    # carries a routes list (services/app_routes.py validates it).
+    # Migration 20261204a_app_routes.py (additive; backfills the single '/'
+    # route for existing stack-service rows).
+    routes = Column(JSONB, nullable=True)
     created_by_user_id = Column(ForeignKey("users.id"), nullable=True)
     created_at = Column(DateTime(timezone=True), server_default=func.now(), nullable=False)
 
@@ -17805,6 +17817,12 @@ class StackCallGrant(Base):
     created_by = Column(Integer, nullable=True)
     created_at = Column(DateTime(timezone=True), nullable=False,
                         server_default=func.now())
+    # 12-06.STACKCALL-PATH-GRANTS [V:1.1.4]: optional path-level limits. NULL /
+    # empty = the whole target stack (the original behaviour). Otherwise a list
+    # of {"service"?: str, "methods"?: [HTTP verb], "path": pattern} rules; the
+    # call is allowed when ANY rule matches. Migration
+    # ``migrations/20261206a_stack_call_grants_allowed_rules.py``.
+    allowed_rules = Column(JSONB, nullable=True)
 
     __table_args__ = (
         UniqueConstraint("stack_id", "caller_kind", "caller_id",

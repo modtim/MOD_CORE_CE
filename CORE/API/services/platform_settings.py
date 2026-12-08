@@ -2135,6 +2135,49 @@ register(
                 "(24). Delivered via the heartbeat response's "
                 "`tunables` map — no worker restart.",
 )
+
+
+def _validate_cleanup_anon_volume_age_hours(value: int) -> None:
+    if not 1 <= value <= 720:
+        raise ValueError(
+            f"worker.cleanup_anon_volume_age_hours must be 1-720, got {value!r}"
+        )
+
+
+def _validate_cleanup_anon_volume_max_per_run(value: int) -> None:
+    if not 1 <= value <= 500:
+        raise ValueError(
+            f"worker.cleanup_anon_volume_max_per_run must be 1-500, got {value!r}"
+        )
+
+
+register(
+    "worker.cleanup_anon_volume_age_hours",
+    int,
+    24,
+    validator=_validate_cleanup_anon_volume_age_hours,
+    restart_required=False,
+    group="worker",
+    description="An anonymous Docker volume (64-hex name, no container "
+                "references it, not compose/stack/keep labelled) must be "
+                "older than this many hours before the worker's "
+                "self-cleanup will list it (report mode) or remove it "
+                "(reclaim mode). Matches the worker's built-in default "
+                "(24). Delivered via the heartbeat `tunables` map.",
+)
+register(
+    "worker.cleanup_anon_volume_max_per_run",
+    int,
+    20,
+    validator=_validate_cleanup_anon_volume_max_per_run,
+    restart_required=False,
+    group="worker",
+    description="Most anonymous dangling volumes the worker's "
+                "self-cleanup removes in one pass (reclaim mode only), "
+                "so a pass stays short; the rest go on the next tick. "
+                "Matches the worker's built-in default (20). Delivered "
+                "via the heartbeat `tunables` map.",
+)
 # GF.C0b.9 — model-cache GC interlock. Registered here so the key is a
 # first-class, admin-visible platform setting; the DELIVERED value is
 # derived, not operator-entered (see worker_management.py:
@@ -7986,6 +8029,133 @@ register(
 
 
 # ---------------------------------------------------------------------------
+# 12-02.MESH-ANCHORS-S (anchor-as-data, DESIGN-MESH-DUAL-ANCHOR-UNDER-MOD-113)
+# — the cloud anchor becomes DATA, not a hand constant. Today the cloud anchor's
+# login URL (example.com) and its DERP region (900 / derp.example
+# .com / <anchor IP> / :443) are baked into `services/derp_map.py` env defaults,
+# `routers/worker_management._anchor_login_server`'s cloud branch and
+# `CORE/startup/headscale-derp.yaml`. ONE record per anchor renders all of them,
+# so a SECOND anchor is added by data (the M slice ships the unit, the L slice
+# lists it). The DEFAULT record carries TODAY'S values, so every existing install
+# renders BYTE-IDENTICALLY (proved by tests/test_mesh_anchor_as_data_114.py).
+# ce_hidden: the whole mesh subsystem is paid-only (manifest denies
+# `CORE/API/**/mesh_*.py` :1814/:1828/:1978 and headscale_client.py :1967), so a
+# CE row would be inert (the SWEEP-07 settings-registry class).
+# ---------------------------------------------------------------------------
+
+
+def _validate_mesh_anchors(value: list) -> None:
+    """ONE record per anchor. Field allowlist only (a record NEVER carries a
+    secret: no key/token/authkey field is accepted, and the login URL is an
+    https URL, never a URL with a query/fragment that could smuggle a token).
+    Region ids stay in the private/custom range (900+; Tailscale's own relays are
+    low integers, 999 is the headscale embedded default)."""
+    if not isinstance(value, list):
+        raise ValueError(f"mesh.anchors must be a list of records, got {value!r}")
+    seen = set()
+    for i, rec in enumerate(value):
+        if not isinstance(rec, dict):
+            raise ValueError(f"mesh.anchors[{i}] must be an object, got {rec!r}")
+        extra = sorted(k for k in rec if k not in _MESH_ANCHOR_FIELDS)
+        if extra:
+            raise ValueError(
+                f"mesh.anchors[{i}] has unknown/secret-bearing field(s) "
+                f"{extra}; allowed: {sorted(_MESH_ANCHOR_FIELDS)}")
+        name = str(rec.get("name") or "").strip()
+        if not name:
+            raise ValueError(f"mesh.anchors[{i}].name must be non-empty")
+        role = str(rec.get("role") or "").strip().lower()
+        if role not in ("cloud", "site"):
+            raise ValueError(
+                f"mesh.anchors[{i}].role must be 'cloud' or 'site', got {rec.get('role')!r}")
+        if (role, name) in seen:
+            raise ValueError(f"mesh.anchors[{i}] duplicates the anchor "
+                             f"{role}/{name} (roles+names must be unique)")
+        seen.add((role, name))
+        url = str(rec.get("login_url") or "").strip()
+        if url:
+            if not url.startswith("https://") or "://" in url[8:]:
+                raise ValueError(
+                    f"mesh.anchors[{i}].login_url must be a single https:// URL "
+                    f"(no query/fragment/userinfo), got {url!r}")
+            if any(c in url for c in ("?", "#", "@", " ")):
+                raise ValueError(
+                    f"mesh.anchors[{i}].login_url must carry no query, fragment, "
+                    f"userinfo or whitespace (never a token in a URL), got {url!r}")
+        region = rec.get("derp_region")
+        if region not in (None, ""):
+            if isinstance(region, bool) or not isinstance(region, int) or region < 900:
+                raise ValueError(
+                    f"mesh.anchors[{i}].derp_region must be an integer >= 900 "
+                    f"(private/custom range), got {region!r}")
+        port = rec.get("derp_port")
+        if port not in (None, ""):
+            if isinstance(port, bool) or not isinstance(port, int) or not (1 <= port <= 65535):
+                raise ValueError(
+                    f"mesh.anchors[{i}].derp_port must be an integer 1-65535, got {port!r}")
+
+
+_MESH_ANCHOR_FIELDS = frozenset({
+    "name", "role", "login_url", "derp_region", "derp_region_code",
+    "derp_region_name", "derp_host", "derp_ipv4", "derp_port", "derp_stun_port",
+})
+
+
+register(
+    "mesh.anchors",
+    list,
+    [{"name": "cloud", "role": "cloud", "login_url": "",
+      "derp_region": 900, "derp_region_code": "modtech",
+      "derp_region_name": "MOD Labs",
+      "derp_host": "example.com",
+      "derp_ipv4": "203.0.113.85",
+      "derp_port": 443, "derp_stun_port": 3478}],
+    ce_hidden=True,
+    group="mesh",
+    validator=_validate_mesh_anchors,
+    description="12-02.MESH-ANCHORS-S (anchor-as-data) — ONE record per mesh "
+                "anchor (name, role cloud|site, login_url, derp_region, derp_host, "
+                "derp_ipv4, derp_port, derp_stun_port, derp_region_code, "
+                "derp_region_name). Rendered by services.derp_map."
+                "cloud_anchor_record()/mod_derp_region() and by "
+                "routers.worker_management._anchor_login_server's cloud branch, "
+                "so a SECOND anchor is added by DATA (no new code path). The "
+                "default record is TODAY'S cloud anchor (DERP region 900 = "
+                "CORE/startup/headscale-derp.yaml); login_url stays EMPTY in the "
+                "default so the existing MOD_HOSTED/MOD_CLOUD/MOD_TAILNET "
+                "login-server env chain remains the source of the address and "
+                "single-anchor installs keep minting exactly one key. A record "
+                "NEVER carries a secret (field allowlist, https-only login_url).",
+)
+register(
+    "mesh.cloud_anchor_url",
+    str,
+    "",
+    ce_hidden=True,
+    group="mesh",
+    description="12-02.MESH-ANCHORS-S — per-install override of the cloud anchor "
+                "record's login_url (the tracker line's named key). Empty = the "
+                "existing env chain (MOD_HOSTED_LOGIN_SERVER > MOD_CLOUD_LOGIN_"
+                "SERVER > MOD_TAILNET_LOGIN_SERVER) stays in charge, so today's "
+                "installs are byte-identical. Set it to dial a MOD-owned cloud "
+                "anchor unit (the M slice) instead of headwind; flip ONE install "
+                "at a time.",
+)
+register(
+    "mesh.cloud_anchor_derp_ipv4",
+    str,
+    "",
+    ce_hidden=True,
+    group="mesh",
+    description="12-02.MESH-ANCHORS-S — per-install override of the cloud anchor "
+                "record's derp_ipv4 (the tracker line's named key). Empty = the "
+                "record/MOD_DERP_IPV4 default (203.0.113.85) applies. A DERP node "
+                "is dialled by its IPv4, so a MOD-owned anchor unit renders ITS "
+                "own IP here instead of the static headscale-derp.yaml:28 value.",
+)
+
+
+# ---------------------------------------------------------------------------
 # GSEC FX.56 p1 (owner decision Q39=A) — credential lifetime defaults.
 #
 # Every new credential (user API keys, service-account keys, app keys)
@@ -9405,8 +9575,8 @@ def _validate_host_ports_mode(v: Any) -> None:
 # Mode switch for the host-port refusal above. DEFAULT observe: on the
 # embedded worker (every CE install) MOD reaches an exposed stack service only
 # through its published host port, so refusing would break stack-call and App
-# routes. Flip to enforce only after a MOD-internal dial path exists
-# (tracker 12-01.MOD-ONLY-INGRESS-INTERNAL-DIAL).
+# routes. Flip to enforce only after MOD can reach stack services without a
+# published host port.
 register(
     "stacks.host_ports_enforce",
     str,

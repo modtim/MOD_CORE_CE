@@ -47,7 +47,10 @@ set -eu
 # EXACTLY create+read on that ONE path, mirroring the embedded-worker line above it.
 # DONE installs must re-apply: the roll runbook upgraded 6 -> 7 via the break-glass
 # pair, the same branches now take 7 -> 8.
-POLICY_VERSION=8
+# 8 -> 9 (1.1.4 SIGN-CE): core-api gains create/update/read on secret/data/release-signer/*
+# (+ metadata read/list) so the per-install worker update-signing key self-provisions.
+# DONE installs re-write the policies through the existing 8 -> 9 upgrade branches.
+POLICY_VERSION=9
 
 STATE_DIR="/state"
 UNSEAL_KEY_PATH="$STATE_DIR/unseal_key"
@@ -284,6 +287,18 @@ path "secret/metadata/platform/ai-config/*" { capabilities = ["read", "list"] }
 # are NOT a defect (slots created on first successful PUT) — untouched.
 path "secret/data/platform/ai-config"    { capabilities = ["read"] }
 path "secret/metadata/platform/ai-config" { capabilities = ["read", "list"] }
+# 1.1.4 SIGN-CE (owner Tim 12-04): per-install worker update signing. The API's
+# startup ensure_release_key() (services/release_key_bootstrap.py) creates this
+# install's own ECDSA P-256 pair at secret/release-signer/cosign (private) and
+# secret/release-signer/pub (public copy, create-only). The embedded worker
+# (mod-worker-embedded, same core-api AppRole) reads the private half to sign the
+# worker binary; /v1/release/pubkey and the heartbeat serve the public half.
+# create+update+read only, no delete/patch, nothing outside release-signer/*.
+# Remote workers have no Vault identity in CE, so the private key never leaves
+# the manager. The legacy path secret/release/cosign is NOT granted (fresh CE
+# installs never had it).
+path "secret/data/release-signer/*"     { capabilities = ["create", "update", "read"] }
+path "secret/metadata/release-signer/*" { capabilities = ["read", "list"] }
 # Denied families stay ungranted (see the manifest deny list).
 # (platform/ai-config/* moved from denied to granted above — owner decision: AI
 # config / BYO LLM ships in CE.)

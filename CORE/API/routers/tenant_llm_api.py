@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, RootModel
 from sqlalchemy.orm import Session
@@ -57,6 +57,20 @@ def _recording_attrs(request: Request, principal) -> Tuple[Optional[int], Option
     return key_id, rid
 
 
+def _role_route(db: Session, tenant_id: int, request: Request,
+                body: Dict[str, Any]) -> Dict[str, Any]:
+    """CAP-9 (PAID hook): `model` naming one of the tenant's capacity roles
+    (or an `X-MOD-Role` header) is rewritten to a replica's served model name.
+    Import-guarded: the module is absent in CE and with no roles configured
+    the body comes back untouched."""
+    try:
+        from services import capacity_routing
+    except ImportError:
+        return body
+    return capacity_routing.route_body(
+        db, tenant_id, body, request.headers.get("x-mod-role"))
+
+
 def _caller_app_id(principal) -> Optional[int]:
     """F-6: the app id bound to the caller's API key (app keys only)."""
     if isinstance(principal, dict):
@@ -66,6 +80,37 @@ def _caller_app_id(principal) -> Optional[int]:
         return get_app_id()
     except Exception:  # noqa: BLE001 — attribution must never break the call
         return None
+
+
+def _extra_reply_headers(db: Session, tenant_id: int, model: Any) -> Dict[str, str]:
+    """Optional reply headers from the capacity-pools layer (paid); {} on CE."""
+    from utils.paid_import import optional_paid
+    cap = optional_paid("services.capacity_llm_layer")
+    return cap.reply_headers(db, tenant_id, model) if cap is not None else {}
+
+
+def _alias_body(db: Session, tenant_id: int, body: dict) -> dict:
+    """CAP-13 (paid, optional): resolve a tenant model alias ONCE, up front, so
+    the X-MOD-Model-Version header (CAP-5) and the call itself use the same
+    served target (one canary draw per request). Unchanged on CE / no alias."""
+    from utils.paid_import import optional_paid
+    mod = optional_paid("services.model_aliases")
+    if mod is None or not body.get("model"):
+        return body
+    return mod.rewrite_body(db, tenant_id, body)[1]
+
+
+def _apply_hints(db: Session, tenant_id: int, request: Request, body: dict,
+                 endpoint: str, request_id, api_key_id) -> dict:
+    """Optional X-MOD-Role / X-MOD-Priority hints (capacity-pools, paid layer);
+    `body` unchanged on CE."""
+    from utils.paid_import import optional_paid
+    cap = optional_paid("services.capacity_llm_layer")
+    if cap is None:
+        return body
+    return cap.apply_request_hints(db, tenant_id, request, body,
+                                   endpoint=endpoint, request_id=request_id,
+                                   api_key_id=api_key_id)
 
 
 def _llm_caller(principal: Union[Dict[str, Any], models.User], db: Session) -> Tuple[int, Optional[int]]:
@@ -263,6 +308,11 @@ class ModelOut(BaseModel):
     status: Literal["running", "sleeping", "waking", "stopped"] = "stopped"
     keep_running: bool = False
 
+    class Config:
+        # Optional extra descriptive fields (added by an optional layer) pass
+        # through; with none present the entry is exactly the fields above.
+        extra = "allow"
+
 
 class ModelListOut(BaseModel):
     object: str = "list"
@@ -289,6 +339,7 @@ def list_models(
 def chat_completions(
     payload: ChatCompletionRequest,
     request: Request,
+    response: Response,
     db: Session = Depends(get_db),
     principal = Depends(node_or_service_principal),
 ):
@@ -305,10 +356,14 @@ def chat_completions(
     # OpenAI compatibility means we don't drop anything the client sent.
     body = payload.model_dump(exclude_none=True)
     tenant_id, user_id = _llm_caller(principal, db)
+    body = _role_route(db, tenant_id, request, body)
     tenant = tenant_llm_api.get_tenant(db, tenant_id)
     # BUILD-LLM-CHAT-RECORDING-113: the recording attribution, resolved once
     # per call from what auth already recorded (never from the body/headers).
     _api_key_id, _request_id = _recording_attrs(request, principal)
+    body = _apply_hints(db, tenant_id, request, body, "chat",
+                        _request_id, _api_key_id)
+    body = _alias_body(db, tenant_id, body)
 
     if payload.stream:
         gen = tenant_llm_api.chat_completion_stream(
@@ -328,8 +383,10 @@ def chat_completions(
             gen,
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache",
-                     "X-Accel-Buffering": "no"},
+                     "X-Accel-Buffering": "no",
+                     **_extra_reply_headers(db, tenant_id, body.get("model"))},
         )
+    response.headers.update(_extra_reply_headers(db, tenant_id, body.get("model")))
     return tenant_llm_api.chat_completion(
         db,
         tenant_id=tenant_id,
@@ -346,6 +403,7 @@ def chat_completions(
 def create_embeddings(
     payload: EmbeddingRequest,
     request: Request,
+    response: Response,
     db: Session = Depends(get_db),
     principal = Depends(node_or_service_principal),
 ):
@@ -355,7 +413,12 @@ def create_embeddings(
     from services import tenant_llm_api
     body = payload.model_dump(exclude_none=True)
     tenant_id, user_id = _llm_caller(principal, db)
+    body = _role_route(db, tenant_id, request, body)
     tenant = tenant_llm_api.get_tenant(db, tenant_id)
+    _kid, _rid = _recording_attrs(request, principal)
+    body = _apply_hints(db, tenant_id, request, body, "embeddings", _rid, _kid)
+    body = _alias_body(db, tenant_id, body)
+    response.headers.update(_extra_reply_headers(db, tenant_id, body.get("model")))
     return tenant_llm_api.embeddings(
         db,
         tenant_id=tenant_id,
@@ -370,6 +433,8 @@ def create_embeddings(
              response_model_exclude_none=True)
 def create_rerank(
     payload: RerankRequest,
+    response: Response,
+    request: Request,
     db: Session = Depends(get_db),
     principal = Depends(node_or_service_principal),
 ):
@@ -380,7 +445,10 @@ def create_rerank(
     from services import tenant_llm_api
     body = payload.model_dump(exclude_none=True)
     tenant_id, user_id = _llm_caller(principal, db)
+    body = _role_route(db, tenant_id, request, body)
     tenant = tenant_llm_api.get_tenant(db, tenant_id)
+    body = _alias_body(db, tenant_id, body)
+    response.headers.update(_extra_reply_headers(db, tenant_id, body.get("model")))
     return tenant_llm_api.rerank(
         db,
         tenant_id=tenant_id,
@@ -389,3 +457,13 @@ def create_rerank(
         tenant=tenant,
         body=body,
     )
+
+
+# CAP-12 [PAID]: certification + eval routes. The module is paid-only and
+# absent from the CE cut; importing it guarded means CE is byte-for-byte the
+# same behaviour (no such routes).
+try:
+    from routers import llm_certifications as _llm_certifications
+    router.include_router(_llm_certifications.router)
+except ImportError:
+    pass

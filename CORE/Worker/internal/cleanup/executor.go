@@ -332,20 +332,51 @@ func (x *Executor) reclaim(ctx context.Context, modelRoot string, rep *Report) {
 		x.log.Info("cleanup: model dir reclaimed", "path", d.Path, "gb", d.Size/(1<<30))
 	}
 
+	// Re-check right before removing: the daemon's dangling list is its own
+	// "no container (running OR stopped) references this" answer. A volume
+	// that was adopted since planning is skipped. nil (list failed) = skip
+	// every anonymous volume this pass; task volumes keep the old path (the
+	// daemon refuses an in-use volume anyway).
+	stillDangling := map[string]bool{}
+	relistOK := false
+	if lv, lerr := x.rt.ListVolumes(ctx); lerr == nil {
+		relistOK = true
+		for _, v := range lv {
+			if len(v.UsedBy) == 0 {
+				stillDangling[v.Name] = true
+			}
+		}
+	} else {
+		x.log.Warn("cleanup: volume re-check failed; skipping anonymous volumes this pass", "err", lerr)
+	}
+	anonDone := 0
 	for _, v := range rep.VolumeOrphans {
+		if isAnonVolumeName(v.Name) && !hasModLabel(v.Labels) {
+			if !relistOK || !stillDangling[v.Name] {
+				continue
+			}
+			if anonDone >= rep.AnonVolumeMaxPerRun {
+				continue // per-run cap: the rest go next tick
+			}
+			anonDone++
+		}
 		rm, cancel := context.WithTimeout(ctx, 30*time.Second)
 		err := x.rt.RemoveVolume(rm, v.Name)
-		// Volumes carry no size in the list API — counted, not measured.
 		cancel()
 		if err != nil {
 			x.log.Warn("cleanup: volume remove failed; keeping it", "volume", v.Name, "err", err)
 			noteFailure(res, "volumes", v.Name, err)
 			continue
 		}
-		note(res, "volumes", 0)
+		// Size is known only when the daemon reported it (system df).
+		note(res, "volumes", v.Size)
+		if v.Size > 0 {
+			res.ReclaimedBytes += v.Size
+			rep.ReclaimedBytes += v.Size
+		}
 		rep.ReclaimedCounts["volumes"]++
 		rep.ReclaimedVolumes = append(rep.ReclaimedVolumes, v.Name)
-		x.log.Info("cleanup: orphan volume reclaimed", "volume", v.Name)
+		x.log.Info("cleanup: orphan volume reclaimed", "volume", v.Name, "bytes", v.Size)
 	}
 
 	for _, n := range rep.NetworkOrphans {

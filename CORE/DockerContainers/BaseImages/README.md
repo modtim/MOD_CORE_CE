@@ -18,6 +18,11 @@ Image refs are public: `ghcr.io/modtim/base-<name>:<tag>`, anonymously
 pullable. The published list is `PUBLISHED_IMAGES` in this directory; the
 14 rows below match it one for one.
 
+Publish state through 1.1.3 (BASEFIX 1.1.4): the public base images are
+**linux/amd64 only** (even the rows marked `multi` in `PUBLISHED_IMAGES`) and
+**unsigned** (`publish_base_images.py --skip-signing`). Signing is optional in
+that script; a signed push needs `COSIGN_KEY`.
+
 | Dir                            | Image ref                                                            | Purpose                      |
 |--------------------------------|----------------------------------------------------------------------|------------------------------|
 | `python-3.11`                  | `ghcr.io/modtim/base-python:3.11`                   | Default Python workloads     |
@@ -34,6 +39,32 @@ pullable. The published list is `PUBLISHED_IMAGES` in this directory; the
 | `alpine-3.19`                  | `ghcr.io/modtim/base-alpine:3.19`                   | Minimal (shell scripts)      |
 | `distroless-python-3.11`       | `ghcr.io/modtim/base-distroless-python:3.11`        | Minimal Python (no apt)      |
 | `distroless-node-20`           | `ghcr.io/modtim/base-distroless-node:20`            | Minimal Node (no apt)        |
+
+## Publishing multi-arch base images
+
+`publish-multiarch.sh` builds `python-3.12` (and the other CPU-tier variants in
+`build-and-push.sh`) for `linux/amd64` + `linux/arm64` with buildx as ONE
+manifest-list index, verifies the amd64 image before pushing (git present,
+Python 3.12.x, uid 10001), and then signs the index BY DIGEST. Example:
+
+    ./publish-multiarch.sh --image python-3.12 --registry ghcr.io/modtim \
+        --namespace modtim --tag-suffix none --publish
+
+Dry-run is the default: it prints the buildx, verification, cosign, inspect
+and anonymous-pull commands and has zero side effects. Push requires
+`--publish`, and `--publish` without `COSIGN_KEY` exits 6 with the unsigned
+refusal ("nothing was pushed") - an unsigned base image is never published.
+`COSIGN_KEY` stays in the caller's environment, never on argv; the script
+never reads or echoes credentials. After the push it asserts both platforms
+are in the index via `docker buildx imagetools inspect` and does an anonymous
+pull check. `PLATFORMS` defaults to `linux/amd64,linux/arm64`.
+
+Honest state of earlier tags: images published before this script were
+**unsigned and amd64-only** (even those marked `multi` in `PUBLISHED_IMAGES`).
+There is nothing to re-sign retroactively; rollback is to re-tag the old
+amd64 digest, which is the previous published image. Tim owns the real ghcr
+publish of this CE base image; this script is not used to publish to ghcr
+from a lane.
 
 <!-- internal: private dev flow only (Harbor side); the CE copy of this section is rewritten by the scrub rules to the public registry. -->
 ## Nightly rebuild (Layer 4)

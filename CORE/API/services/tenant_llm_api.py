@@ -174,12 +174,13 @@ def _stack_served_models(stack) -> List[str]:
         return []
 
 
-def _stack_base_url(stack, db: Session) -> Optional[str]:
+def _stack_base_url(stack, db: Session,
+                    model: Optional[str] = None) -> Optional[str]:
     # 2400GX-ceLLM — the CE shim now resolves on BOTH editions: utils.tool_config
     # .stack_custom_base_url calls services.stack_model_endpoint directly.
     from utils.tool_config import stack_custom_base_url
     try:
-        return stack_custom_base_url(stack, db)
+        return stack_custom_base_url(stack, db, model=model)
     except Exception as e:  # noqa: BLE001
         logger.debug("base_url failed for stack %s: %s",
                      getattr(stack, "id", "?"), e)
@@ -217,6 +218,8 @@ def list_models(db: Session, tenant_id: int) -> List[Dict[str, Any]]:
     still listed so the app knows its own model names; the call itself 503s
     while the stack is not running)."""
     from crud.persistent_stacks_domain import list_stacks_by_tenant
+    from utils.paid_import import optional_paid
+    _cap = optional_paid("services.capacity_llm_layer")  # None on CE: no-op hook
     # Persistent Stacks CRUD is CE (GT.D5) — no PAID seam here.
     stacks = list_stacks_by_tenant(db, tenant_id)
     out: List[Dict[str, Any]] = []
@@ -233,7 +236,19 @@ def list_models(db: Session, tenant_id: int) -> List[Dict[str, Any]]:
             entry["stack_status"] = st.status
             entry["status"] = _model_status(st)
             entry["keep_running"] = bool(getattr(st, "keep_running", False))
+            if _cap is not None:
+                _cap.decorate_model_entry(entry, st, name)
     return out
+
+
+def _alias_rewrite(db: Session, tenant_id: int, body: dict):
+    """CAP-13 (PAID, optional): a tenant alias in `body["model"]` becomes the
+    served model it points at. No module (CE) / no alias = unchanged."""
+    try:
+        from services import model_aliases
+    except ImportError:
+        return body.get("model"), body
+    return model_aliases.rewrite_body(db, tenant_id, body)
 
 
 def _resolve_model(db: Session, tenant_id: int,
@@ -257,7 +272,7 @@ def _resolve_model(db: Session, tenant_id: int,
         # be dialed; report it as "model known, backend not up" (503 path).
         if st.status != "running":
             return None, model, available
-        base_url = _stack_base_url(st, db)
+        base_url = _stack_base_url(st, db, model=model)
         return base_url, model, available
     return None, model, available
 
@@ -720,6 +735,23 @@ def _wake_headers(db: Session, tenant_id: int, retry_after: str) -> Dict[str, st
 
 def _wake_or_503(db: Session, *, tenant_id: int,
                  user_id: Optional[int] = None, model: str) -> str:
+    """`_wake_or_503_base`, with the optional capacity-pools layer (paid) adding
+    X-MOD-State / ETA to a `model_waking` 503. Without that layer (CE) this is
+    the base function unchanged."""
+    from utils.paid_import import optional_paid
+    _cap = optional_paid("services.capacity_llm_layer")
+    if _cap is None:
+        return _wake_or_503_base(db, tenant_id=tenant_id, user_id=user_id,
+                                 model=model)
+    try:
+        return _wake_or_503_base(db, tenant_id=tenant_id, user_id=user_id,
+                                 model=model)
+    except HTTPException as exc:
+        raise _cap.enrich_waking(exc, db, tenant_id, model) from None
+
+
+def _wake_or_503_base(db: Session, *, tenant_id: int,
+                      user_id: Optional[int] = None, model: str) -> str:
     """Wake the tenant's stopped model stack and return a reachable base_url.
 
     Runs ONLY in the "model known but base_url is None" branch. Returns the
@@ -889,6 +921,7 @@ def _chat_completion_inner(db: Session, *, tenant_id: int, user_id: Optional[int
     if not model:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
                             detail="model is required.")
+    model, body = _alias_rewrite(db, tenant_id, body)  # CAP-13 (optional)
     base_url, _model_name, available = _resolve_model(db, tenant_id, model)
     if base_url is None and model not in available:
         raise HTTPException(
@@ -1010,6 +1043,7 @@ def _json_proxy_inner(db: Session, *, tenant_id: int, user_id: Optional[int],
     if not model:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
                             detail="model is required.")
+    model, body = _alias_rewrite(db, tenant_id, body)  # CAP-13 (optional)
     base_url, _model_name, available = _resolve_model(db, tenant_id, model)
     if base_url is None and model not in available:
         raise HTTPException(
@@ -1065,11 +1099,14 @@ def _json_proxy_inner(db: Session, *, tenant_id: int, user_id: Optional[int],
             db, resp, tenant_id=tenant_id, user_id=user_id, app_id=app_id,
             api_key_id=api_key_id, request_id=request_id, model=model,
             endpoint=endpoint, body=body, latency=latency)
-        if list_response and not isinstance(data, list):
-            raise HTTPException(
-                status.HTTP_502_BAD_GATEWAY,
-                detail=f"Model backend returned an unexpected response "
-                       f"shape for '{model}'.")
+        if list_response:
+            normalised = _rerank_list_or_none(data, body)
+            if normalised is None:
+                raise HTTPException(
+                    status.HTTP_502_BAD_GATEWAY,
+                    detail=f"Model backend returned an unexpected response "
+                           f"shape for '{model}'.")
+            data = normalised
         resp_bytes = int(resp.headers.get("content-length", 0) or 0)
         if not resp_bytes:
             resp_bytes = len(json.dumps(data).encode("utf-8")) if data else 0
@@ -1105,13 +1142,49 @@ def embeddings(db: Session, *, tenant_id: int, user_id: Optional[int],
                        api_key_id=api_key_id, request_id=request_id)
 
 
+def _rerank_list_or_none(data, body: dict):
+    """Normalise a `/rerank` answer to the TEI list the route serves, or None
+    (the caller turns None into a 502 with no upstream body echoed).
+
+    (a) A bare JSON list (TEI) is returned unchanged.
+    (b) A vLLM pooling/classifier object `{"results": [...]}` is flattened:
+    each item must carry an int `index` and a numeric `relevance_score`; its
+    other keys pass through as extras and upstream order is kept. `document`
+    (vLLM: `{"text": ...}`) becomes the text string only when the caller asked
+    `return_documents`, and is dropped otherwise."""
+    if isinstance(data, list):
+        return data
+    if not isinstance(data, dict) or not isinstance(data.get("results"), list):
+        return None
+    want_docs = bool(body.get("return_documents"))
+    out = []
+    for item in data["results"]:
+        if not isinstance(item, dict):
+            return None
+        idx, score = item.get("index"), item.get("relevance_score")
+        if not (isinstance(idx, int) and not isinstance(idx, bool)):
+            return None
+        if not (isinstance(score, (int, float)) and not isinstance(score, bool)):
+            return None
+        norm = {k: v for k, v in item.items() if k != "document"}
+        if want_docs and "document" in item:
+            doc = item["document"]
+            if isinstance(doc, dict):
+                doc = doc.get("text")
+            if isinstance(doc, str):
+                norm["document"] = doc
+        out.append(norm)
+    return out
+
+
 def rerank(db: Session, *, tenant_id: int, user_id: Optional[int],
            app_id: Optional[int], tenant, body: dict,
            api_key_id: Optional[int] = None,
            request_id: Optional[str] = None) -> list:
     """POST /v1/llm/rerank (LLM-RERANK-ROUTE): TEI-style `/rerank` against the
     tenant's own model stack. Same pipeline and limits as embeddings; the
-    backend's bare JSON list is returned unchanged.
+    backend's answer is normalised to the list shape (bare TEI list, or a vLLM
+    `{"results": [...]}` object; see `_rerank_list_or_none`).
 
     BUILD-LLM-CHAT-RECORDING-113: the query + documents are recorded (size-capped)
     with the ranked index/score list of the reply."""
@@ -1166,6 +1239,7 @@ def _chat_completion_stream_inner(db: Session, *, tenant_id: int,
     if not model:
         raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY,
                             detail="model is required.")
+    model, body = _alias_rewrite(db, tenant_id, body)  # CAP-13 (optional)
     base_url, _model_name, available = _resolve_model(db, tenant_id, model)
     if base_url is None and model not in available:
         raise HTTPException(

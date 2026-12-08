@@ -14,7 +14,11 @@ package selfupdate
 // (`cosign sign-blob --key`), so verification here and signing there are two
 // halves of one ceremony, and the worker never needs the private half.
 
-import _ "embed"
+import (
+    "crypto/x509"
+    "fmt"
+    _ "embed"
+)
 
 // ReleasePubKeyPEM is the release public key compiled into this build, read
 // from release_pub.pem at build time. The release pipeline overwrites that
@@ -40,6 +44,31 @@ func HasReleaseKey() bool {
     return containsPEMBlock(ReleasePubKeyPEM)
 }
 
+// TrustedKeys lists, in order, every key this build will accept an artefact
+// signature against: the locally pinned key (pin.go's PinStore, if one is
+// pinned) and then the key compiled into this binary (if HasReleaseKey()).
+//
+// WHY BOTH, AND WHY THE PIN COMES FIRST. The compiled key is the anchor the
+// binary was built with and can never be talked out of; the pin is the one
+// rotation the worker itself authorised, signed by the key that was pinned
+// before it (pin.go's Offer). A key that arrived over the download channel
+// WITHOUT that ceremony is not in this list, so it proves nothing no matter
+// what the channel says. An empty list is the fail-closed case: the caller
+// (fetch.VerifyDownloadedArtifactAny) refuses rather than "nothing to verify".
+// HasReleaseKey() itself is unchanged: it stays a cheap shape check on the
+// compiled key only, which is what its existing callers rely on.
+func TrustedKeys(pin PinStore) [][]byte {
+    keys := [][]byte{}
+    pinned, ok := pin.Load()
+    if ok {
+        keys = append(keys, []byte(pinned))
+    }
+    if HasReleaseKey() {
+        keys = append(keys, []byte(ReleasePubKeyPEM))
+    }
+    return keys
+}
+
 func containsPEMBlock(s string) bool {
     return containsSub(s, "-----BEGIN PUBLIC KEY-----")
 }
@@ -54,4 +83,15 @@ func containsSub(s, sub string) bool {
         }
     }
     return false
+}
+
+// parsePKIX validates that der is a valid PKIX SubjectPublicKeyInfo and
+// returns it unchanged. It accepts any public key type (ECDSA, RSA, Ed25519);
+// the caller decides whether to enforce a specific type.
+func parsePKIX(der []byte) ([]byte, error) {
+	_, err := x509.ParsePKIXPublicKey(der)
+	if err != nil {
+		return nil, fmt.Errorf("not a valid PKIX: %w", err)
+	}
+	return der, nil
 }

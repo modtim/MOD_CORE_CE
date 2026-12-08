@@ -56,6 +56,12 @@ logger = themed_logger(__name__, 'stacks')
 
 router = APIRouter(prefix="/stacks", tags=["Stack Call"])
 
+# ---------------------------------------------------------------------------
+# WS upgrade path: /{stack_id}/services/{service}/ws/{path:path}
+# (BUILD-WS-STACKCALL-W1-CORE-UPGRADE-PATH)
+# ---------------------------------------------------------------------------
+from services import stack_call_ws as _wss
+
 # Re-exported so existing tests that patch these names on the router still hit
 # the value the route reads (they are forwarded into the shared call below).
 MAX_BODY_BYTES = stack_call_shared.MAX_BODY_BYTES
@@ -280,3 +286,29 @@ async def stack_call(
     return StreamingResponse(_gen(), status_code=resp.status_code,
                              headers=out_headers,
                              background=BackgroundTask(_close))
+
+
+# BUILD-WS-STACKCALL-W1 — the WS upgrade route (reuses resolution/authz of the
+# shared core; no new network edge, same OBO token path).
+@router.websocket("/{stack_id}/services/{service}/ws/{path:path}")
+async def stack_call_ws(
+    websocket: WebSocket,
+    stack_id: int,
+    service: str,
+    path: str,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_bearer_or_api_key),
+):
+    """Bridge a browser/client socket to a stack service through MOD.
+
+    Auth: the same `require_bearer_or_api_key` as the HTTP route.
+    Cross-tenant stack -> 4404 before any upstream dial.
+
+    W2 FIX: the session and the authenticated principal are resolved HERE and
+    passed through. W1 declared them only on `services.stack_call_ws.open_stack_ws`
+    (a plain call, not a route), so FastAPI never resolved them and the helper
+    received the `Depends(...)` sentinel instead of a Session / User.
+    """
+    await _wss.open_stack_ws(
+        websocket, stack_id=stack_id, service=service, path=path,
+        db=db, current_user=current_user)

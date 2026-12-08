@@ -271,6 +271,48 @@ export function buildPreflight(
   return { ok: true };
 }
 
+/** WIZARD-PREFLIGHT-NO-MODEL (1.1.4): the ENTRY gate. buildPreflight above
+ * only runs at submit, so a user with no model bound typed everything, clicked
+ * through every step and only then learned the wizard could never work. This
+ * decides, from the same /wizard-llm-status shape and before ANY input is
+ * accepted, whether the wizard may be used at all:
+ *   checking : the first status read is still in flight (do not flash a block)
+ *   ready    : go ahead (also: sources that never call the model)
+ *   warming  : usable, the first build just cold-loads the model
+ *   blocked  : a build would certainly fail; show the reason, stop input
+ * A status read that itself FAILED (platform down) is blocked too. */
+export type WizardEntryGate =
+  | { state: "checking" }
+  | { state: "ready" }
+  | { state: "warming"; notice: string }
+  | { state: "blocked"; message: string; reason: string };
+
+export function wizardEntryGate(
+  llmStatus: { loaded: boolean; model: string; detail: string } | null,
+  opts: { checked: boolean; fetchFailed?: boolean; needsLlm?: boolean },
+): WizardEntryGate {
+  if (opts.needsLlm === false) return { state: "ready" };
+  if (!llmStatus) {
+    if (opts.fetchFailed) {
+      return {
+        state: "blocked",
+        message: SYNTH_FAILED_PROMPT_INFRA_UNAVAILABLE,
+        reason: "The wizard could not read the AI model status.",
+      };
+    }
+    return { state: "checking" };
+  }
+  const pf = buildPreflight(llmStatus, { needsLlm: opts.needsLlm });
+  if (pf.ok) {
+    return pf.notice ? { state: "warming", notice: pf.notice } : { state: "ready" };
+  }
+  return {
+    state: "blocked",
+    message: pf.message,
+    reason: (llmStatus.detail ?? "").trim() || pf.message,
+  };
+}
+
 const SYNTH_SUCCESS_PROMPT =
   "Built! I've handed it over to the next step where you can review the code and tweak anything before it ships.";
 

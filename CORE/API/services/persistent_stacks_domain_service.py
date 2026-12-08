@@ -1290,7 +1290,9 @@ def set_gpu_pin(db: Session, stack_id: int, body, user: "models.User"):
     by_id: Dict[str, models.AcceleratorProfile] = {}
     for row in rows:
         kind_norm = str(row.kind).strip().lower()
-        card_id = row.uuid or f"{worker.worker_name}:{kind_norm}:{row.index}"
+        from services.gpu_reservation import worker_card_uuid
+        card_id = (worker_card_uuid(worker, kind_norm, row.index, row.uuid)
+                   or f"{worker.worker_name}:{kind_norm}:{row.index}")
         by_id[str(card_id)] = row
 
     slack_gb = float(_VRAM_SLACK_GB)

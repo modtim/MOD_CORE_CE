@@ -2,7 +2,7 @@
 
 Everything behind the three-step start on the front page (usually 10-20 minutes on a first run, longer on a slow connection): what to check first, the full install, choosing images and resetting Keycloak. [Back to the README](../README.md).
 
-This guide is current for MOD Core CE 1.1.3 (released 2026-12-03).
+This guide is current for MOD Core CE 1.1.4 (released 2026-12-07).
 
 ## Prerequisites
 
@@ -71,11 +71,11 @@ from this compose file, not guessed.
     `CORE/docs-site/docs/runbooks/ce-backup-and-restore.md` (shipped in the CE
     docs site as [Back up an install and restore it onto a new box](../CORE/docs-site/docs/runbooks/ce-backup-and-restore.md)) —
     what to snapshot, and how to bring it up on different hardware.
-- **Free disk ≥ 20 GiB (about 21 GB).** The compose file declares **29** services: **24** start
-  by default **when the node builder is on (the install script turns it on; 22 with it
-  off)** (16 long-running — `postgres-app`, `redis`, `mailpit`, `versitygw`,
+- **Free disk ≥ 20 GiB (about 21 GB).** The compose file declares **30** services: **25** start
+  by default **when the node builder is on (the install script turns it on; 23 with it
+  off)** (17 long-running — `postgres-app`, `redis`, `mailpit`, `versitygw`,
   `openbao`, `openbao-unseal`, `keycloak-db`, `keycloak`, `api`, `mod-worker`, `mod-dashboard`,
-  `mod-docs`, `workflow-builder`, `mcp-gateway`, `git-gate`, `qdrant-user` — the **node builder** pair `buildkitd-net` and
+  `mod-docs`, `workflow-builder`, `mcp-gateway`, `git-gate`, `qdrant-user`, `api-tls` — the **node builder** pair `buildkitd-net` and
   `buildkitd`, and 6 one-shot jobs which exit when done:
   `openbao-data-perms`, `openbao-init`, `keycloak-admin-init`, `mod-migrate`, `db-owner-repair`,
   `ce-node-repair`), and **5 are profile-gated** and stay down unless you opt
@@ -87,7 +87,7 @@ from this compose file, not guessed.
   `registry` for you). Turn the builder off by editing that line in `.env`
   (leave `COMPOSE_PROFILES` empty or set it to your own list without `builder`);
   opt in to the other two with `docker compose --profile stack-ingress up -d caddy`
-  (same form for `registry`), or add them to `COMPOSE_PROFILES`. The 22 that come
+  (same form for `registry`), or add them to `COMPOSE_PROFILES`. The 23 that come
   up pull about 9 GB of images (15 images, 9.0 GB on disk, measured on a clean
   install). The biggest are `api` ≈ 5.3 GB, `mod-worker` ≈ 840 MB,
   `keycloak/keycloak:26.3` ≈ 710 MB, `postgres:17.11` ≈ 650 MB, `postgres-app` ≈ 640 MB,
@@ -243,7 +243,17 @@ exit code 1 after printing "these host paths need root. Run exactly this one lin
 followed by one line of the shape `sudo bash /path/to/MOD_CORE_CE/scripts/first-run-sidecar.sh`
 and "STOPPED before starting". Nothing has been started and nothing is lost: run
 that printed line, then run `./scripts/install.sh --yes` again (safe to repeat; your
-passwords are kept).
+passwords are kept). That one line also creates the git-gate key
+(`/var/lib/mod/git-gate-key`, owned by uid 10001, read-only), so no second `sudo`
+step is needed. If the installer still finds the key missing it stops with the same
+one line.
+
+**Reusing a computer that had an earlier MOD install.** If the installer finds stopped
+MOD containers or encrypted storage from an earlier install and none of MOD is running,
+it prints a warning (it never changes anything) and your choices: continue that install
+(it reuses the storage together with its key at `/var/lib/mod/gocryptfs-pass`; never
+delete that key, the data cannot be read without it), or start clean by moving the old
+containers, the storage folders and that key aside together, never deleting them.
 
 **How long it takes.** Usually 10-20 minutes on a first run, longer on a slow
 connection: the images are about 9 GB (about 10 minutes for the pull and first start
@@ -268,17 +278,19 @@ WorkflowBuilder `:3001`, Keycloak `:8080`).
 > **Re-running is safe:** both scripts only fill in missing keys — every
 > existing value is kept byte-identical. After an upgrade, run
 > `scripts/first-run-secrets.sh` again before `docker compose up` to add
-> any new keys. A key the compose file requires but `.env` lacks makes `up`
-> refuse to start with `run scripts/first-run-secrets.sh`.
+> any new keys (including `MOD_PUBLIC_API_URL`, which is derived from the
+> install's own address when missing). A key the compose file requires but
+> `.env` lacks makes `up` refuse to start with `run scripts/first-run-secrets.sh`.
 > The git-gate key file (`/var/lib/mod/git-gate-key`) belongs to uid 10001 at
 > mode 0400 — both the `git-gate` container and the api run as uid 10001 and read it
 > through the compose secrets bind; a root-owned 0600 file is unreadable to both.
 > **Running the installer as a regular account (in the `docker` group, not root) is
-> supported:** the script hands the key file to uid 10001 itself — via passwordless
+> supported:** the script hands the key file to uid 10001 itself - via passwordless
 > `sudo` when you have it, otherwise via a one-shot root container from an image
-> already on your host — and if neither is available it prints the exact
-> `sudo chown 10001:10001 /var/lib/mod/git-gate-key && sudo chmod 0400 /var/lib/mod/git-gate-key`
-> to run yourself.
+> already on your host. On a first install the one `sudo bash .../first-run-sidecar.sh`
+> line the installer prints creates the key too. If the key is still missing or has the
+> wrong owner, the installer stops and prints the exact line to run:
+> `sudo chown 10001:10001 /var/lib/mod/git-gate-key && sudo chmod 0400 /var/lib/mod/git-gate-key`.
 
 > **Upgrading an existing install?** The `postgres-app` image is PostgreSQL 17 (with the
 > `pg_tle` extension). A database volume created by the earlier `postgres:17.11` image

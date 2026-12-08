@@ -52,6 +52,7 @@ func normalizeBackend(raw string) ExecutionBackend {
 }
 
 // Config holds all worker configuration.
+
 type Config struct {
 	// Identity
 	WorkerName string `yaml:"worker_name"`
@@ -90,6 +91,7 @@ type Config struct {
 	// not reported (single-anchor / pre-dual-homing worker).
 	SiteAnchorHost  string `yaml:"site_anchor_host"`  // local control-plane / manager site name
 	CloudAnchorHost string `yaml:"cloud_anchor_host"` // fixed cloud rendezvous name
+
 
 	// Heartbeat
 	HeartbeatInterval time.Duration `yaml:"heartbeat_interval"`

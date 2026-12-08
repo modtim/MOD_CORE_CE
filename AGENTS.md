@@ -17,7 +17,7 @@ MOD Core CE: a self-hosted platform that runs any container as a node. The user 
 
 ## Facts (verify against these files before repeating them)
 
-- Product version 1.1.3: `CORE/API/main.py` (`PRODUCT_VERSION`), `CORE/Dashboard/package.json`
+- Product version 1.1.4: `CORE/API/main.py` (`PRODUCT_VERSION`), `CORE/Dashboard/package.json`
 - GPU workers are supported: AMD, Intel and NVIDIA GPUs work on Linux and under WSL2; the worker detects NVIDIA (CUDA), AMD (ROCm), Intel and NPU: `CORE/Worker/internal/capabilities/detect.go`. macOS workers are a development path; the Metal GPU probe is planned: `CORE/docs-site/docs/macos-worker.md`
 - No quantity caps in CE (seat, worker, app, workflow, concurrent-run, storage, workflow-checkpoint, API rate limit; defaults 0 = unlimited): `CORE/API/utils/usage_enforcement.py`, `CORE/API/services/platform_settings.py` (`_ce_unlimited`), `CORE/API/services/workflow_checkpoint_quota.py`. Request-size and abuse guards remain (admin-tunable): `CORE/API/middleware/upload_size_cap.py`
 - Workflow API prefix is `/v1/road/`: `CORE/API/routers/workflow_interface_run.py`

@@ -39,7 +39,7 @@ MOD Core CE is the free, open source edition of MOD Core. Build workflows and ru
 
 | Fact | Value | Source in this repo |
 |---|---|---|
-| Product version | 1.1.3 | `CORE/API/main.py` (`PRODUCT_VERSION`), `CORE/Dashboard/package.json` |
+| Product version | 1.1.4 | `CORE/API/main.py` (`PRODUCT_VERSION`), `CORE/Dashboard/package.json` |
 | Worker GPU vendors | AMD, Intel and NVIDIA GPUs (CUDA, ROCm, Intel) plus NPU; they work on Linux and under WSL2 | `CORE/Worker/internal/capabilities/detect.go` (line 78: WSL2 works with every GPU vendor) |
 | macOS workers | development path; the Metal GPU probe is listed as planned | `CORE/docs-site/docs/macos-worker.md` |
 | Limits in CE | no seat, worker, app, workflow, concurrent-run, storage, checkpoint or API rate limits from the product; defaults are 0 = unlimited; the only fixed ceilings are per-request guards (see below) | `CORE/API/utils/usage_enforcement.py`, `CORE/API/services/platform_settings.py` (`_ce_unlimited`), `CORE/API/services/workflow_checkpoint_quota.py` |
@@ -60,7 +60,7 @@ app, workflow, concurrent-run, storage, checkpoint or API rate limits. What does
 apply is listed under [What still has a ceiling](#what-still-has-a-ceiling).
 MOD sends no telemetry.
 
-**Status:** Current version: v1.1.3. Previous releases: v1.1.2, v1.1.1, v1.1.0, v1.0.2 and v1.0.1 (bug-fix releases, see CHANGELOG.md) and v1.0.0, the first public release (see RELEASE-NOTES.md). It is maintained by Mod Tech Labs
+**Status:** Current version: v1.1.4. Previous releases: v1.1.3, v1.1.2, v1.1.1, v1.1.0, v1.0.2 and v1.0.1 (bug-fix releases, see CHANGELOG.md) and v1.0.0, the first public release (see RELEASE-NOTES.md). It is maintained by Mod Tech Labs
 on a best-effort basis: community support through Discussions and Issues, no SLA.
 **Good fit:** a lab, studio or team with a few Linux machines. **Not for you if**
 you need managed hosting or several organizations in one install (see
@@ -94,7 +94,7 @@ complement each other, and MOD does not need either.
 | **RAM** | **8 GB or more** recommended (not enforced and not benchmarked; installs were tested on large hosts) |
 | **Disk** | about **20 GiB** free (the images alone take about 9 GB) |
 | **Network and time** | The first start downloads about 9 GB of images. A first run usually takes 10-20 minutes (pull and first start together), longer on a slow connection |
-| **sudo** | On a first install the installer may stop and print one `sudo bash ...` line for the encrypted-storage folders |
+| **sudo** | On a first install the installer may stop and print one `sudo bash ...` line for the encrypted-storage folders and the git-gate key |
 
 Details are in the [install guide](./docs/install-guide.md).
 
@@ -116,7 +116,7 @@ cd MOD_CORE_CE
 The installer creates every password for you, downloads the images, starts MOD and
 prints where to go. **On a first install it may stop with exit code 1** and print one
 line of the shape `sudo bash /path/to/MOD_CORE_CE/scripts/first-run-sidecar.sh`
-(it creates the root-owned encrypted-storage folders). Run that line, then run
+(it creates the root-owned encrypted-storage folders and the git-gate key). Run that line, then run
 `./scripts/install.sh --yes` again; it is safe to repeat and keeps your passwords.
 If the first start is slow, `docker compose logs -f` shows progress; do not re-run
 the installer while it works. Then open:

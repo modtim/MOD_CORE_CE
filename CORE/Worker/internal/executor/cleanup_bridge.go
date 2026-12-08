@@ -32,6 +32,8 @@ const (
 	cleanupGraceTunableKey           = "worker.cleanup_grace_hours"
 	cleanupImageCountCapTunableKey   = "worker.cleanup_image_count_cap"
 	cleanupModelCacheCapGbTunableKey = "worker.cleanup_model_cache_cap_gb"
+	cleanupAnonVolAgeTunableKey      = "worker.cleanup_anon_volume_age_hours"
+	cleanupAnonVolMaxTunableKey      = "worker.cleanup_anon_volume_max_per_run"
 	cleanupTick                      = 30 * time.Minute
 	cleanupSettle                    = 2 * time.Minute
 	cleanupPassTimeout               = 25 * time.Minute
@@ -70,6 +72,12 @@ func (e *Executor) cleanupConfig() cleanup.Config {
 		}
 		if h := e.tunables.Int(cleanupGraceTunableKey, -1); h >= 0 {
 			cfg.Grace = time.Duration(h) * time.Hour
+		}
+		if h := e.tunables.Int(cleanupAnonVolAgeTunableKey, -1); h > 0 {
+			cfg.AnonVolumeMaxAge = time.Duration(h) * time.Hour
+		}
+		if n := e.tunables.Int(cleanupAnonVolMaxTunableKey, -1); n > 0 {
+			cfg.AnonVolumeMaxPerRun = n
 		}
 		if cap := e.tunables.Int(cleanupImageCountCapTunableKey, 0); cap > 0 {
 			cfg.ImageCountCap = cap
@@ -276,9 +284,11 @@ func (e *Executor) CleanupSummary() map[string]interface{} {
 			vs = append(vs, map[string]interface{}{
 				"name":    v.Name,
 				"created": v.CreatedAt.UTC().Format(time.RFC3339),
+				"size":    v.Size,
 			})
 		}
 		out["reclaimable_volumes"] = vs
+		out["reclaimable_volume_bytes"] = cleanup.VolumeBytes(rep.VolumeOrphans)
 	}
 	if len(rep.ReclaimableNetworks) > 0 {
 		ns := make([]map[string]interface{}, 0, len(rep.ReclaimableNetworks))

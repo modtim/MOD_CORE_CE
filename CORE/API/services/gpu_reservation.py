@@ -851,6 +851,55 @@ def _card_scrub_ok(db: Any, worker: Any, card_key: Optional[str],
     return True
 
 
+def worker_reported_card_facts(worker: Any) -> Dict[Any, Dict[str, Optional[str]]]:
+    """This worker's OWN last-heartbeat per-card identity, ``{(kind, index): {...}}``.
+
+    A physical card's uuid / pci bus id is a per-WORKER fact. Two identical
+    boxes share one hardware_profile (same fingerprint) and therefore one
+    ``accelerator_profiles`` row, and every heartbeat's upsert overwrites that
+    row's uuid with whichever worker beat last (gpu1 / gpu2 flipped about 1
+    sample in 7 and a claim in the wrong window pinned the OTHER box's card:
+    ``nvidia-container-cli: device error: GPU-...: unknown device``). The
+    profile row stays the source of model/vram/benchmark facts; the card
+    identity for placement comes from ``worker.hardware_specs["accelerators"]``
+    (stored per worker by the heartbeat). Empty when the worker reports none,
+    callers then fall back to the profile row (single-worker behaviour).
+    """
+    specs = getattr(worker, "hardware_specs", None)
+    devices = specs.get("accelerators") if isinstance(specs, dict) else None
+    out: Dict[Any, Dict[str, Optional[str]]] = {}
+    if not isinstance(devices, list):
+        return out
+    for dev in devices:
+        if not isinstance(dev, dict):
+            continue
+        kind_ = str(dev.get("kind") or "").strip().lower()
+        if not kind_:
+            continue
+        try:
+            idx = int(dev.get("index", 0))
+        except (TypeError, ValueError):
+            continue
+        out[(kind_, idx)] = {
+            "uuid": (str(dev.get("uuid")).strip() or None) if dev.get("uuid") else None,
+            "pci_bus_id": (str(dev.get("pci_bus_id")).strip() or None) if dev.get("pci_bus_id") else None,
+        }
+    return out
+
+
+def worker_card_uuid(worker: Any, kind: Any, index: Any, profile_uuid: Optional[str],
+                     facts: Optional[Dict[Any, Dict[str, Optional[str]]]] = None) -> Optional[str]:
+    """The uuid for one of ``worker``'s cards: its own report, else the profile row's."""
+    if facts is None:
+        facts = worker_reported_card_facts(worker)
+    try:
+        key = (str(kind).strip().lower(), int(index))
+    except (TypeError, ValueError):
+        return profile_uuid
+    own = (facts.get(key) or {}).get("uuid")
+    return own or profile_uuid
+
+
 def worker_cards(db: Any, worker: Any, kind: Optional[str] = None) -> List[Dict[str, Any]]:
     """The worker's schedulable, sized GPU cards (of ``kind`` when given).
 
@@ -880,10 +929,15 @@ def worker_cards(db: Any, worker: Any, kind: Optional[str] = None) -> List[Dict[
             .filter(AP.hardware_profile_id == worker.hardware_profile_id)
             .all())
     cards: List[Dict[str, Any]] = []
+    own_facts = worker_reported_card_facts(worker)
     for kind_, index, uuid, vram_gb, status, disabled, pci_bus_id in rows:
         if disabled or status in UNSCHEDULABLE_STATUSES or not vram_gb:
             continue
         normalized_kind = str(kind_).strip().lower()
+        # Per-worker card identity (see worker_reported_card_facts): never the
+        # shared profile row's uuid when this worker reported its own.
+        uuid = worker_card_uuid(worker, normalized_kind, index, uuid, own_facts)
+        pci_bus_id = (own_facts.get((normalized_kind, int(index))) or {}).get("pci_bus_id") or pci_bus_id
         if kind and normalized_kind != kind:
             continue
         cards.append({

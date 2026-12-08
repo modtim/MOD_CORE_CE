@@ -69,6 +69,67 @@ logger = themed_logger(__name__, 'workers')
 # Check if debug mode is enabled (may expose detailed worker info)
 from services.debug_mode import is_debug_mode
 
+# ---------------------------------------------------------------------------
+# Release signing public key helper — cached by PEM string, additive only.
+# Never raises; any failure -> (None, None). Only the public key is returned.
+# ---------------------------------------------------------------------------
+_pubkey_cache: dict[str, tuple[Optional[str], Optional[str]]] = {}
+
+
+def _heartbeat_release_pubkey() -> tuple[Optional[str], Optional[str]]:
+    """Return (release_pubkey_pem, release_pubkey_fp) or (None, None).
+
+    The fingerprint is the lowercase hex SHA-256 of the DER
+    SubjectPublicKeyInfo encoding of the PEM.  Results are cached by the PEM
+    string so repeated heartbeats avoid redundant crypto work.
+    """
+    # optional_paid: release_key_bootstrap ships in CE since 1.1.4 (per-install
+    # worker update signing); the optional lookup stays so an edition without
+    # the module offers no key.
+    try:
+        bootstrap = optional_paid("services.release_key_bootstrap")
+        if bootstrap is None:
+            return None, None
+        pem = bootstrap.get_public_key()
+    except Exception:
+        return None, None
+
+    if pem is None:
+        return None, None
+
+    cached = _pubkey_cache.get(pem)
+    if cached is not None:
+        return cached
+
+    try:
+        from cryptography.hazmat.primitives import serialization
+        der = serialization.load_pem_public_key(pem.encode()).public_bytes(
+            serialization.Encoding.DER,
+            serialization.PublicFormat.SubjectPublicKeyInfo,
+        )
+        import hashlib
+        fp = hashlib.sha256(der).hexdigest().lower()
+    except Exception:
+        fp = None
+
+    result = (pem, fp)
+    _pubkey_cache[pem] = result
+    return result
+
+
+def _heartbeat_pubkey_fields(worker) -> dict:
+    """Return {release_pubkey_pem, release_pubkey_fp} for licensed workers only."""
+    if worker is None or worker.status != WorkerStatus.LICENSED:
+        return {}
+    pem, fp = _heartbeat_release_pubkey()
+    result = {}
+    if pem is not None:
+        result["release_pubkey_pem"] = pem
+    if fp is not None:
+        result["release_pubkey_fp"] = fp
+    return result
+
+
 router = APIRouter()
 
 
@@ -114,6 +175,10 @@ class WorkerHeartbeatResponse(BaseModel):
     paused: Optional[bool] = None
     update_requested: Optional[bool] = None
     drain: Optional[bool] = None
+    # Release signing — the public key PEM and its SHA-256 fingerprint,
+    # offered only to licensed workers (never pending/unenrolled).
+    release_pubkey_pem: Optional[str] = None
+    release_pubkey_fp: Optional[str] = None
     # worker-host-exec — the authenticated worker's numeric WorkerLicense id.
     # Set ONLY on the enrolled success path (never on the not-enrolled early
     # return, never echoed from a request field), so a worker can key its own
@@ -2404,6 +2469,8 @@ _WORKER_TUNABLE_KEYS = {
     "worker.cleanup_image_low_water_pct": "worker.cleanup_image_low_water_pct",
     "worker.cleanup_model_cache_max_gb": "worker.cleanup_model_cache_max_gb",
     "worker.cleanup_grace_hours": "worker.cleanup_grace_hours",
+    "worker.cleanup_anon_volume_age_hours": "worker.cleanup_anon_volume_age_hours",
+    "worker.cleanup_anon_volume_max_per_run": "worker.cleanup_anon_volume_max_per_run",
     # 25.5.s2 — the two extra GC caps (image-count LRU cap + model-cache GB
     # cap), consumed by cleanup_bridge.go (cleanupImageCountCapTunableKey /
     # cleanupModelCacheCapGbTunableKey) and normalised in planner.go.
@@ -3407,6 +3474,12 @@ async def worker_heartbeat(
     elif worker and isinstance(worker.hardware_specs, dict) \
             and "native_confinement" in worker.hardware_specs:
         hardware_specs["native_confinement"] = worker.hardware_specs["native_confinement"]
+    # FIX-ANCH-L4-PERSIST-THROTTLE: the cloud-backfill mint marker is written by
+    # _mesh_cloud_backfill_directive; carry it across this every-beat rebuild so
+    # the once-per-(worker, epoch) mint throttle survives heartbeats and restarts.
+    if worker and isinstance(worker.hardware_specs, dict) \
+            and "cloud_backfill_epoch" in worker.hardware_specs:
+        hardware_specs["cloud_backfill_epoch"] = worker.hardware_specs["cloud_backfill_epoch"]
     # gw-stack-networking GW.2c — host ports the worker is holding open.
     # hardware_specs is REBUILT every beat and the assignment below replaces
     # the dict wholesale, so an ABSENT field must CARRY FORWARD the previous
@@ -4458,6 +4531,9 @@ async def worker_heartbeat(
         "paused": worker_paused,
         "update_requested": worker_update_requested,
         "drain": server_updating or worker_paused or worker_update_requested,
+        # Release signing public key — offered only to licensed workers so a
+        # rogue / pending box never learns it before approval.
+        **_heartbeat_pubkey_fields(worker),
         "tasks_to_cancel": tasks_to_cancel,
         "images_to_prepull": images_to_prepull,
         "active_task_count": active_task_count,
@@ -6062,6 +6138,25 @@ def _anchor_login_server(home_anchor: str, db=None) -> str:
     byte-for-byte the pre-FX.31 behaviour; a co-located/LAN install (no
     off-site address advertised) is untouched even with the option ON."""
     if (home_anchor or "local").strip().lower() == "remote":
+        # 12-02.MESH-ANCHORS-S (anchor-as-data): the cloud anchor's address is
+        # RENDERED from the ONE anchor record — the first `role == "cloud"` entry
+        # of the platform setting `mesh.anchors`, with the per-install override
+        # `mesh.cloud_anchor_url` on top (both read via services.derp_map.
+        # cloud_anchor_record, which takes the caller's `db` so the resolver
+        # stays inside the caller's transaction). The env chain below is kept
+        # UNCHANGED as the bridge: the registered default record carries an EMPTY
+        # login_url, so today's installs resolve EXACTLY the old env value and
+        # single-anchor installs still mint exactly one key. A record's login_url
+        # wins over the env chain (data is the source of truth once an anchor is
+        # configured by data); a registry/DB miss falls back to the env chain.
+        try:
+            from services.derp_map import cloud_anchor_record
+            _rec = cloud_anchor_record(db=db)
+        except Exception:  # noqa: BLE001 — resolver must never break enrollment
+            _rec = None
+        _anchor_url = str((_rec or {}).get("login_url") or "").strip()
+        if _anchor_url:
+            return _anchor_url
         return (os.getenv("MOD_HOSTED_LOGIN_SERVER")
                 or os.getenv("MOD_CLOUD_LOGIN_SERVER")
                 or os.getenv("MOD_TAILNET_LOGIN_SERVER") or "").strip()
@@ -6114,20 +6209,76 @@ def _mesh_rehome_directive(worker, db=None) -> Optional[dict]:
             not in ("1", "true", "yes", "on"):
         return None
     try:
+        out = None
         # Only re-home workers whose home plane is the (movable) site anchor; a
         # cloud-homed worker dials a fixed public name that never slides.
         home = (getattr(worker, "network_zone", "local") or "local").strip().lower()
-        if home == "remote":
-            return None
-        site = _anchor_login_server_with_db("local", db)
-        if not site:
-            return None
-        import hashlib
-        epoch = hashlib.sha256(site.encode("utf-8")).hexdigest()[:16]
-        return {"site_login_server": site, "epoch": epoch,
-                "reason": "site-anchor-address"}
+        if home != "remote":
+            site = _anchor_login_server_with_db("local", db)
+            if site:
+                import hashlib
+                epoch = hashlib.sha256(site.encode("utf-8")).hexdigest()[:16]
+                out = {"site_login_server": site, "epoch": epoch,
+                       "reason": "site-anchor-address"}
+        # Cloud backfill (FIX-MESH-ANCHORS-L4): a worker enrolled while the cloud
+        # plane was down has no cloud node; hand it the cloud join as an extra key.
+        cloud = _mesh_cloud_backfill_directive(worker, db=db)
+        if cloud is not None:
+            out = dict(out or {})
+            out["cloud"] = cloud
+        return out
     except Exception:  # noqa: BLE001
         return None
+
+
+# Persisted mint throttle for the cloud backfill key. The marker lives in the
+# worker's hardware_specs under this key as {"epoch", "minted_at"}; a heartbeat
+# calls the directive every beat, so the single-use key is minted at most once
+# per (worker, epoch). It survives API restarts and is shared by every process.
+_CLOUD_BACKFILL_MARKER_KEY = "cloud_backfill_epoch"
+
+
+def _mesh_cloud_backfill_directive(worker, db=None) -> Optional[dict]:
+    """Cloud re-join directive for a worker with NO cloud-plane node recorded.
+
+    Returns {anchor: 'cloud', login_server, key, epoch} only when the cloud anchor
+    is configured AND the worker's hardware_specs has no `advertise_address_cloud`
+    (written by the heartbeat when the worker reaches the cloud plane). The key is
+    a fresh single-use preauth key from the same `_mint_anchor('cloud')` path the
+    enrollment uses ("remote" anchor). It is minted only when the missing-node
+    condition holds, and at most once per window per (worker, epoch): otherwise
+    None, so an unconfigured cloud or an already-joined worker is unchanged.
+    The key is never logged."""
+    login = _anchor_login_server_with_db("remote", db)
+    if not login:
+        return None
+    specs = getattr(worker, "hardware_specs", None) or {}
+    if not isinstance(specs, dict):
+        specs = {}
+    if specs.get("advertise_address_cloud"):
+        return None
+    import hashlib
+    from datetime import datetime, timezone
+    if worker is None:
+        return None
+    epoch = hashlib.sha256(login.encode("utf-8")).hexdigest()[:16]
+    marker = specs.get(_CLOUD_BACKFILL_MARKER_KEY)
+    if isinstance(marker, dict) and marker.get("epoch") == epoch:
+        return None
+    key = _mint_worker_mesh_key("remote", reusable=False, db=db)
+    if not key:
+        return None
+    # Read-modify-write into a NEW dict (no JSONB operators, no flag_modified),
+    # the same assignment pattern the heartbeat uses for hardware_specs.
+    new_specs = dict(specs)
+    new_specs[_CLOUD_BACKFILL_MARKER_KEY] = {
+        "epoch": epoch,
+        "minted_at": datetime.now(timezone.utc).isoformat(),
+    }
+    worker.hardware_specs = new_specs
+    if db is not None:
+        db.commit()
+    return {"anchor": "cloud", "login_server": login, "key": key, "epoch": epoch}
 
 
 _SITE_MESH_NEEDS_KEY = {"absent", "moved", "NeedsLogin", "NoState", "NeedsMachineAuth"}

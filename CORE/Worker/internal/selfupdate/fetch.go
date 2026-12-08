@@ -43,12 +43,23 @@ func SignatureURL(artifactURL string) string {
 // bootstrap token); it is forwarded verbatim and never consulted for
 // trust — a signature from a key the build was not compiled with is refused
 // whatever the headers say.
-func VerifyDownloadedArtifact(artifactURL, artifactPath string, client *http.Client, headers map[string]string) error {
-    if !HasReleaseKey() {
+// VerifyDownloadedArtifactAny is the download ceremony against a LIST of
+// trusted keys (key.go's TrustedKeys: pinned first, then compiled). The
+// sibling .sig is fetched ONCE and accepted if ANY key verifies it.
+//
+// Fail closed in every direction, same wording style as before: no keys at
+// all is a refusal ("refusing an unverified artefact"), a missing/empty .sig
+// is a refusal, a corrupt base64 .sig is a refusal, and a signature no
+// trusted key made is a refusal. "Any key" is not "any signature": the
+// candidate keys are exactly the ones this build was compiled with or this
+// worker pinned under signature, and the download channel chooses none of
+// them.
+func VerifyDownloadedArtifactAny(artifactURL, artifactPath string, client *http.Client, headers map[string]string, keys [][]byte) error {
+    if len(keys) == 0 {
         return errors.New("no release key compiled in: refusing an unverified artefact")
     }
 
-    sigB64, err := fetchSignature(artifactURL, client, headers)
+    sigB64, err := FetchSignature(artifactURL, client, headers)
     if err != nil {
         return err
     }
@@ -58,17 +69,39 @@ func VerifyDownloadedArtifact(artifactURL, artifactPath string, client *http.Cli
         return fmt.Errorf("read artefact for signature check: %w", err)
     }
 
-    if err := VerifyArtifact(artifact, sigB64, []byte(ReleasePubKeyPEM)); err != nil {
-        return fmt.Errorf("release signature check: %w", err)
+    var lastErr error
+    for _, key := range keys {
+        if err := VerifyArtifact(artifact, sigB64, key); err == nil {
+            return nil
+        } else {
+            lastErr = err
+        }
     }
-    return nil
+    return fmt.Errorf("release signature check: %w", lastErr)
+}
+
+// VerifyDownloadedArtifact stays the compiled-key-only path, so the desktop/
+// plugin update clients (FX.113.p5a) keep exactly their current behaviour:
+// they verify against the key their binary was built with and nothing else.
+// The worker self-update path is the one that switches to
+// VerifyDownloadedArtifactAny with TrustedKeys (A6 wires the pin store in).
+func VerifyDownloadedArtifact(artifactURL, artifactPath string, client *http.Client, headers map[string]string) error {
+    if !HasReleaseKey() {
+        return errors.New("no release key compiled in: refusing an unverified artefact")
+    }
+    return VerifyDownloadedArtifactAny(artifactURL, artifactPath, client, headers,
+        [][]byte{[]byte(ReleasePubKeyPEM)})
 }
 
 // fetchSignature pulls the sibling .sig. A non-200 is a refusal, not a
 // "no signature published, so nothing to verify" pass: an artefact whose
 // signature the pipeline forgot to upload is an unsigned artefact, and an
 // unsigned artefact never replaces a running executable.
-func fetchSignature(artifactURL string, client *http.Client, headers map[string]string) ([]byte, error) {
+// FetchSignature pulls the sibling .sig. A non-200 is a refusal, not a
+// "no signature published, so nothing to verify" pass: an artefact whose
+// signature the pipeline forgot to upload is an unsigned artefact, and an
+// unsigned artefact never replaces a running executable.
+func FetchSignature(artifactURL string, client *http.Client, headers map[string]string) ([]byte, error) {
     sigURL := SignatureURL(artifactURL)
     req, err := http.NewRequest("GET", sigURL, nil)
     if err != nil {

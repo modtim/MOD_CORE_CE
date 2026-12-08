@@ -10,7 +10,7 @@ const sidebars: SidebarsConfig = {
     {
       type: 'category',
       label: 'Front Porch',
-      items: ['how-mod-works', 'getting-started', 'ui-views', 'first-workflow', 'bind-a-model-to-the-wizard', 'lan-access'],
+      items: ['whats-new', 'how-mod-works', 'getting-started', 'ui-views', 'first-workflow', 'bind-a-model-to-the-wizard', 'lan-access'],
     },
 
     {

@@ -730,9 +730,29 @@ def get_stack_definition(stack_id: int,
     return view
 
 
+def _apps_on_dropped_services(db, stack, service_names):
+    """Live apps (not soft-deleted, not revoked) that target this stack by a
+    stack_service name the new compose no longer defines. External-URL apps
+    (no stack_service) are never returned."""
+    live = set(service_names)
+    rows = (db.query(models.App)
+            .filter(models.App.tenant_id == stack.tenant_id,
+                    models.App.stack_id == stack.id,
+                    models.App.deleted_at.is_(None),
+                    models.App.status != "revoked",
+                    models.App.stack_service.isnot(None))
+            .order_by(models.App.id).all())
+    return [a for a in rows if a.stack_service not in live]
+
+
 @router.put("/{stack_id}/definition", response_model=schemas.PersistentStack)
 def put_stack_definition(stack_id: int,
                          body: StackDefinitionUpdate,
+                         force_app_retarget: bool = Query(
+                             False,
+                             description="Save even when the new compose drops or "
+                                         "renames a service that a live App targets. "
+                                         "Those apps then fail until they are retargeted."),
                          db: Session = Depends(get_db),
                          user: models.User = Depends(get_current_user)):
     """Save an edited composition+config as a NEW revision (append-only —
@@ -853,6 +873,30 @@ def put_stack_definition(stack_id: int,
                       is_admin=bool(getattr(user, "is_platform_admin", False)),
                       secret_prefix=f"tenants/{user.tenant_id}/stacks/{stack.name}/",
                       tenant_id=user.tenant_id, db=db)
+
+    # 12-03.COMPOSE-SAVE-CHECK-APPS — a save that drops or renames a service a
+    # live App targets would leave that app broken. Refuse with a 422 naming
+    # the apps (nothing is written) unless the caller passes
+    # force_app_retarget=true, in which case the save goes through and the
+    # listed apps fail until they are retargeted. No app targets -> no change.
+    _svc_map = compose_spec.get("services")
+    _new_services = sorted(_svc_map.keys()) if isinstance(_svc_map, dict) else []
+    _orphaned_apps = _apps_on_dropped_services(db, stack, _new_services)
+    if _orphaned_apps:
+        if not force_app_retarget:
+            raise HTTPException(status_code=422, detail={
+                "code": "service_in_use_by_app",
+                "message": ("This save removes or renames a service that an app still "
+                            "uses. Point those apps at a service that exists, or save "
+                            "again with force_app_retarget=true; until then those apps "
+                            "fail."),
+                "apps": [{"id": a.id, "slug": a.slug, "service": a.stack_service}
+                         for a in _orphaned_apps],
+                "services": _new_services,
+            })
+        logger.info("persistent stack %s definition save forces %d app(s) onto "
+                    "missing services (force_app_retarget): app_ids=%s",
+                    stack.id, len(_orphaned_apps), [a.id for a in _orphaned_apps])
 
     # Re-derive storage_class the SAME way import-compose/from-wizard do
     # (local_fs when the edited spec still declares named volumes, else

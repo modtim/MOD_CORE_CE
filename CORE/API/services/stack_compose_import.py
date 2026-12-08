@@ -50,7 +50,13 @@ _REJECTED_TOP_LEVEL = {
     "secrets": "compose top-level `secrets` is not supported; MOD manages secrets via x-mod.secrets (Vault)",
 }
 _REJECTED_SERVICE_KEYS = {
-    "build": "service {name!r} uses `build:` — a managed stack needs a pre-built `image:` (no build context is uploaded)",
+    "build": (
+        "service {name!r} uses `build:` — a managed stack needs a pre-built `image:` "
+        "(no build context is uploaded). Next step: build the image and push it to a "
+        "registry the worker can pull from (a public registry or your own), replace "
+        "`build:` with `image: <registry>/<name>:<tag>`, and create the stack again. "
+        "Example: `build: ./api` becomes `image: registry.example.com/myteam/api:1.0`"
+    ),
     "extends": "service {name!r} uses `extends:` which references another file the wizard cannot resolve; inline it",
 }
 

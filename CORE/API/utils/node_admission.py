@@ -231,8 +231,8 @@ def _registry_prefix_matches(ref: str, prefix: str) -> bool:
 
     A trailing ``/`` on the prefix is optional. The ref must either equal the
     prefix or continue PAST IT AT A PATH BOUNDARY, so the entry
-    ``harbor.x.com`` covers ``harbor.x.com/foo`` but NOT
-    ``harbor.x.com.evil.io/foo`` — a plain ``startswith`` lets an attacker
+    ``registry.example.com`` covers ``registry.example.com/foo`` but NOT
+    ``registry.example.com.evil.io/foo`` — a plain ``startswith`` lets an attacker
     register ``<allowed-host>.evil.io`` (a real, resolvable host) and walk
     a host-pinned allow-list.
     """

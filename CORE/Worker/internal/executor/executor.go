@@ -81,6 +81,13 @@ type Executor struct {
 	// the source of truth.
 	imageInspectHook imageInspectFunc
 
+	// warmIOTimingHook (MEASURE-KEEPWARM-REAL-IMAGE-114-1203) is a test/bench-only
+	// measurement hook: when set, the warm file-bridge legs (warm_io.go
+	// warmStageInputs / warmCollectOutputs) report their own elapsed wall time
+	// through it. nil in production, so the legs run byte-for-byte as before —
+	// measurement only, no behaviour change, no new env var.
+	warmIOTimingHook warmIOTimingFunc
+
 	// pruneMu serializes disk-cleanup prunes (diskcleanup.go) so a
 	// threshold sweep and a post-build light prune can't stack into a
 	// concurrent prune storm. TryLock → skip-if-busy.
@@ -1441,11 +1448,24 @@ func (e *Executor) Run(ctx context.Context, task *transport.Task, creds *transpo
 		var ent, werr = e.warmAcquire(pipelineCtx, task.ID, task.TenantID, executedImageDigest,
 			wPayload, wPayload.WarmPolicy, wNet, wEnv)
 		if werr != nil {
-			// A warm INFRA failure never fails the task: mark cold-only (the
-			// retry under max_attempts 3 runs cold) and fall through to the
-			// untouched cold call.
-			e.warmMarkColdOnly(task.TenantID, executedImageDigest)
-			e.log.Warn("warm path unavailable; running cold", "node_kind", payload.NodeKind, "reason", werr)
+			// 12-03.KEEPWARM-COLD-COOLDOWN: a warm decline never fails the task
+			// (the cold call below runs VERBATIM), but only a real INFRA failure
+			// may start the 120 s forced-cold cooldown. A POLICY decline
+			// (idle window expired, entry busy for another task, max_calls
+			// reached - warmDeclinedNoCooldown) means nothing is broken: the
+			// entry was retired cleanly or is simply held, so the key stays
+			// WARM-capable and the NEXT call is warm again immediately.
+			if warmDeclinedNoCooldown(werr) {
+				e.log.Info("warm pool declined; running cold", "node_kind", payload.NodeKind,
+					"reason", werr)
+			} else {
+				// A warm INFRA failure (volume/container create, container
+				// start, daemon start, pid probe, draining pool): mark cold-only
+				// (the retry under max_attempts 3 runs cold) and fall through
+				// to the untouched cold call.
+				e.warmMarkColdOnly(task.TenantID, executedImageDigest)
+				e.log.Warn("warm path unavailable; running cold", "node_kind", payload.NodeKind, "reason", werr)
+			}
 		} else {
 			warmEnt = ent
 			e.log.Info("warm container reused", "node_kind", payload.NodeKind,

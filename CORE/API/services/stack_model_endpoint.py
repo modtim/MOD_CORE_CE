@@ -47,6 +47,23 @@ def _serve_name_flags(cmd) -> Optional[str]:
     return None
 
 
+def served_model_for_service(spec) -> Optional[str]:
+    """The model name ONE service serves, by the same precedence
+    `served_models` uses: serve-name flag, else `--model`, else the
+    service's own `x-mod.served.model`. None when it declares none."""
+    cmd = (spec or {}).get("command") or []
+    if isinstance(cmd, str):
+        cmd = cmd.split()
+    name = _serve_name_flags(cmd)
+    if name is None and "--model" in cmd:
+        i = cmd.index("--model")
+        if i + 1 < len(cmd):
+            name = str(cmd[i + 1])
+    if name is None:
+        name = served_model_ref({"services": {"_": spec or {}}})
+    return str(name) if name else None
+
+
 def served_models(stack) -> List[str]:
     """Model names a stack serves, from its compose command.
 
@@ -168,18 +185,34 @@ def _lan_fallback_url(st, db, svc: str, container_port: int) -> Optional[str]:
     return f"http://{ip}:{port}"
 
 
-def custom_base_url(st, db) -> Optional[str]:
+def custom_base_url(st, db, model: Optional[str] = None) -> Optional[str]:
     """A reachable base URL for a NON-managed stack: the mesh MagicDNS name of
     the service that serves the model, else the legacy published port, else
     the hosting worker's advertised address. No new probing — the reachability
     verdict reuses `_host_resolves` on whatever this returns.
+
+    `model` (optional) picks the service in a multi-model stack: the mesh
+    service whose OWN served name equals it (name, port and LAN fallback all
+    come from that service). With `model` None, or no mesh service matching
+    it, the first-match choice below is unchanged.
     """
     served = served_models(st)
     mesh = st.mesh_endpoints or {}
     chosen = None
     chosen_svc = None
     port = 8000
-    for svc, spec in ((st.compose_spec or {}).get("services") or {}).items():
+    services = ((st.compose_spec or {}).get("services") or {})
+    if model:
+        for svc, spec in services.items():
+            ep = mesh.get(svc)
+            if not (isinstance(ep, dict) and ep.get("magicdns_name")):
+                continue
+            if served_model_for_service(spec) == model:
+                chosen = ep["magicdns_name"]
+                chosen_svc = svc
+                port = _service_port(spec)
+                break
+    for svc, spec in (services.items() if chosen is None else ()):
         ep = mesh.get(svc)
         if not (isinstance(ep, dict) and ep.get("magicdns_name")):
             continue

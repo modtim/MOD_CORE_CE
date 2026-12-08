@@ -26,6 +26,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"crypto/rand"
 	"os"
 	"crypto/sha256"
@@ -106,6 +107,45 @@ func warmCooldownKey(tenantID int, digest string) string {
 }
 func (k warmKeyParts) str() string {
 	return strconv.Itoa(k.tenantID) + "|" + k.digest + "|" + k.nodeKind + "|" + k.configFP
+}
+
+// 12-03.KEEPWARM-COLD-COOLDOWN (owner Tim): the pool declines a call for two
+// different reasons and the caller must be able to tell them apart.
+//
+//   (a) a POLICY decline — the entry sat past its idle window, is mid-call for
+//       another task, reached max_calls, or the pool is at its safety cap
+//       (errWarmFull, LRU evicted). Nothing is broken: the container
+//       was (or will be) retired cleanly, so the NEXT call for the same key
+//       must be free to create a FRESH warm container. These carry a sentinel
+//       error and must NOT start the 120 s forced-cold cooldown.
+//   (b) a real INFRA failure — volume/container create, container start, daemon
+//       start, the pid probe, or the pool being drained. Only these may cool
+//       the (tenant, digest) key, because the retry under max_attempts 3 must
+//       not race a container the daemon cannot serve.
+//
+// The sentinel texts are the exact strings the pool returned before this fix,
+// so every existing log line and reason string is unchanged.
+var errWarmIdle = errors.New("warm entry retired: idle")
+var errWarmBusy = errors.New("warm entry busy; running cold")
+var errWarmMaxCalls = errors.New("warm entry retired at max_calls")
+
+// errWarmFull is the per-worker SAFETY LIMIT decline: the pool is at its cap,
+// so the least-recently-used idle entry was retired cleanly and this call runs
+// cold. A full pool is a normal capacity condition, not a docker failure, so it
+// must not start the cold cooldown either.
+var errWarmFull = errors.New("warm pool at safety limit; evicted LRU, retry cold")
+
+// errWarmFullRetry is the same safety-cap decline when every entry is BUSY, so
+// nothing can be evicted: the just-created container is retired cleanly and
+// this call runs cold. Policy, not infra (the busy entry is still serving).
+var errWarmFullRetry = errors.New("warm pool at safety limit; retry cold")
+
+// warmDeclinedNoCooldown is true for a policy decline (case (a) above): the
+// caller runs the task cold and leaves the key WARM-capable.
+func warmDeclinedNoCooldown(err error) bool {
+	return errors.Is(err, errWarmIdle) || errors.Is(err, errWarmBusy) ||
+		errors.Is(err, errWarmMaxCalls) || errors.Is(err, errWarmFull) ||
+		errors.Is(err, errWarmFullRetry)
 }
 
 
@@ -440,27 +480,40 @@ func (e *Executor) warmAcquire(ctx context.Context, taskID int, tenantID int,
 			pool.entries[key] = nil
 			pool.mu.Unlock()
 			e.warmRetire(ent, "env hash changed")
+			// infra-class (NOT one of the three policy declines): a daemon
+			// container is restarted for a new env, and the retry under
+			// max_attempts 3 must not race that restart.
 			return nil, fmt.Errorf("warm entry retired: env changed")
 		}
 		if ent.busy {
 			// L-2 CONCURRENCY: this container is mid-call for another task.
 			// One container, one call at a time: the second caller runs COLD
 			// rather than sharing the container (no cross-call interleaving of
-			// files, env or processes).
+			// files, env or processes). POLICY decline (errWarmBusy): the
+			// container is healthy and still in the pool, so the NEXT call
+			// reuses it once the live call finishes - no cooldown.
 			pool.mu.Unlock()
-			return nil, fmt.Errorf("warm entry busy; running cold")
+			return nil, errWarmBusy
 		}
 		if ent.calls >= ent.maxCalls {
+			// POLICY decline (errWarmMaxCalls): the entry is retired cleanly
+			// because the operator's max_calls bound is reached; the next call
+			// creates a FRESH warm container for the same key. No cooldown.
 			pool.entries[key] = nil
 			pool.mu.Unlock()
 			e.warmRetire(ent, "max_calls reached")
-			return nil, fmt.Errorf("warm entry retired at max_calls")
+			return nil, errWarmMaxCalls
 		}
 		if time.Now().Sub(ent.lastUse).Seconds() > float64(ent.idleSeconds) {
+			// POLICY decline (errWarmIdle): the idle window expired before the
+			// reaper got to the container. The entry is retired cleanly and the
+			// next call creates a FRESH warm container. No cooldown (12-03:
+			// this was the bug - a run arriving after the idle window ran cold
+			// AND forced cold runs for the next 120 s).
 			pool.entries[key] = nil
 			pool.mu.Unlock()
 			e.warmRetire(ent, "idle timeout")
-			return nil, fmt.Errorf("warm entry retired: idle")
+			return nil, errWarmIdle
 		}
 		ent.busy = true
 		pool.mu.Unlock()
@@ -480,7 +533,7 @@ func (e *Executor) warmAcquire(ctx context.Context, taskID int, tenantID int,
 			pool.entries[victim.key] = nil
 			pool.mu.Unlock()
 			e.warmRetire(victim, "warm pool safety limit")
-			return nil, fmt.Errorf("warm pool at safety limit; evicted LRU, retry cold")
+			return nil, errWarmFull
 		}
 	}
 	pool.mu.Unlock()
@@ -496,6 +549,31 @@ func (e *Executor) warmAcquire(ctx context.Context, taskID int, tenantID int,
 		},
 	}); err != nil {
 		return nil, fmt.Errorf("warm pool volume: %w", err)
+	}
+
+	// 12-03.KEEPWARM-POOL-OWNERSHIP (MEASURE-KEEPWARM-REAL-IMAGE-114-1203 F-1):
+	// the pool volume is SEEDED with the SAME call the cold path makes for the
+	// per-task volume (prepareDataVolume: a created-not-started helper container
+	// plus one archive PUT of /data, /data/input and /data/output at mode 0777,
+	// uid 0). Without this the volume is EMPTY when the warm container first
+	// mounts it, so Docker copies the IMAGE's own /data tree into it:
+	// ghcr.io/modtim/base-python:3.12 ships /data/input + /data/output owned by
+	// its non-root `mod` user at mode 0755. The warm container runs CapDrop ALL,
+	// so the wipe's uid 0 has no DAC override and cannot unlink inside a 0755
+	// directory it does not own; the fail-closed verify then counts the leftovers
+	// (WARMWIPEFAIL n) and EVERY warm call for such an image retired the entry,
+	// so the node always ran cold. Seeding FIRST makes the volume non-empty at
+	// the warm create, so the image's /data is never copied in, and leaves the
+	// root-writable 0777 layout the cold path has always had — the wipe (UNCHANGED,
+	// still fail-closed) can then remove what the node wrote and re-seed the two
+	// dirs. The helper is the NODE'S OWN image (the same ref the warm container
+	// is created from a few lines below), so no extra image is ever pulled and
+	// the seed can never fail for a missing image. A seed failure is an INFRA
+	// failure: the volume is removed and the caller runs cold.
+	if serr := e.prepareDataVolume(ctx, digestImage, volName,
+		transport.MinIOCredentials{}); serr != nil {
+		e.docker.VolumeRemove(context.Background(), volName, true)
+		return nil, fmt.Errorf("warm pool volume seed: %w", serr)
 	}
 
 	// The pool volume replaces the per-task bind; the fingerprint never includes
@@ -550,7 +628,7 @@ func (e *Executor) warmAcquire(ctx context.Context, taskID int, tenantID int,
 		e.warmRetire(&warmEntry{containerID: id, volumeName: volName, key: key,
 			envHash: hash, calls: 0, idleSeconds: policy.IdleSeconds, maxCalls: policy.MaxCalls,
 			pidBaseline: pidBase, busy: true, lastUse: time.Now()}, "warm pool safety limit")
-		return nil, fmt.Errorf("warm pool at safety limit; retry cold")
+		return nil, errWarmFullRetry
 	}
 	ent := &warmEntry{containerID: id, volumeName: volName, key: key,
 		envHash: hash, calls: 0, idleSeconds: policy.IdleSeconds, maxCalls: policy.MaxCalls,
@@ -600,6 +678,12 @@ func (e *Executor) warmRetire(ent *warmEntry, reason string) {
 		"container", ent.containerID, "volume", ent.volumeName, "calls", ent.calls)
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
+	// 12-03.KEEPWARM-POOL-OWNERSHIP: the pool volume's seed helper (prepareDataVolume
+	// removes it in the background) must be gone before the volume is removed,
+	// exactly as cleanupVolume does for a task volume — otherwise the daemon
+	// refuses the volume while a container still has it mounted and the volume
+	// leaks until the orphan sweep.
+	e.waitPrepRemoval(ent.volumeName)
 	e.docker.ContainerStop(ctx, ent.containerID, container.StopOptions{})
 	e.docker.ContainerRemove(ctx, ent.containerID, container.RemoveOptions{Force: true})
 	e.docker.VolumeRemove(ctx, ent.volumeName, true)

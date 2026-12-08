@@ -3731,8 +3731,11 @@ def _unrunnable_reason_for(db: Session, stack) -> Optional[str]:
 # install and the manager card dropped out of fleet capacity there. The pair is
 # main._EMBEDDED_WORKER_SEED_NAMES; mirrored here (not imported) so this module
 # keeps its standalone-import guarantee.
-_EMBEDDED_WORKER_NAME = "mod-worker-embedded"
-_EMBEDDED_WORKER_NAMES = (_EMBEDDED_WORKER_NAME, "mod-worker-ce")
+# F-2: taken from the import-free shared module (still standalone).
+from services.embedded_worker_names import (  # noqa: E402
+    EMBEDDED_WORKER_NAME as _EMBEDDED_WORKER_NAME,
+    EMBEDDED_WORKER_NAMES as _EMBEDDED_WORKER_NAMES,
+)
 
 
 def _fleet_capacity_workers(db: Session) -> list:

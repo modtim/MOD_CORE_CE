@@ -70,6 +70,9 @@ PLACES = [
     ("CORE/SDK/python/pyproject.toml", r'^version\s*=\s*"([^"]+)"', 1, "python SDK package"),
     ("CORE/SDK/python/mod_core_sdk/__init__.py", r'^__version__\s*=\s*"([^"]+)"', 1, "python SDK __version__"),
     ("CORE/SDK/typescript/package.json", r'^\s*"version":\s*"([^"]+)"', 1, "typescript SDK package"),
+    # 12-01.ASSERTION-VERIFY-LIB-TS (private, first-party): registered so the 1.1.4
+    # bump moves it with the release (test_every_first_party_package_json_* pins it).
+    ("CORE/SDK/assertion-verify-ts/package.json", r'^\s*"version":\s*"([^"]+)"', 1, "assertion-verify TS package (private)"),
     ("CORE/TrayApp/package.json", r'^\s*"version":\s*"([^"]+)"', 1, "tray app package (was 0.0.0-dev)"),
     ("CORE/WindowsApp/MODTray.csproj", r"<Version>([^<]+)</Version>", 1, "windows tray assembly version"),
     ("CORE/MODCaptureApp/ui/pubspec.yaml", r"^version:\s*([0-9.]+)\+\d+\s*$", 1, "capture app (build number after + not checked)"),
@@ -96,7 +99,7 @@ PLACES = [
     # there on purpose). README.md and README.md.tmpl stay in sync through
     # open-core/render_presentation.py (--check must keep reporting 0 differ).
     ("open-core/overlay/README.md", r'^\| Product version \| ([0-9.]+) \|', 1, "overlay README FACTS row"),
-    ("open-core/overlay/README.md.tmpl", r'^\| Product version \| ([0-9.]+) \|', 1, "overlay README template FACTS row"),
+    ("open-core/overlay/README.md.tmpl", r'^\| Product version \| ([0-9.]+|\{\{VERSION\}\}) \|', 1, "overlay README template FACTS row"),
     ("open-core/overlay/AGENTS.md", r'^- Product version ([0-9.]+):', 1, "overlay AGENTS product line"),
     ("open-core/overlay/llms.txt", r'^- Product version: ([0-9.]+) \(', 1, "overlay llms product line"),
 ]
@@ -173,6 +176,15 @@ def collect_release_notes():
         yield rel, note, _scan(rel, rx, count), count
 
 
+_VERSION_TOKEN = "{" + "{VERSION}" + "}"  # built by concatenation so no literal double-brace token ships in the CE tree
+
+
+def value_ok(rel, value, want):
+    """A template carries the double-brace VERSION placeholder (rendered by
+    open-core/render_presentation.py); every other place carries the number."""
+    return value == want or (rel.endswith(".tmpl") and value == _VERSION_TOKEN)
+
+
 def main(argv):
     want = source_version()
     bad = 0
@@ -181,7 +193,7 @@ def main(argv):
             shown, ok = "(file not in this tree)", True   # charts live outside CORE/
         else:
             shown = ",".join(vals) or "(no match)"
-            ok = len(vals) == count and all(v == want for v in vals)
+            ok = len(vals) == count and all(value_ok(rel, v, want) for v in vals)
         bad += 0 if ok else 1
         print(f"{'ok ' if ok else 'BAD'} {rel:62} {shown:12} {note}")
     stale = []

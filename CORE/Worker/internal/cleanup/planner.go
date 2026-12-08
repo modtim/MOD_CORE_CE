@@ -29,6 +29,7 @@ package cleanup
 
 import (
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -117,7 +118,28 @@ type Config struct {
 	// ProtectedImageRefs: exact image tags never reclaimable — the
 	// worker's own image, base images in use, etc.
 	ProtectedImageRefs []string
+	// AnonVolumeMaxAge: an ANONYMOUS dangling volume (64-hex name, e.g. the
+	// leftovers of docker-in-docker test rooms) is only a candidate once it
+	// is older than this. <=0 = DefaultAnonVolumeMaxAge (24h). Independent of
+	// Grace so an operator can tune the two separately.
+	AnonVolumeMaxAge time.Duration
+	// AnonVolumeMaxPerRun: at most this many anonymous volumes are removed
+	// per reclaim pass so a run stays short (the rest go next tick; the
+	// report still counts them all). <=0 = DefaultAnonVolumeMaxPerRun (20).
+	AnonVolumeMaxPerRun int
 }
+
+// Defaults for the anonymous-volume step.
+const (
+	DefaultAnonVolumeMaxAge    = 24 * time.Hour
+	DefaultAnonVolumeMaxPerRun = 20
+)
+
+var anonVolumeNameRE = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// isAnonVolumeName reports whether a volume name is a Docker-generated
+// anonymous name (exactly 64 lowercase hex chars).
+func isAnonVolumeName(name string) bool { return anonVolumeNameRE.MatchString(name) }
 
 // defaultPinnedImagePatterns is the always-on protection for MOD Core's own
 // infrastructure images. The worker, base, stack and sidecar images live
@@ -152,6 +174,12 @@ func DefaultConfig() Config {
 // pair would make image GC fire (or never fire) on garbage input, and a
 // non-positive grace would remove the "nothing recent" floor.
 func (c Config) normalise() Config {
+	if c.AnonVolumeMaxAge <= 0 {
+		c.AnonVolumeMaxAge = DefaultAnonVolumeMaxAge
+	}
+	if c.AnonVolumeMaxPerRun <= 0 {
+		c.AnonVolumeMaxPerRun = DefaultAnonVolumeMaxPerRun
+	}
 	if c.Grace <= 0 {
 		c.Grace = DefaultConfig().Grace
 	}
@@ -576,14 +604,18 @@ func PlanContainers(cfg Config, conts []Container, activeTaskIDs map[string]bool
 
 // Volume is one docker volume as the planner sees it.
 type Volume struct {
-	Name     string
+	Name      string
 	CreatedAt time.Time
-	Labels   map[string]string
-	UsedBy   []string
+	Labels    map[string]string
+	UsedBy    []string
+	// Size is the on-disk bytes when the daemon reported it (system df);
+	// 0 = unknown (the plain list API carries no size).
+	Size int64
 }
 
-// PlanVolumes selects orphan task volumes the policy would reclaim: MOD-
-// labelled task volumes, not keep- or checkpoint-labelled, dangling (no
+// PlanVolumes selects orphan volumes the policy would reclaim: anonymous
+// (64-hex named, unlabelled) dangling volumes older than AnonVolumeMaxAge,
+// and MOD-labelled task volumes, not keep- or checkpoint-labelled, dangling (no
 // container references them), older than the grace window. Volumes are
 // named modcore-task-<dagID>-<hex> (no numeric task ID), so the active-task
 // check does not apply; the dangling + age + label triple is the ownership
@@ -593,7 +625,8 @@ func PlanVolumes(cfg Config, vols []Volume, now time.Time) []Volume {
 	out := make([]Volume, 0, len(vols))
 	for _, v := range vols {
 		labels := v.Labels
-		if !hasModLabel(labels) {
+		anon := isAnonVolumeName(v.Name) && !hasModLabel(labels)
+		if !anon && !hasModLabel(labels) {
 			continue
 		}
 		if composeManaged(labels) || stackLabeled(labels) {
@@ -605,7 +638,13 @@ func PlanVolumes(cfg Config, vols []Volume, now time.Time) []Volume {
 		if len(v.UsedBy) != 0 {
 			continue
 		}
-		if now.Sub(v.CreatedAt) < c.Grace {
+		if anon {
+			// Anonymous volume: age-gated by its own window; an unknown
+			// (zero) creation time is never old enough.
+			if v.CreatedAt.IsZero() || now.Sub(v.CreatedAt) < c.AnonVolumeMaxAge {
+				continue
+			}
+		} else if now.Sub(v.CreatedAt) < c.Grace {
 			continue
 		}
 		out = append(out, v)
@@ -703,6 +742,8 @@ type Report struct {
 	ModelReclaimable   int64
 	ContainerOrphans   []Container
 	VolumeOrphans      []Volume
+	// AnonVolumeMaxPerRun is the per-pass removal cap for anonymous volumes.
+	AnonVolumeMaxPerRun int
 	NetworkOrphans     []Network
 	TaskDirOrphans     []TaskDir
 
@@ -767,6 +808,7 @@ func NewReport(cfg Config, usage RootUsage, img ImagePlan, mod ModelPlan,
 	r := &Report{
 		At:                 now,
 		Reclaim:            cfg.Reclaim,
+		AnonVolumeMaxPerRun: cfg.normalise().AnonVolumeMaxPerRun,
 		Usage:              usage,
 		ImageReclaimable:   img.Reclaimable,
 		ModelReclaimable:   mod.Reclaimable,
@@ -835,7 +877,19 @@ func TaskDirBytes(dirs []TaskDir) int64 {
 // volumes and networks contribute counts, not bytes — the daemon does not
 // report their footprint in the list APIs.
 func (r *Report) ReclaimableBytes() int64 {
-	return r.ImageReclaimable + r.ModelReclaimable + TaskDirBytes(r.TaskDirOrphans)
+	return r.ImageReclaimable + r.ModelReclaimable + TaskDirBytes(r.TaskDirOrphans) + VolumeBytes(r.VolumeOrphans)
+}
+
+// VolumeBytes sums the known sizes of volumes (0-size = unknown, counted as
+// zero bytes).
+func VolumeBytes(vs []Volume) int64 {
+	var n int64
+	for _, v := range vs {
+		if v.Size > 0 {
+			n += v.Size
+		}
+	}
+	return n
 }
 
 // Counts returns the RECLAIMABLE count by kind — what the policy would

@@ -2569,6 +2569,18 @@ def _try_claim_task(
         )
     """
 
+    # SIGN-A1 (12-03, Tim): signing/keygen/rotation work is stamped
+    # payload['manager_only']=true and must ONLY run on the embedded manager
+    # worker. assigned_to_worker is a soft pin that retry paths clear, so the
+    # refusal lives in SQL and applies to BOTH claim branches. Exact name list
+    # from _embedded_worker_seed_names() (fail-closed), never a prefix match.
+    manager_only_guard = """
+        AND (task_payload->>'manager_only' IS NULL
+             OR task_payload->>'manager_only' <> 'true'
+             OR :worker = ANY(:embedded_names))
+    """
+    embedded_names = list(_embedded_worker_seed_names())
+
     # native-workers GP.3 — a native task never runs in a container, so it has
     # no benchmark/calibration profile to wait on; native workers skip this
     # gate entirely rather than stalling behind a container-only benchmark.
@@ -3047,6 +3059,7 @@ def _try_claim_task(
                   {gpu_backoff_guard}
                   {profiling_guard}
                   {paused_guard}
+                  {manager_only_guard}
                   {platform_guard}
                   {darwin_task_guard}
                   {metal_lane_guard}
@@ -3103,6 +3116,7 @@ def _try_claim_task(
             "export_control_us_only": export_control_us_only,
             "worker_system_excluded": worker_system_excluded,
             "fs_min_version": fs_min_version,
+            "embedded_names": embedded_names,
             **residency_params,
         },
     )
@@ -3133,6 +3147,7 @@ def _try_claim_task(
                   {gpu_backoff_guard}
                   {profiling_guard}
                   {paused_guard}
+                  {manager_only_guard}
                   {platform_guard}
                   {darwin_task_guard}
                   {metal_lane_guard}
@@ -3189,6 +3204,7 @@ def _try_claim_task(
             "export_control_us_only": export_control_us_only,
             "worker_system_excluded": worker_system_excluded,
             "fs_min_version": fs_min_version,
+            "embedded_names": embedded_names,
             **residency_params,
         },
     )
@@ -3606,6 +3622,7 @@ async def report_task_complete(
     Worker reports task completion with outputs. Idempotent -- safe to call twice.
     """
     task = _get_worker_task(db, task_id, worker.worker_name)
+    _refuse_manager_only_for_remote(task, worker.worker_name)
 
     # Idempotent: if already completed, just return OK
     if task.status == ApiTaskStatus.COMPLETED:
@@ -4703,7 +4720,7 @@ async def _report_task_failed_impl(
         # ASSIGNED+pinned-to-me); a PENDING+pin row matches neither claim branch
         # and would strand it forever.
         if task.assigned_to_worker == worker.worker_name and not _benchmark_target_worker(task):
-            task.assigned_to_worker = None
+            _clear_worker_pin(task)
         task.status = (ApiTaskStatus.ASSIGNED if task.assigned_to_worker
                        else ApiTaskStatus.PENDING)
         task.output_namespace = f"attempt_{task.attempt_count}_p{int(time.time())}"
@@ -4774,7 +4791,7 @@ async def _report_task_failed_impl(
                     "Task %d: clearing pin to %s after OOM so the retry can land on "
                     "a host with memory", task_id, task.assigned_to_worker,
                 )
-                task.assigned_to_worker = None
+                _clear_worker_pin(task)
 
     # Unsupported-environment accelerator benchmark = terminal quarantine.
     # When the runtime cannot see the device at all in this environment (SYCL 0
@@ -5340,6 +5357,33 @@ def _embedded_worker_seed_names() -> Tuple[str, ...]:
     return _names
 
 
+def _is_manager_only_task(task: ApiTaskQueue) -> bool:
+    """SIGN-A1: payload['manager_only'] true means only an embedded manager
+    worker may ever run or re-claim this task. Exact string compare only."""
+    payload = task.task_payload if isinstance(task.task_payload, dict) else {}
+    return str(payload.get("manager_only", "")).lower() == "true"
+
+
+def _clear_worker_pin(task: ApiTaskQueue) -> bool:
+    """SIGN-A1: retry/reaper paths clear a stale pin, but a manager_only task
+    must keep its pin so a remote worker can never pick it up after the clear.
+    Returns True when the pin was actually cleared."""
+    if _is_manager_only_task(task):
+        return False
+    if task.assigned_to_worker is None:
+        return False
+    task.assigned_to_worker = None
+    return True
+
+
+def _refuse_manager_only_for_remote(task: ApiTaskQueue, worker_name: str) -> None:
+    """SIGN-A1b defence in depth: even a worker that somehow holds a
+    manager_only task cannot mint credentials or report its result unless it
+    is the exact embedded manager identity."""
+    if _is_manager_only_task(task) and worker_name not in _embedded_worker_seed_names():
+        raise HTTPException(status_code=403, detail={"code": "manager_only_task"})
+
+
 def _is_loopback_endpoint(ep: str) -> bool:
     """True when an S3 endpoint host is only resolvable inside the manager box.
 
@@ -5398,6 +5442,7 @@ async def get_task_credentials(
     unconfigured (the worker then behaves exactly as before).
     """
     task = _get_worker_task(db, task_id, worker.worker_name)
+    _refuse_manager_only_for_remote(task, worker.worker_name)
 
     if task.status not in (ApiTaskStatus.CLAIMED, ApiTaskStatus.RUNNING):
         raise HTTPException(status_code=409, detail=f"Task is {task.status.value}, cannot issue credentials")
@@ -6917,7 +6962,7 @@ async def validate_phase(
                 task.error_message = (
                     f"validate-phase re-pool limit exceeded: {'; '.join(reasons)}")
                 task.claimed_by_worker = None
-                task.assigned_to_worker = None
+                _clear_worker_pin(task)
                 task.scheduling_version = (task.scheduling_version or 0) + 1
                 db.commit()
                 logger.error("Task %d FAILED after %d validate-phase re-pools "
@@ -6933,7 +6978,7 @@ async def validate_phase(
             flag_modified(task, "task_payload")
         task.status = (ApiTaskStatus.ASSIGNED if _pinned_benchmark else ApiTaskStatus.PENDING)
         if not _pinned_benchmark:
-            task.assigned_to_worker = None
+            _clear_worker_pin(task)
         task.claimed_by_worker = None
         task.scheduling_version = (task.scheduling_version or 0) + 1
         db.commit()
@@ -15853,7 +15898,7 @@ def cleanup_expired_task_claims(db):
                     task.id, w.worker_name,
                 )
             else:
-                task.assigned_to_worker = None
+                _clear_worker_pin(task)
                 logger.info("Requeued orphaned task %d from offline worker %s", task.id, w.worker_name)
 
     # 3b. Heartbeat-stale claims — claim_expires_at hasn't fired yet but
@@ -15917,7 +15962,7 @@ def cleanup_expired_task_claims(db):
                     "not re-pooled", task.id, worker_name,
                 )
             else:
-                task.assigned_to_worker = None
+                _clear_worker_pin(task)
                 logger.warning(
                     "Requeued heartbeat-stale task %d (worker %s silent >%ds, attempt %d)",
                     task.id, worker_name, HEARTBEAT_STALE_GRACE.total_seconds(),
@@ -15977,7 +16022,7 @@ def cleanup_expired_task_claims(db):
                 task.claimed_at = None
                 task.claim_expires_at = None
                 if not _benchmark_target_worker(task):
-                    task.assigned_to_worker = None
+                    _clear_worker_pin(task)
                 logger.warning(
                     "Requeued claimed-never-started task %d (holder %s never "
                     "POSTed /started within %ds, attempt %d)",
@@ -16051,7 +16096,7 @@ def cleanup_expired_task_claims(db):
                     task.id,
                 )
             else:
-                task.assigned_to_worker = None
+                _clear_worker_pin(task)
                 logger.warning(
                     "Requeued NULL-expiry orphan task %d (claimed_at was %s, attempt %d)",
                     task.id, task.claimed_at, task.attempt_count + 1,
@@ -16181,7 +16226,7 @@ def cleanup_expired_task_claims(db):
                 if t.status == ApiTaskStatus.PENDING and t.assigned_to_worker:
                     if _benchmark_target_worker(t):
                         continue
-                    t.assigned_to_worker = None
+                    _clear_worker_pin(t)
                     healed += 1
             logger.error(
                 "Reaper: %d task(s) were UNCLAIMABLE — status PENDING with "

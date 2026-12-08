@@ -1,4 +1,5 @@
 """Secret CRUD operations - Secret management within tenants."""
+from sqlalchemy.exc import IntegrityError
 import os
 import logging
 from typing import Optional, List
@@ -56,7 +57,16 @@ def _vault_put_tenant_secret(tenant_id: int, secret_name: str, value: str) -> No
 
 def _vault_get_tenant_secret(tenant_id: int, secret_name: str) -> Optional[str]:
     token = _vault_service_token()
-    data = read_kv_v2(_vault_tenant_secret_path(tenant_id, secret_name), token=token)
+    try:
+        data = read_kv_v2(_vault_tenant_secret_path(tenant_id, secret_name), token=token)
+    except VaultError as exc:
+        # 12-07.SECRETS-DUPLICATE-NAME-409: a path Vault says does not exist
+        # (HTTP 404) is "no value", not an outage. Callers map None to a
+        # 404 instead of a 500. Every other VaultError (unreachable, sealed,
+        # 403) still propagates: no DB fallback, fail closed.
+        if "HTTP 404" in str(exc):
+            return None
+        raise
     val = data.get("value")
     if val is None:
         return None
@@ -109,6 +119,28 @@ def create_secret(
     Encrypts a secret's value using the tenant-specific key and saves it.
     If a soft-deleted secret with the same name exists, it will be restored with new values.
     """
+    # 0. 12-07.SECRETS-DUPLICATE-NAME-409: a LIVE secret with this (name,
+    #    tenant) already exists -> conflict. Checked BEFORE anything is
+    #    encrypted or written to Vault, because the Vault path is keyed by
+    #    (tenant, name): a second create used to silently overwrite the first
+    #    secret's stored value and leave two rows behind. The router maps
+    #    IntegrityError to HTTP 409. (A soft-deleted row is still restored
+    #    below, unchanged.)
+    _live_dup = (
+        db.query(models.Secret.id)
+        .filter(
+            models.Secret.name == secret.name,
+            models.Secret.tenant_id == user.tenant_id,
+            models.Secret.deleted_at.is_(None),
+        )
+        .first()
+    )
+    if _live_dup is not None:
+        raise IntegrityError(
+            "duplicate secret name", None,
+            Exception("secret name already exists for this tenant"),
+        )
+
     # 1. Retrieve (or backfill) the tenant's encrypted key
     tenant = user.tenant
     tenant_encryption_key = _ensure_tenant_encryption_key(db, tenant)
@@ -229,6 +261,8 @@ def get_secret_by_name(
             models.Secret.tenant_id == tenant_id,
             models.Secret.deleted_at.is_(None)
         )
+        # Legacy data may hold duplicate live names: always the newest row.
+        .order_by(models.Secret.created_at.desc(), models.Secret.id.desc())
         .first()
     )
 
@@ -371,9 +405,23 @@ def update_secret(
 def delete_secret(db: Session, db_secret: models.Secret) -> models.Secret:
     """Soft deletes a secret by setting its 'deleted_at' timestamp."""
     db_secret.deleted_at = datetime.utcnow()
+    # 12-07.SECRETS-DUPLICATE-NAME-409: the Vault path is keyed by (tenant,
+    # name). If another LIVE row (legacy duplicate) still uses this name, its
+    # value lives at the same path: deleting it would break that row's reads.
+    _other_live = (
+        db.query(models.Secret.id)
+        .filter(
+            models.Secret.name == db_secret.name,
+            models.Secret.tenant_id == db_secret.tenant_id,
+            models.Secret.deleted_at.is_(None),
+            models.Secret.id != db_secret.id,
+        )
+        .first()
+    )
     # Best-effort Vault delete (don't block delete if Vault is temporarily down)
     try:
-        _vault_delete_tenant_secret(db_secret.tenant_id, db_secret.name)
+        if _other_live is None:
+            _vault_delete_tenant_secret(db_secret.tenant_id, db_secret.name)
     except VaultError as exc:
         logger.warning(
             "Vault delete failed for tenant %s secret '%s' -- orphaned in Vault: %s",

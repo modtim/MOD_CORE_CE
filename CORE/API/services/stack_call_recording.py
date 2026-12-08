@@ -170,6 +170,112 @@ def drain_pending(timeout: float = 10.0) -> None:
         time.sleep(0.01)
 
 
+# ---------------------------------------------------------------------------
+# BUILD-WS-STACKCALL-W2 [V:1.1.4] — the WS session is recorded as COUNTS ONLY.
+#
+# The same protected store, the same tenant envelope, the same retention /
+# purge / tombstone / DSAR logic as every other stack-call record, reached
+# through the same `conversation_recording.record_call` writer. What is
+# different: a websocket session has no single request/response body, so the
+# sealed payload carries ONLY measurements: bytes in, bytes out, the close
+# code and the duration. Frame payloads are never read, never stored, never
+# hashed, never logged by this module; there is no tee and no prefix here.
+# Best-effort like the rest: the write runs on an executor thread with its own
+# session and a failure is counted, never raised into the session.
+# ---------------------------------------------------------------------------
+_WS_CLOSE_CLASS = {
+    1000: None, 1001: "session_closed", 1006: "connection_aborted",
+    1008: "session_timeout", 1009: "message_too_large",
+    1013: "relay_not_supported_for_websocket",
+}
+
+
+async def record_ws_session(*, user, stack_id: int, service: str,
+                            path: str, bytes_in: int, bytes_out: int,
+                            close_code: int, started: float,
+                            source: Optional[str] = None) -> None:
+    """ONE sealed conversation row for a finished stack-call WS session.
+
+    Counts only: `bytes_in` / `bytes_out` / `close_code` / duration. The caller
+    passes the totals it measured itself; this function never sees a frame.
+    """
+    code = int(close_code or 1000)
+    status = ("success" if code == 1000
+              else "cancelled" if code in (1001, 1008) else "failed")
+    cls = _WS_CLOSE_CLASS.get(code, "closed_abnormally")
+    error = ({"class": cls, "http_status": None, "close_code": code}
+             if cls else None)
+    body = {"kind": KIND, "service": str(service or ""), "method": "WS",
+            "path": redact_path(path), "requested_stack_id": int(stack_id),
+            "bytes_in": max(int(bytes_in or 0), 0),
+            "bytes_out": max(int(bytes_out or 0), 0),
+            "close_code": code}
+    if source:
+        body["source"] = str(source)
+    reply = {"http_status": None, "content_type": "websocket",
+             "bytes_in": body["bytes_in"], "bytes_out": body["bytes_out"],
+             "close_code": code}
+    if error:
+        reply["error"] = error
+
+    tenant_id = getattr(user, "tenant_id", None)
+    user_id = getattr(user, "id", None)
+    if tenant_id is None:
+        return
+    loop = asyncio.get_running_loop()
+    fut = loop.run_in_executor(
+        None, lambda: _write_ws_row(tenant_id, user_id, stack_id, body, reply,
+                                    status, error, started))
+    with _pending_lock:
+        _pending.add(fut)
+    fut.add_done_callback(lambda f: _pending.discard(f))
+    try:
+        await asyncio.wait_for(asyncio.shield(fut), _WAIT_S)
+    except asyncio.TimeoutError:
+        logger.warning("stack_call_recording: ws row still running after %ss",
+                       _WAIT_S)
+    except Exception as e:  # noqa: BLE001 — recording never breaks a session
+        _count_failure(e, f"stack_call_ws tenant={tenant_id}", tenant_id)
+
+
+def _write_ws_row(tenant_id, user_id, stack_id, body, reply, status, error,
+                  started) -> None:
+    sess = closer = None
+    try:
+        sess, closer = _open_seam_session()
+        from services import conversation_recording as _cr
+        _cr.record_call(
+            sess, tenant_id=tenant_id, user_id=user_id, app_id=None,
+            api_key_id=None, request_id=None, model=body["service"],
+            stack_id=int(stack_id), endpoint=KIND, stream=True, body=body,
+            response=reply, usage=None,
+            latency_ms=max(int((time.time() - float(started or time.time()))
+                               * 1000), 0),
+            status=status, error=error)
+    except Exception as e:  # noqa: BLE001 — never into the session
+        _count_failure(e, f"stack_call_ws tenant={tenant_id}", tenant_id)
+    finally:
+        try:
+            if closer is not None:
+                closer()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _open_seam_session():
+    """(session, closer) from the module's own session seam."""
+    sess = _session_factory()
+    return sess, (sess.close if hasattr(sess, "close") else None)
+
+
+def _count_failure(err: Exception, where: str, tenant_id) -> None:
+    try:
+        from services import conversation_recording as _cr
+        _cr._note_failure(err, where, tenant_id)
+    except Exception:  # noqa: BLE001
+        logger.warning("stack_call_recording: ws failure not counted: %s", err)
+
+
 class StackCallRecorder:
     """One per through-MOD call. Collects, then writes ONE conversation row.
 

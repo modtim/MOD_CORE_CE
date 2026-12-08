@@ -8,6 +8,15 @@
 #   tier       cpu   = small CPU bases (a few hundred MB each)
 #              accel = GPU/NPU bases (multi-GB; build on a runner with lots of disk)
 #
+# PUBLISHED ARCHITECTURE (BASEFIX 1.1.4, F-3): the public base images through
+# 1.1.3 are linux/amd64 ONLY, including the rows marked `multi` above. The
+# publisher (open-core/publish_base_images.py) pushes the local amd64 image built
+# with `--load`, and `multi` only takes effect in build_node_images.sh when it is
+# NOT run with --load. A real multi-arch index is NOT produced by the current
+# publisher: it pushes only local images (--load = amd64). Publishing `multi`
+# needs a buildx push step in publish_base_images.py (not done yet). Until then,
+# read `multi` as "amd64 now".
+#
 # This file is the single list that open-core/build_node_images.sh
 # (--base-images) and open-core/publish_ce_release.py read. The published ref is
 # <registry>/<namespace>/<image>:<tag>, e.g. ghcr.io/modtim/base-python:3.11, and

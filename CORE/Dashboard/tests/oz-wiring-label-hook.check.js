@@ -53,7 +53,7 @@ for (const key of SHELL_KEYS) {
 const A3_ANCHOR_RE = /<a href="#([a-z-]+)"[^>]*class="[^"]*nav-link[^"]*"/g;
 const ids = [...shell.matchAll(A3_ANCHOR_RE)].map((m) => m[1]);
 assert.ok(!/id="workers-nav-link"/.test(shell), 'no Workers sidebar row (12-01)');
-assert.strictEqual(ids.length, 29, `A3 guard expects 29 nav anchors, got ${ids.length}`);
+assert.strictEqual(ids.length, 30, `A3 guard expects 30 nav anchors (29 + the What's New row appended 1.1.4), got ${ids.length}`);
 for (const key of SHELL_KEYS) {
   const at = shell.match(new RegExp(`<a href="#${key}"[^>]*>`));
   assert.ok(at, `anchor #${key} tag must still parse`);

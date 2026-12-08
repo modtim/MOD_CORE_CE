@@ -91,6 +91,31 @@ if ! dinfo_err="$(docker info 2>&1 >/dev/null)"; then
   exit 2
 fi
 
+# 0b. FIX-CE-INSTALL-STALE-LEFTOVERS-WARN (12-07): a host that ran an earlier MOD install may
+#     still hold its stopped containers and its encrypted storage. A first install over that
+#     fails late with a container-name clash or with an encrypted store that will not mount.
+#     This scan is READ-ONLY and only WARNS (never fails, never deletes, never moves):
+#     it says what it found and the safe choices. Skipped when a MOD container is RUNNING
+#     (that is a re-run or upgrade over a live install, where exited init containers are normal).
+stale_scan() {
+  local running stopped d found="" bases
+  running="$(docker ps --format '{{.Names}}' 2>/dev/null | grep -E '^(my_|mod_)' | head -n 1 || true)"
+  [ -z "$running" ] || return 0
+  stopped="$(docker ps -a --filter status=exited --filter status=created --format '{{.Names}}' 2>/dev/null | grep -E '^(my_|mod_)' | head -n 8 | tr '\n' ' ' || true)"
+  bases="${VERSITYGW_CIPHER_PATH:-/var/lib/mod/versitygw-ciphertext} ${VALKEY_CIPHER_PATH:-/var/lib/mod/valkey-ciphertext} ${QDRANT_CIPHER_PATH:-/var/lib/mod/qdrant-ciphertext}"
+  for d in $bases; do
+    [ -d "$d" ] || continue
+    if [ -n "$(ls -A "$d" 2>/dev/null || true)" ] || ! ls "$d" >/dev/null 2>&1; then found="$found $d"; fi
+  done
+  [ -n "$stopped$found" ] || return 0
+  echo "install.sh: WARN: this computer looks like it already had a MOD install that is not running now. Nothing was changed; this is only a heads-up." >&2
+  [ -z "$stopped" ] || echo "install.sh: WARN: stopped MOD containers from an earlier install: $stopped" >&2
+  [ -z "$found" ] || echo "install.sh: WARN: encrypted storage from an earlier install:$found" >&2
+  echo "install.sh: WARN: your choices. (a) To CONTINUE that install, keep going: this install reuses the storage together with its key at /var/lib/mod/gocryptfs-pass (never delete the key: the data cannot be read without it). (b) For a CLEAN start, move the old pieces ASIDE, never delete them: docker rm the stopped containers named above, and move the storage folders and /var/lib/mod/gocryptfs-pass aside TOGETHER (for example: sudo mv <folder> <folder>.old-\$(date +%F)), then run scripts/install.sh again." >&2
+  return 0
+}
+stale_scan || true
+
 # 1. secrets first (both are idempotent and print key NAMES only)
 # FIX-INSTALL-SH-CHECK-EXIT-CODE-OF-THE-TWO-SECRET-SCRIPTS: a failing secrets script
 #   used to be ignored, so the failure only showed up later as a raw compose
@@ -272,6 +297,19 @@ if [ -f ./scripts/first-run-sidecar.sh ] && [ "$sc_rc" != 0 ]; then
   printf '%s\n' "$sc_out"
   echo "install.sh: STOPPED before starting: the encrypted-storage step (scripts/first-run-sidecar.sh) failed with exit code $sc_rc and printed no sudo line, so the encrypted-storage folders are NOT set up (a later run would fail with 'encrypted mount is not up')." >&2
   echo "install.sh: fix the cause named above, then run scripts/install.sh again (safe to repeat; your answers and passwords are kept)." >&2
+  exit 1
+fi
+# 5a2. FIX-CE-INSTALL-GITGATE-KEY-GAP (12-07): the git-gate key must exist, owned by
+#     uid 10001 at mode 0400, BEFORE compose starts. The one sudo line printed by step 5a
+#     (scripts/first-run-sidecar.sh) now creates it. A normal account cannot create or fix it
+#     itself (/var/lib/mod is root-owned), so if it is still missing or wrong here, stop with
+#     a plain message and the exact line instead of letting compose fail later with a
+#     missing-path error. Only stat is used: no read, nothing printed from the key.
+gk_file="${GIT_GATE_KEY_FILE:-/var/lib/mod/git-gate-key}"; gk_owner="${GIT_GATE_KEY_OWNER:-10001:10001}"
+if [ ! -f "$gk_file" ] || [ "$(stat -c '%u:%g' "$gk_file" 2>/dev/null)" != "$gk_owner" ] || [ "$(stat -c '%a' "$gk_file" 2>/dev/null)" != "400" ]; then
+  echo "install.sh: STOPPED before starting: the git-gate key $gk_file is missing or not owned by $gk_owner with mode 0400, and this user cannot create it (that folder belongs to root)." >&2
+  echo "install.sh: run this one line, then run scripts/install.sh again (safe to repeat; your answers and passwords are kept):" >&2
+  printf '  sudo bash %q\n' "$OVERLAY/scripts/first-run-sidecar.sh" >&2
   exit 1
 fi
 # 5a3. FIX-CE-REBOOT-RECOVERY-ENCSTORE-UNIT-BEFORE-DOCKER-AND-DIR-GUARD: the boot

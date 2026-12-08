@@ -12,8 +12,8 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
-	osExec "os/exec"
 	"os/signal"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -45,7 +45,7 @@ import (
 )
 
 // execCommand wraps exec.CommandContext for testability.
-var execCommand = osExec.CommandContext
+var execCommand = exec.CommandContext
 
 // evalSymlinks wraps filepath.EvalSymlinks for testability.
 var evalSymlinks = filepath.EvalSymlinks
@@ -282,7 +282,24 @@ func main() {
 			// operator passed --allow-downgrade (default off).
 			if v, published, err := releases.PublishIfNewer(pubCtx, binaries, payloadVersion, log,
 				releases.WithAllowDowngrade(*allowDowngrade)); err != nil {
-				log.Warn("release publish failed (non-fatal; will retry on next restart)", "error", err)
+				if errors.Is(err, releases.ErrSigningKeyPending) {
+					// F2: no signing key yet (fresh install: the API provisions
+					// it after we start). Nothing was published; retry in the
+					// background until a key exists, so the release is never
+					// left unsigned and never skipped as "current" unsigned.
+					go func(ver string) {
+						if rv, rp, rerr := releases.RetryPublishUntilSigned(context.Background(), binaries, ver, log,
+							releases.WithAllowDowngrade(*allowDowngrade)); rerr != nil {
+							log.Warn("release publish retry ended", "error", rerr)
+						} else if rp {
+							log.Info("release published (signed) after waiting for the signing key", "version", rv)
+						} else {
+							log.Info("release manifest already current (signed)", "version", rv)
+						}
+					}(payloadVersion)
+				} else {
+					log.Warn("release publish failed (non-fatal; will retry on next restart)", "error", err)
+				}
 			} else if published {
 				log.Info("release published", "version", v)
 			} else {
@@ -637,6 +654,11 @@ func main() {
 		}
 	}, preempt.resumeAll)
 	go wslcSessionTick(ctx) // no-op unless wslcSession is non-nil
+
+	// GS.PSR.11.4 — release key pin store. The manager may offer its release
+	// public key on every heartbeat; the heartbeat checks the fingerprint and
+	// onReleaseKeyOffer pins it (first key wins, see release_pin.go).
+	hb.OnReleaseKey(func(pemPEM, fp string) { onReleaseKeyOffer(log, pemPEM, fp) })
 
 	// GP.8/D-P4: local management web UI (loopback-only, token-gated). Its
 	// pause button sets localPause, which the job loop below checks (see
@@ -2745,16 +2767,20 @@ func verifyDownloadSHA256(path, expectedHex string) error {
 // undecodable signature, or a signature that is not this release key's all
 // refuse the update, so the caller keeps the current binary.
 func verifyDownloadSignature(downloadURL, tmpPath string, client *http.Client, bootstrapToken string, log *slog.Logger) error {
-	if !selfupdate.HasReleaseKey() {
-		log.Error("self-update refused: no release key compiled in", "detail", "this build carries the placeholder release_pub.pem; refusing an unverified binary")
-		return errors.New("no release key compiled in: self-update disabled")
-	}
-
 	// The channel's auth header is forwarded verbatim and never consulted for
 	// trust: a signature made by some other key verifies nothing no matter
 	// what credentials fetched it.
+	// Collect all trusted keys: the compiled key + any pinned from the manager's
+	// heartbeat. Refuse when no key is available at all (fail-closed).
+	keys := selfupdate.TrustedKeys(releasePinStore())
+	if len(keys) == 0 {
+		log.Error("self-update refused: no release key compiled in", "detail", "this build carries the placeholder release_pub.pem; refusing an unverified binary")
+		return errors.New("no release key compiled in: self-update disabled")
+	}
+	// Fetch the sibling <downloadURL>.sig and the artefact bytes, then verify
+	// under any trusted key. Fail closed in every direction.
 	headers := map[string]string{"X-Bootstrap-Token": bootstrapToken}
-	if err := selfupdate.VerifyDownloadedArtifact(downloadURL, tmpPath, client, headers); err != nil {
+	if err := selfupdate.VerifyDownloadedArtifactAny(downloadURL, tmpPath, client, headers, keys); err != nil {
 		log.Error("self-update refused: release signature verification failed", "url", selfupdate.SignatureURL(downloadURL), "error", err)
 		return err
 	}

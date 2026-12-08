@@ -2704,6 +2704,49 @@ def list_curated_base_images(
     from utils.curated_base_images import CURATED_BASE_IMAGES
     return [BaseImageCatalogEntry(**b.to_dict()) for b in CURATED_BASE_IMAGES]
 
+_WIZARD_COLD_LOAD_RE = None
+
+
+def _wizard_status_view(resp):
+    """WIZARD-PREFLIGHT-NO-MODEL (1.1.4): derive the readiness fields from the
+    status the resolver already produced. NO model call, NO extra probe: this
+    only reads the fields of ``resp`` so the endpoint stays as cheap as before.
+
+    state: ready (loaded) | warming (not loaded, cold-load wording: a build
+    still works) | not_configured (no model / base_url bound) | unreachable
+    (everything else: a build would certainly fail). ready is False only for
+    not_configured and unreachable. reason is the plain detail; settings_route
+    and actions are the same Dashboard deep link the 409 body carries.
+    """
+    import re
+    global _WIZARD_COLD_LOAD_RE
+    if _WIZARD_COLD_LOAD_RE is None:
+        # Same words the Workflow Builder's buildPreflight treats as warming.
+        _WIZARD_COLD_LOAD_RE = re.compile(r"cold-load|not currently loaded|warming", re.I)
+    if resp.loaded:
+        state = "ready"
+    elif not resp.model or not resp.base_url:
+        state = "not_configured"
+    elif _WIZARD_COLD_LOAD_RE.search(resp.detail or ""):
+        state = "warming"
+    else:
+        state = "unreachable"
+    resp.state = state
+    resp.ready = state in ("ready", "warming")
+    resp.reason = "" if state == "ready" else (resp.detail or "")
+    if state in ("not_configured", "unreachable"):
+        try:
+            from node_builder.build_dag.submit import (
+                WIZARD_LLM_ACTIONS, WIZARD_LLM_SETTINGS_ROUTE,
+            )
+            resp.settings_route = WIZARD_LLM_SETTINGS_ROUTE
+            resp.actions = [dict(a) for a in WIZARD_LLM_ACTIONS]
+        except Exception:  # pragma: no cover - never fail a status read
+            resp.settings_route = "/?tab=ai#settings"
+            resp.actions = []
+    return resp
+
+
 def wizard_llm_status(
     current_user: models.User = Depends(require_active_and_onboarded_user),
 ):
@@ -2717,6 +2760,14 @@ def wizard_llm_status(
     providers we return loaded=True optimistically — OpenAI, Anthropic,
     etc. are always "loaded" server-side from the client's perspective.
     """
+    return _wizard_status_view(_wizard_llm_status_core(current_user))
+
+
+def _wizard_llm_status_core(
+    current_user,
+):
+    """Resolve the wizard LLM status (the original handler body; see
+    wizard_llm_status for the route docstring)."""
     # CE shim: delegates to the paid resolver on Pro; on CE it resolves BYO /
     # stack-slot wizard config and returns {} ("not configured") otherwise,
     # so this endpoint stays 200 on the CE build (GT.P2.6b, edge E28).

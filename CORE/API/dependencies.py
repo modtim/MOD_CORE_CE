@@ -510,14 +510,14 @@ def require_onboarding_complete(
     return current_user
 
 
-def require_active_and_onboarded_user(
+def _enforce_limits_and_record_principal(
         request: Request,
-        db: Session = Depends(get_db),
-        active_user: models.User = Depends(require_active_user),
-        onboarded_user: models.User = Depends(require_onboarding_complete),
+        db: Session,
+        onboarded_user: models.User,
 ):
-    """A convenience dependency that combines active and onboarded checks.
-    Also applies per-plan rate limiting for the tenant."""
+    """Shared tail of require_active_and_onboarded_user: per-plan / per-key rate
+    limits and principal bookkeeping. Extracted unchanged so the API-key-or-bearer
+    capability gate (require_capability_bearer_or_api_key) applies the SAME limits."""
     # FX.106 (owner Q93=A) — per-plan + per-API-key rate limits, app
     # level. Platform admins bypass it exactly like the pre-existing
     # per-plan cap (operators administering the platform are not a
@@ -614,6 +614,61 @@ def require_active_and_onboarded_user(
     except Exception:
         pass  # never fail a request over bookkeeping
     return onboarded_user
+
+
+def require_active_and_onboarded_user(
+        request: Request,
+        db: Session = Depends(get_db),
+        active_user: models.User = Depends(require_active_user),
+        onboarded_user: models.User = Depends(require_onboarding_complete),
+):
+    """A convenience dependency that combines active and onboarded checks.
+    Also applies per-plan rate limiting for the tenant."""
+    return _enforce_limits_and_record_principal(request, db, onboarded_user)
+
+
+def require_capability_bearer_or_api_key(
+        resource_type: Optional[models.ResourceType], capability_name: Optional[str]):
+    """
+    Like require_capability, but the caller may authenticate with a Bearer
+    token OR an API key (through require_bearer_or_api_key, so key expiry,
+    app-scope policy, the owner gate and the tenant IP allowlist all apply).
+
+    Used ONLY by the few service routes that machine callers need (secrets
+    create / delete). Everything else keeps the bearer-only
+    require_capability. The caller's capability is still checked with the same
+    authorize() resolver; an API key acts as its owning user and has exactly
+    that user's role capabilities. Interactive (Bearer) callers keep the
+    onboarding requirement; a service key owner is not onboarded by a person.
+    """
+    def dependency(
+            request: Request,
+            db: Session = Depends(get_db),
+            current_user: models.User = Depends(require_bearer_or_api_key),
+    ) -> models.User:
+        if current_user.status != models.UserStatus.ACTIVE:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN, detail="Inactive user")
+        if getattr(request.state, "auth_channel", None) != "programmatic" \
+                and not current_user.onboarding_complete:
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Onboarding must be completed to access this resource.",
+            )
+        limited = _enforce_limits_and_record_principal(request, db, current_user)
+        if not isinstance(limited, models.User):
+            return limited  # canonical 429 Response from the rate guard
+        if resource_type is None:
+            return current_user  # per-resource check happens in the service layer
+        from resource_permissions import authorize
+        if authorize(db, current_user, resource_type, capability_name):
+            return current_user
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"User does not have the required '{resource_type.value}:{capability_name}' capability.",
+        )
+
+    return dependency
 
 
 # ---------------------------------------------------------------------------

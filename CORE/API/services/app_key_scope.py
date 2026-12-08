@@ -39,7 +39,13 @@ logger = logging.getLogger(__name__)
 #   cog        — {cog_id} in allowed_folder_ids or a descendant thereof
 #   own-app    — {app_id} path param must equal the key's app_id
 #   app-stack  — {stack_id} must be the App's own target stack (same tenant,
-#                not torn down) and {service} its target stack_service
+#                not torn down) and {service} its target stack_service; OR
+#                (12-06.APP-STACKCALL-VIA-GRANT) ANOTHER same-tenant stack that
+#                has a call grant naming this App (caller_kind=app) whose
+#                allowed_rules (if any) cover this service/method/path. The
+#                grant is required in BOTH modes: ``stacks.call_grants_enforce``
+#                = observe never widens an App's scope, it only governs the
+#                later grant check for callers that scope already admitted.
 #
 # Template extensions (compiled by _compile_rule): ``{name:seg}`` = exactly
 # one non-empty path segment (no ``/``); a TRAILING ``/{name:opt}`` = the
@@ -939,8 +945,40 @@ def app_capability_enabled(app, name: str) -> bool:
     return isinstance(caps, dict) and caps.get(name) is True
 
 
+def _app_cross_stack_grant_reason(db, app, params: dict, method) -> Optional[str]:
+    """12-06.APP-STACKCALL-VIA-GRANT: an App may stack-call a stack other than
+    its own target ONLY through a call grant naming that App on that stack
+    (same tenant: the caller checked tenant + torn_down before calling here).
+    Default-deny: no grant row, no covering rule, or a path that fails
+    normalization -> ``stack_not_allowed`` (same sentence as before, nothing
+    about the target is revealed). Path-level ``allowed_rules`` are applied
+    HERE, strictly, in both observe and enforce mode."""
+    import models
+    from fastapi import HTTPException as _HTTPException
+    from services import stack_call_grants as _G
+    from services.stack_call_shared import _normalize_path
+    try:
+        sid = int(params["stack_id"])
+        stack = (db.query(models.PersistentStack)
+                 .filter(models.PersistentStack.id == sid).first())
+        if stack is None or stack.tenant_id != app.tenant_id:
+            return "stack_not_allowed"
+        rows = _G._caller_rows(db, stack, "app", int(app.id))
+        if not rows:
+            return "stack_not_allowed"
+        norm = _normalize_path(params.get("path") or "", "")
+    except _HTTPException:
+        return "stack_not_allowed"
+    except (KeyError, TypeError, ValueError):
+        return "stack_not_allowed"
+    if not _G.grants_allow(rows, params.get("service"), method, norm):
+        return "stack_not_allowed"
+    return None
+
+
 def _scope_violation(db, app, kind: str, params: dict, own_app_id,
-                     tenant_id=None, *, pinned_stack_id=None) -> Optional[str]:
+                     tenant_id=None, *, pinned_stack_id=None,
+                     method=None) -> Optional[str]:
     """Per-kind scope check body. Returns the denial reason, or None if allowed.
 
     ``pinned_stack_id`` is the stack-key own-stack pin (the key row's
@@ -1028,7 +1066,8 @@ def _scope_violation(db, app, kind: str, params: dict, own_app_id,
             return "stack_not_allowed"
         if getattr(app, "target_kind", None) != "stack-service" \
                 or app.stack_id != sid:
-            return "stack_not_allowed"
+            # not the App's own target: only via a call grant naming this App
+            return _app_cross_stack_grant_reason(db, app, params, method)
         if params.get("service") != app.stack_service:
             return "stack_service_not_allowed"
         return None
@@ -1071,7 +1110,9 @@ def check_scope_for_app(db, app, rule_kind: str, path_params: dict,
             or getattr(app, "status", None) != "active":
         _deny(db, request, shim, None, "app_missing_or_inactive", tenant_id)
     reason = _scope_violation(db, app, rule_kind, path_params or {},
-                              getattr(app, "id", None), tenant_id)
+                              getattr(app, "id", None), tenant_id,
+                              method=(_request_method(request)
+                                      if request is not None else None))
     if reason is not None:
         _deny(db, request, shim, None, reason, tenant_id)
 
@@ -1114,7 +1155,7 @@ def check_app_scope(db, request, api_key) -> None:
 
     rule, params = match
     reason = _scope_violation(db, app, rule.resource_kind, params, api_key.app_id,
-                              tenant_id)
+                              tenant_id, method=method)
     if reason is not None:
         # FIX-SCARECROW-SMALL-ASKS-113 (ask 1): the stack-call kinds answer a
         # plain sentence (see the constant's comment: 403 unchanged, audit

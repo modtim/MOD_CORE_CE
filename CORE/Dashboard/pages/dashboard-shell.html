@@ -28,7 +28,7 @@
                  to package.json "version" so they cannot drift. Edition-neutral on
                  purpose: the same shell ships in paid builds, and the edition badge
                  already comes from the existing edition logic (js/license-widget.js). -->
-            <span id="shell-product-version" class="ml-3 text-xs font-mono text-gray-400">v1.1.3</span>
+            <a id="shell-product-version" href="#changelog" title="See what is new in this release" class="ml-3 text-xs font-mono text-gray-600 underline underline-offset-2 hover:text-primary">v1.1.4</a>
         </div>
         <div class="flex-1 overflow-y-auto">
             <nav id="sidebar-nav" class="px-4 py-6">
@@ -203,6 +203,10 @@
                 <a href="#settings" id="settings-nav-link" class="nav-link mt-2 items-center px-4 py-3 text-gray-700 rounded-lg hover:bg-slate-200 transition-colors duration-200" style="display:none">
                     <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5"><path d="M12.22 2h-.44a2 2 0 0 0-2 2v.18a2 2 0 0 1-1 1.73l-.43.25a2 2 0 0 1-2 0l-.15-.08a2 2 0 0 0-2.73.73l-.22.38a2 2 0 0 0 .73 2.73l.15.1a2 2 0 0 1 0 2l-.15-.08a2 2 0 0 0-.73 2.73l.22.38a2 2 0 0 0 2.73.73l.15-.08a2 2 0 0 1 2 0l.43.25a2 2 0 0 1 1 1.73V20a2 2 0 0 0 2 2h.44a2 2 0 0 0 2-2v-.18a2 2 0 0 1 1-1.73l.43-.25a2 2 0 0 1 2 0l.15.08a2 2 0 0 0 2.73-.73l-.22-.38a2 2 0 0 0-.73-2.73l-.15-.08a2 2 0 0 1 0-2l-.15-.08a2 2 0 0 0 .73-2.73l-.22-.38a2 2 0 0 0-2.73-.73l-.15.08a2 2 0 0 1-2 0l-.43-.25a2 2 0 0 1-1-1.73V4a2 2 0 0 0-2-2z"/><circle cx="12" cy="12" r="3"/></svg>
                     <span class="ml-3" data-theme-key="settings">Settings</span>
+                </a>
+                            <a href="#changelog" id="changelog-nav-link" title="What is new in this release" class="nav-link mt-2 flex items-center px-4 py-3 text-gray-700 rounded-lg hover:bg-slate-200 transition-colors duration-200">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="w-5 h-5"><path d="M12 3l1.9 5.8H20l-4.9 3.6 1.9 5.8L12 14.6 7 18.2l1.9-5.8L4 8.8h6.1z"/></svg>
+                    <span class="ml-3">What's New</span>
                 </a>
             </nav>
         </div>

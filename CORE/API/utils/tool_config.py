@@ -240,7 +240,7 @@ def stack_provider_error(tool: str) -> Optional[str]:
     return None
 
 
-def stack_custom_base_url(st, db) -> Optional[str]:
+def stack_custom_base_url(st, db, model: Optional[str] = None) -> Optional[str]:
     """A reachable base URL for a NON-managed Persistent Stack: mesh
     MagicDNS name of the serving service, else the legacy published port,
     else the hosting worker's advertised address.
@@ -248,4 +248,4 @@ def stack_custom_base_url(st, db) -> Optional[str]:
     Single copy (2400GX-ceLLM): services.stack_model_endpoint is CE-allowed,
     so BOTH editions call it directly — no `_paid()` branch, no None on CE."""
     from services.stack_model_endpoint import custom_base_url
-    return custom_base_url(st, db)
+    return custom_base_url(st, db, model=model)

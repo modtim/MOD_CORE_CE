@@ -458,15 +458,15 @@ async def lifespan(app):
         # interactively. Owner owner 11-25: yes, public, no cap, no licence
         # gate. Idempotent + fail-safe, on-prem/CE only (never SaaS).
         ("seed_ce_cli_client", _startup_seed_ce_cli_client),
-        # CE-CHANGELOG-113-SEED — CE: a fresh CE install has no ChangelogEntry
+        # CE-CHANGELOG-114-SEED — CE: a fresh CE install has no ChangelogEntry
         # rows, so the What's New page and GET /v1/changelog show nothing until
-        # an admin authors notes. Land the owner-approved 1.1.3 release note
-        # (the text of the CE overlay CHANGELOG.md 1.1.3 section, embedded in
-        # seed_ce_changelog_113.py) as a published user_facing row on boot.
+        # an admin authors notes. Land the owner-approved 1.1.4 release note
+        # (the text of the CE overlay CHANGELOG.md 1.1.4 section, embedded in
+        # seed_ce_changelog_114.py) as a published user_facing row on boot.
         # Idempotent (slug + version check) and CE-only (is_ce_edition gate:
         # paid keeps its admin-authored feed and its original wording, never
         # seeded from here).
-        ("seed_ce_changelog_113", _startup_seed_ce_changelog_113),
+        ("seed_ce_changelog_114", _startup_seed_ce_changelog_114),
         # V112-CE-RAG-NODES-1130 — CE: RAG Export has no CORE/Metadata definition
         # file, so the node scan can never create it; its paid seeder
         # (seed_export_pipeline_nodes.py) is CE-denied because it also seeds LoRA
@@ -826,7 +826,7 @@ app = FastAPI(
     # pin test (test_helm_chart_version_matches_product.py) and the release
     # stamp read. No runtime file needed in the API image: the env default
     # keeps the container honest even when Dashboard/package.json is absent.
-    version=os.getenv("PRODUCT_VERSION", "1.1.3"),
+    version=os.getenv("PRODUCT_VERSION", "1.1.4"),
     # GSEC R-014: docs are gated by the `api.public_docs_enabled` platform
     # setting (default OFF). FastAPI's built-in docs_url/redoc_url/openapi_url
     # are disabled and re-created as explicit, setting- and admin-gated routes
@@ -994,6 +994,12 @@ async def _handle_http_exception(request: Request, exc: _StarletteHTTPException)
             body = {"detail": detail, "code": detail}
         else:
             body = {"detail": detail}
+        # Optional extra top-level fields an exception may carry (additive;
+        # never overrides `detail` / `code`).
+        _extra = getattr(exc, "extra_body", None)
+        if isinstance(_extra, dict):
+            for _k, _v in _extra.items():
+                body.setdefault(_k, _v)
         return JSONResponse(
             status_code=exc.status_code,
             content=body,
@@ -1477,7 +1483,7 @@ def product_version_route():
     PRODUCT_VERSION env the app version and the Dashboard stamp follow;
     default pinned to CORE/Dashboard/package.json "version" by test.
     """
-    return {"product_version": os.getenv("PRODUCT_VERSION", "1.1.3")}
+    return {"product_version": os.getenv("PRODUCT_VERSION", "1.1.4")}
 
 
 def _is_saas():
@@ -1582,9 +1588,10 @@ def release_pubkey_endpoint():
     Vault has no key yet (sealed/unreachable/not provisioned) — never the
     private key, never an error that leaks Vault internals."""
     from fastapi.responses import PlainTextResponse
-    # 1788 CE carve: services/release_key_bootstrap.py is paid. With it absent
-    # this environment provisions no release signing key, which is exactly the
-    # 404 below — the same response an unprovisioned key already gets.
+    # services/release_key_bootstrap.py is in CE since 1.1.4 (per-install worker
+    # update signing). The optional lookup stays: an edition without the module
+    # provisions no key, which is exactly the 404 below — the same response an
+    # unprovisioned key already gets.
     from utils.paid_import import optional_paid
     release_key_bootstrap = optional_paid("services.release_key_bootstrap")
     pub = release_key_bootstrap.get_public_key() if release_key_bootstrap else None
@@ -3435,6 +3442,27 @@ try:
 except ImportError:
     logger.warning("tenant_llm_api router not available — route disabled")
 
+# Capacity pools (paid): /v1/llm/models/{id}/state|wake|sleep. Same optional_paid
+# seam as the routers above; absent in CE = route not offered (404).
+_capacity_llm_layer_router = _paid_import.optional_paid("routers.capacity_llm_layer")
+if _capacity_llm_layer_router is not None:
+    app.include_router(_capacity_llm_layer_router.router, prefix="/v1",
+                       dependencies=[_Depends(_tenant_lifecycle_gate)])
+
+# CAP-9 (paid): /v1/llm/capacity roles, pools, replicas, budgets CRUD. Same
+# optional_paid seam; absent in CE = no routes.
+_capacity_pools_router = _paid_import.optional_paid("routers.capacity_pools")
+if _capacity_pools_router is not None:
+    app.include_router(_capacity_pools_router.router, prefix="/v1",
+                       dependencies=[_Depends(_tenant_lifecycle_gate)])
+
+# CAP-13 (PAID, owner 12-05): served-model aliases /v1/llm/aliases. The router file
+# is Paid (manifest deny); optional_paid -> None in CE, route simply absent.
+_model_aliases_router = optional_paid("routers.model_aliases")
+if _model_aliases_router is not None:
+    app.include_router(_model_aliases_router.router, prefix="/v1",
+                       dependencies=[_Depends(_tenant_lifecycle_gate)])
+
 # 2400GX-n6 (30.4.5) — generic through-MOD stack call route:
 # /v1/stacks/{id}/services/{svc}/call/{path} (streamed; basic proxy is CE).
 try:
@@ -3684,6 +3712,15 @@ try:
     router_mapping.append((mesh_acl_config.router, ""))
 except ImportError:
     pass  # mesh_acl_config router not available
+
+# 12-02.MESH-ANCHORS-L leg 1 — read-only anchor list (platform-admin).
+# routers/mesh_anchors.py + services/mesh_anchor_health.py are manifest-denied
+# (CORE/API/routers/mesh_*.py / CORE/API/services/mesh_*.py), so CE never mounts it.
+try:
+    from routers import mesh_anchors
+    router_mapping.append((mesh_anchors.router, ""))
+except ImportError:
+    pass  # mesh_anchors router not available
 
 # add-multi-region-mesh — interim ingress mode + direct data URLs (§8.5)
 mesh_ingress = optional_paid("routers.mesh_ingress")  # routers/mesh_ingress.py is Paid (manifest deny)
@@ -4568,16 +4605,16 @@ def _startup_seed_ce_cli_client():
                        type(exc).__name__)
 
 
-def _startup_seed_ce_changelog_113():
-    """CE-CHANGELOG-113-SEED — CE: land the 1.1.3 What's New row on boot.
+def _startup_seed_ce_changelog_114():
+    """CE-CHANGELOG-114-SEED — CE: land the 1.1.4 What's New row on boot.
 
     A fresh CE install has no ChangelogEntry rows, so the What's New page
     and GET /v1/changelog show nothing until an admin authors notes. The
-    owner-approved 1.1.3 release text lives in the CE overlay CHANGELOG.md
-    (shipped verbatim at the extract root); seed_ce_changelog_113.py embeds
+    owner-approved 1.1.4 release text lives in the CE overlay CHANGELOG.md
+    (shipped verbatim at the extract root); seed_ce_changelog_114.py embeds
     that section and `ensure(db)` inserts it once as a published
     user_facing row. Idempotent: skips when a row with the entry's slug or
-    version already exists (an admin-authored 1.1.3 note or a second boot
+    version already exists (an admin-authored 1.1.4 note or a second boot
     never duplicates it). CE-only: the is_ce_edition() gate keeps paid
     trees byte-identical — paid keeps its admin-authored feed and its
     original wording. Fail-safe: any error is logged, never raised, so
@@ -4585,19 +4622,19 @@ def _startup_seed_ce_changelog_113():
     """
     from utils.paid_import import is_ce_edition
     if not is_ce_edition():
-        logger.info("seed_ce_changelog_113: paid edition — skipped")
+        logger.info("seed_ce_changelog_114: paid edition — skipped")
         return
     try:
-        import seed_ce_changelog_113
+        import seed_ce_changelog_114
         db = SessionLocal()
         try:
-            created = seed_ce_changelog_113.ensure(db)
-            logger.info("seed_ce_changelog_113: %s",
-                        "created 1.1.3 row" if created else "1.1.3 row already present")
+            created = seed_ce_changelog_114.ensure(db)
+            logger.info("seed_ce_changelog_114: %s",
+                        "created 1.1.4 row" if created else "1.1.4 row already present")
         finally:
             db.close()
     except Exception as exc:
-        logger.warning("seed_ce_changelog_113: seeding skipped (non-fatal): %s",
+        logger.warning("seed_ce_changelog_114: seeding skipped (non-fatal): %s",
                        type(exc).__name__)
 
 
@@ -7059,7 +7096,12 @@ def _startup_release_key_bootstrap():
     if _rkb is None:
         logger.info("release_key_bootstrap not in this edition")
         return
-    ensure_release_key = _rkb.ensure_release_key
+    # F30: retry in the background while the vault-agent token / Vault is not
+    # ready yet (previously one attempt per boot, so a late token needed an
+    # API recreate). Daemon thread: never blocks or fails startup.
+    ensure_release_key = getattr(
+        _rkb, "ensure_release_key_with_retry", _rkb.ensure_release_key,
+    )
     threading.Thread(
         target=ensure_release_key, name="release-key-bootstrap", daemon=True,
     ).start()

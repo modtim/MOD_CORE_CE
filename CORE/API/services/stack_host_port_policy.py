@@ -26,9 +26,8 @@ reaches an exposed stack service ONLY through its published host port
 (`x-mod.host_ports` host:any), so refusing it would break stack-call and App
 routes. In observe mode a publishing spec is allowed and logs the loud
 WARNING once per stack+service per process. Enforce is flipped on by the
-owner only after a MOD-internal dial path exists (tracker
-12-01.MOD-ONLY-INGRESS-INTERNAL-DIAL); in enforce mode everything below
-applies unchanged.
+owner only after MOD can reach stack services without a published host
+port; in enforce mode everything below applies unchanged.
 
 Existing deployed stacks keep running; in enforce mode the refusal applies at
 the next definition PUT / deploy. Pure functions, no router imports (import-safe).

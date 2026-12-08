@@ -138,8 +138,8 @@ return Promise.all([_hideCeComplianceNav(), _hideCePaidComplianceNav(),
 }
 
 // What a CE install keeps in the sidebar: the core rows only.
-const CE_CORE_ROWS = ['help-nav-link', 'logs-nav-link', 'permissions-nav-link',
-    'settings-nav-link', 'system-nav-link', 'users-nav-link'];
+const CE_CORE_ROWS = ['changelog-nav-link', 'help-nav-link', 'logs-nav-link', 'permissions-nav-link',
+    'settings-nav-link', 'system-nav-link', 'users-nav-link']; // changelog-nav-link: What's New row (1.1.4, visible to everyone)
 // Rows updateUIVisibility hides unconditionally (consolidated into a hub / retired).
 const HIDDEN_BY_OWN_BLOCK = ['admin-nodes-nav-link', 'admin-plans-nav-link',
     'gpu-pool-nav-link', 'payments-admin-nav-link', 'pricing-nav-link', 'stack-billing-nav-link',

@@ -89,6 +89,7 @@ func (r *DockerRuntime) ListVolumes(ctx context.Context) ([]Volume, error) {
 	if err != nil {
 		return nil, err
 	}
+	sizes := r.volumeSizes(ctx)
 	out := make([]Volume, 0, len(resp.Volumes))
 	for _, v := range resp.Volumes {
 		if v == nil {
@@ -99,9 +100,40 @@ func (r *DockerRuntime) ListVolumes(ctx context.Context) ([]Volume, error) {
 			Name:      v.Name,
 			CreatedAt: createdAt,
 			Labels:    v.Labels,
+			Size:      sizes[v.Name],
 		})
 	}
 	return out, nil
+}
+
+// diskUsager is the optional `system df` call. The real docker client has
+// it; narrower fakes do not, and then sizes are simply unknown (0).
+type diskUsager interface {
+	DiskUsage(ctx context.Context, options types.DiskUsageOptions) (types.DiskUsage, error)
+}
+
+// volumeSizes returns on-disk bytes per volume name from `system df`
+// (best effort; a failure or a missing size leaves the volume at 0 =
+// unknown, never blocks the plan). Bounded by its own timeout because df
+// walks every volume.
+func (r *DockerRuntime) volumeSizes(ctx context.Context) map[string]int64 {
+	du, ok := r.d.(diskUsager)
+	if !ok {
+		return nil
+	}
+	cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	usage, err := du.DiskUsage(cctx, types.DiskUsageOptions{Types: []types.DiskUsageObject{types.VolumeObject}})
+	if err != nil {
+		return nil
+	}
+	out := make(map[string]int64, len(usage.Volumes))
+	for _, v := range usage.Volumes {
+		if v != nil && v.UsageData != nil && v.UsageData.Size > 0 {
+			out[v.Name] = v.UsageData.Size
+		}
+	}
+	return out
 }
 
 // ListNetworks returns every local network; Attached counts the containers

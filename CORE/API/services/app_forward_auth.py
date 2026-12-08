@@ -1234,6 +1234,18 @@ def _verify_assertion(token, *, aud, subject_claims: dict, tenant_id,
         if not isinstance(jti, str) or not jti:
             raise AppAssertionError("assertion_invalid")
         now = int(time.time())
+        # Shared store (CAP-8) when this build ships it: True = replay,
+        # False = first sighting, None/absent = use the per-process dict below.
+        try:
+            from services import assertion_replay_store as _shared_replay
+        except ImportError:
+            _shared_replay = None
+        if _shared_replay is not None:
+            _seen = _shared_replay.consume(jti, int(claims["exp"]), now)
+            if _seen is True:
+                raise AppAssertionError("assertion_invalid")
+            if _seen is False:
+                return claims
         with _ASSERTION_REPLAY_LOCK:
             for seen in [k for k, exp in _ASSERTION_REPLAY.items()
                          if exp <= now or exp - now > ASSERTION_REPLAY_WINDOW_SECONDS]:

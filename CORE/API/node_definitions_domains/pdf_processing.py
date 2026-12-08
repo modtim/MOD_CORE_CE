@@ -21,7 +21,7 @@ Posture notes
 - `MOD_SEED_BUNDLED_NODES` gates the INSERT path only (open-core-tier-structure
   §4.1), exactly as `seed_converters.py` does — existing rows are never deleted.
 - One container serves four operations, selected by the `PDF_OP` env var
-  (`CORE/DockerContainers/pdf-processor/Dockerfile:343` reads
+  (`CORE/DockerContainers/pdf-processor/Dockerfile:415` reads
   `os.getenv("PDF_OP", "extract")`). The user-facing knobs live in the nested
   `configuration_schema.extra_variables` map (the orchestrator
   `CORE/API/services/workflow_orchestrator.py:253` name-matches run-level
@@ -58,7 +58,7 @@ DOCKERFILE_PATH = "CORE/DockerContainers/pdf-processor/Dockerfile"
 PROCESS_TYPE = "CPU"
 BATCH_MODE = "batch"
 
-# The ops the pdf-processor entrypoint dispatches on (Dockerfile:343 reads
+# The ops the pdf-processor entrypoint dispatches on (Dockerfile:415 reads
 # `os.getenv("PDF_OP", "extract")` and fails loudly on anything else). Each
 # spec pins PDF_OP as a FLAT top-level configuration_schema key (a sibling of
 # extra_variables), NOT inside extra_variables: it is injected at dispatch by

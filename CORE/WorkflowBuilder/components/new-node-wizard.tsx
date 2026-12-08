@@ -1,6 +1,6 @@
 "use client";
 import { wbNavLabel } from "@/lib/product-names";
-import { apiUrl } from "@/lib/runtime-config";
+import { apiUrl, dashboardUrl } from "@/lib/runtime-config";
 
 import { useState, useCallback, useEffect, useMemo, useRef, useReducer } from "react";
 import {
@@ -12,6 +12,7 @@ import {
   buildSynthesizeContract,
   classifySynthFailure,
   buildPreflight,
+  wizardEntryGate,
   type ChatMessage,
   type RepoCandidate,
 } from "@/lib/describe-chat";
@@ -787,6 +788,29 @@ export function formatTierHint(
   };
 }
 
+// WIZDAY1: actions carried by the 409 wizard_llm_not_configured body. The
+// route is a Dashboard path (today "/?tab=ai#settings": Settings > AI
+// Configuration, whose first tab is the Node Wizard slot). Only same-app
+// absolute paths are accepted so a malformed body can never navigate away.
+export type WizardLlmAction = { id: string; label: string; route: string };
+
+export function parseWizardLlmActions(raw: unknown): WizardLlmAction[] {
+  if (!Array.isArray(raw)) return [];
+  const out: WizardLlmAction[] = [];
+  for (const a of raw) {
+    if (a && typeof a.id === "string" && typeof a.label === "string"
+        && typeof a.route === "string" && a.route.startsWith("/")
+        && !a.route.startsWith("//")) {
+      out.push({ id: a.id, label: a.label, route: a.route });
+    }
+  }
+  return out;
+}
+
+export function openWizardLlmAction(a: WizardLlmAction): void {
+  window.open(`${dashboardUrl()}${a.route}`, "_blank", "noopener");
+}
+
 export default function NewNodeWizard({ open, onClose, accessToken, onNodeCreated, resumeTaskId, resumeNodeName, resumeWizardSeed, onDeferGeneration, onSwitchToWorkflow, editNodeId, editNodeName, costBasis: costBasisIn }: NewNodeWizardProps) {
   // Hydrate on first mount. Every state below seeds from localStorage
   // when present so a remount of this component (for whatever reason
@@ -1167,6 +1191,14 @@ export default function NewNodeWizard({ open, onClose, accessToken, onNodeCreate
     detail: string;
     size_bytes?: number;
   } | null>(null);
+  // WIZARD-PREFLIGHT-NO-MODEL (1.1.4): did the first status read land, did it
+  // fail, and a tick bumped when the user comes back to this tab (e.g. from
+  // Settings) so the block lifts without a reload.
+  const [llmStatusChecked, setLlmStatusChecked] = useState(false);
+  const [llmStatusFetchFailed, setLlmStatusFetchFailed] = useState(false);
+  const [llmRecheckTick, setLlmRecheckTick] = useState(0);
+  const [llmStatusActions, setLlmStatusActions] = useState<WizardLlmAction[]>([]);
+  const [llmSettingsRoute, setLlmSettingsRoute] = useState("");
 
   // Worker-side reachability ping state. Clicking "check worker" on
   // the Source step dispatches a diagnostic Containerizer task that
@@ -1926,6 +1958,10 @@ export default function NewNodeWizard({ open, onClose, accessToken, onNodeCreate
   // row list. User can edit or remove before dispatch.
   const [glueArtifact, setGlueArtifact] = useState<GlueArtifact | null>(null);
   const [generationError, setGenerationError] = useState<string | null>(null);
+  // WIZDAY1: the structured 409 wizard_llm_not_configured body carries two
+  // actions (use a stack model / use my own endpoint). Rendered as buttons
+  // under the error; each opens the Dashboard AI-configuration screen.
+  const [wizardLlmActions, setWizardLlmActions] = useState<WizardLlmAction[]>([]);
   const [generatedDockerfile, setGeneratedDockerfile] = useState("");
   const [generatedEntrypoint, setGeneratedEntrypoint] = useState("");
   const [generatedBuildPush, setGeneratedBuildPush] = useState("");
@@ -2136,7 +2172,10 @@ export default function NewNodeWizard({ open, onClose, accessToken, onNodeCreate
         const resp = await authenticatedFetch(`${API_URL}/nodes/wizard-llm-status`, {
           headers: { Accept: "application/json" },
         });
-        if (!resp.ok) return;
+        if (!resp.ok) {
+          if (!cancelled) { setLlmStatusChecked(true); setLlmStatusFetchFailed(true); }
+          return;
+        }
         const data = await resp.json();
         if (cancelled) return;
         setLlmStatus({
@@ -2145,7 +2184,17 @@ export default function NewNodeWizard({ open, onClose, accessToken, onNodeCreate
           detail: data.detail || "",
           size_bytes: data.size_bytes,
         });
-      } catch {}
+        setLlmStatusChecked(true);
+        setLlmStatusFetchFailed(false);
+        setLlmStatusActions(parseWizardLlmActions(data.actions));
+        setLlmSettingsRoute(
+          typeof data.settings_route === "string"
+            && data.settings_route.startsWith("/") && !data.settings_route.startsWith("//")
+            ? data.settings_route : "",
+        );
+      } catch {
+        if (!cancelled) { setLlmStatusChecked(true); setLlmStatusFetchFailed(true); }
+      }
     };
     poll();
     const id = window.setInterval(() => {
@@ -2153,7 +2202,56 @@ export default function NewNodeWizard({ open, onClose, accessToken, onNodeCreate
       poll();
     }, 10000);
     return () => { cancelled = true; window.clearInterval(id); };
-  }, [open, accessToken, llmStatus?.loaded]);
+  }, [open, accessToken, llmStatus?.loaded, llmRecheckTick]);
+
+  // WIZARD-PREFLIGHT-NO-MODEL: re-read the status when the user returns to this
+  // tab (they were sent to Settings > AI Configuration to bind a model), so the
+  // block lifts without a reload. A failed or unconfigured status is also
+  // re-read by the 10 s interval above.
+  useEffect(() => {
+    if (!open) return;
+    const bump = () => {
+      if (typeof document !== "undefined" && document.visibilityState === "hidden") return;
+      setLlmRecheckTick((t) => t + 1);
+    };
+    window.addEventListener("focus", bump);
+    document.addEventListener("visibilitychange", bump);
+    return () => {
+      window.removeEventListener("focus", bump);
+      document.removeEventListener("visibilitychange", bump);
+    };
+  }, [open]);
+
+  // WIZARD-PREFLIGHT-NO-MODEL: the ENTRY gate. Image-only sources never call the
+  // wizard model, so only the other sources (script, Dockerfile, repo, describe)
+  // are stopped. The submit-time buildPreflight and the 409 body stay as a
+  // backstop.
+  const llmGate = wizardEntryGate(llmStatus, {
+    checked: llmStatusChecked,
+    fetchFailed: llmStatusFetchFailed,
+    needsLlm: sourceType !== "image",
+  });
+  // Test hook (same family as mod.wizard.autoMode): the e2e fixture sets
+  // mod.wizard.skipLlmPreflight=true so the long-standing specs that walk the
+  // whole wizard on a room with no model bound keep reaching the submit-time
+  // backstop. Real users never set it; the entry-block spec sets it to false.
+  const llmPreflightSkipped = (() => {
+    try {
+      return typeof window !== "undefined"
+        && window.localStorage.getItem("mod.wizard.skipLlmPreflight") === "true";
+    } catch {
+      return false;
+    }
+  })();
+  const llmBlocked = llmGate.state === "blocked" && !llmPreflightSkipped;
+  // Locks every source tab that needs the model: no typing, no clicking, no
+  // focus, until the model is bound (the blocker card above explains why).
+  // (`inert` is not in React 18's attribute types: the object is cast so the
+  // spread type-checks; at runtime the attributes land on the element.)
+  const llmLockProps = (llmBlocked
+    ? { inert: "", "aria-disabled": true, "data-llm-blocked": "true" }
+    : {}) as unknown as { "aria-disabled"?: boolean };
+  const llmLockClass = llmBlocked ? " opacity-40 pointer-events-none select-none" : "";
 
   const resetForm = useCallback(() => {
     setCurrentStep("Source");
@@ -2192,6 +2290,7 @@ export default function NewNodeWizard({ open, onClose, accessToken, onNodeCreate
     setTaskId(null);
     setIsGenerating(false);
     setGenerationError(null);
+    setWizardLlmActions([]);
     setGeneratedDockerfile("");
     setGeneratedEntrypoint("");
     setGeneratedBuildPush("");
@@ -2317,6 +2416,9 @@ export default function NewNodeWizard({ open, onClose, accessToken, onNodeCreate
         // Syntax errors block advancement — catch them here before
         // firing the (expensive) LLM analysis call on broken code.
         if (syntaxError) return false;
+        // WIZARD-PREFLIGHT-NO-MODEL: no usable wizard model -> Next never
+        // enables for a source that needs it (image sources are exempt).
+        if (llmBlocked) return false;
         if (sourceType === "image") {
           if (dockerImage.trim().length === 0) return false;
           // Block on a definitively-bad ref. exists=null is "we
@@ -3540,6 +3642,7 @@ export default function NewNodeWizard({ open, onClose, accessToken, onNodeCreate
 
     setIsSubmitting(true);
     setGenerationError(null);
+    setWizardLlmActions([]);
     try {
       const resp = await authenticatedFetch(`${API_URL}/woodsman/build-and-register-node`, {
         method: "POST",
@@ -3563,6 +3666,9 @@ export default function NewNodeWizard({ open, onClose, accessToken, onNodeCreate
             // this install) / wizard_llm_not_configured (no AI model set for the
             // wizard): the API's message already says what to do next.
             friendly = detail.message;
+            if (detail.code === "wizard_llm_not_configured") {
+              setWizardLlmActions(parseWizardLlmActions(detail.actions));
+            }
           } else if (typeof detail === "string") {
             friendly = detail;
           }
@@ -4433,6 +4539,21 @@ export default function NewNodeWizard({ open, onClose, accessToken, onNodeCreate
                 {generationError}
               </div>
             )}
+            {wizardLlmActions.length > 0 && (
+              <div className="flex flex-wrap gap-2" data-testid="wizard-llm-actions">
+                {wizardLlmActions.map((a) => (
+                  <button
+                    key={a.id}
+                    type="button"
+                    data-testid={`wizard-llm-action-${a.id}`}
+                    className="rounded-md border border-red-300 bg-white px-3 py-1.5 text-xs font-medium text-red-900 hover:bg-red-100"
+                    onClick={() => openWizardLlmAction(a)}
+                  >
+                    {a.label}
+                  </button>
+                ))}
+              </div>
+            )}
             <div className="grid grid-cols-2 gap-2 text-[11px]">
               {/* Per-phase indicator. ✓ = complete, … = currently
                   running, · = pending. Previously this rendered
@@ -4713,6 +4834,63 @@ export default function NewNodeWizard({ open, onClose, accessToken, onNodeCreate
               </div>
             )}
 
+            {/* WIZARD-PREFLIGHT-NO-MODEL (1.1.4): BLOCKING notice. A source that
+                needs the wizard model cannot work while no model is bound or
+                reachable, so stop the user HERE, before they type anything,
+                with the plain reason and where to fix it. Lifts on its own
+                when the status turns ready (poll + tab focus). */}
+            {llmBlocked && llmGate.state === "blocked" && (
+              <div
+                role="alert"
+                data-testid="wizard-llm-block"
+                className="rounded-md border-2 border-red-500 bg-red-50 px-4 py-3 text-sm text-foreground space-y-2"
+              >
+                <div className="font-semibold text-base text-red-800" data-testid="wizard-llm-block-title">
+                  The Node Wizard can&apos;t build anything yet
+                </div>
+                <p className="leading-snug" data-testid="wizard-llm-block-reason">
+                  {llmGate.reason}
+                </p>
+                <p className="text-xs leading-snug">
+                  Typing here would not work until this is fixed, so the Script, Dockerfile,
+                  Git Repo and Describe tabs are locked. The Image tab does not need the
+                  wizard model and still works.
+                </p>
+                <div className="flex flex-wrap gap-2 pt-1" data-testid="wizard-llm-block-actions">
+                  {(llmStatusActions.length > 0
+                    ? llmStatusActions
+                    : [{
+                        id: "open_ai_settings",
+                        label: "Open Settings > AI Configuration",
+                        route: llmSettingsRoute || "/?tab=ai#settings",
+                      }]
+                  ).map((a) => (
+                    <Button
+                      key={a.id}
+                      type="button"
+                      size="sm"
+                      variant="outline"
+                      className="border-foreground/50 bg-background text-foreground hover:bg-accent hover:text-accent-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                      data-testid={`wizard-llm-block-action-${a.id}`}
+                      onClick={() => openWizardLlmAction(a)}
+                    >
+                      {a.label}
+                    </Button>
+                  ))}
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="ghost"
+                    className="text-foreground underline underline-offset-2 hover:bg-accent hover:text-accent-foreground focus-visible:ring-2 focus-visible:ring-ring"
+                    data-testid="wizard-llm-block-recheck"
+                    onClick={() => setLlmRecheckTick((t) => t + 1)}
+                  >
+                    Check again
+                  </Button>
+                </div>
+              </div>
+            )}
+
             {/* LLM status chip — always rendered so the Source step's
                 layout never bounces. Three colors / messages driven by
                 llmStatus: green when warm, yellow when cold-loading,
@@ -4916,7 +5094,7 @@ export default function NewNodeWizard({ open, onClose, accessToken, onNodeCreate
                 </div>
               </TabsContent>
 
-              <TabsContent value="dockerfile" className="space-y-2 mt-2 min-h-[420px]">
+              <TabsContent value="dockerfile" className={`space-y-2 mt-2 min-h-[420px]${llmLockClass}`} {...llmLockProps}>
                 <p className="text-[11px] text-muted-foreground leading-snug">
                   Paste a Dockerfile — we'll wrap a curated base and show the result on the next step.
                 </p>
@@ -4942,7 +5120,7 @@ export default function NewNodeWizard({ open, onClose, accessToken, onNodeCreate
                 </div>
               </TabsContent>
 
-              <TabsContent value="repo" className="space-y-2 mt-2 min-h-[420px]">
+              <TabsContent value="repo" className={`space-y-2 mt-2 min-h-[420px]${llmLockClass}`} {...llmLockProps}>
                 <p className="text-[11px] text-muted-foreground leading-snug">
                   Clone a Git repo — AI writes the Dockerfile. GitHub, GitLab, Bitbucket, or any Git URL.
                 </p>
@@ -5028,7 +5206,7 @@ export default function NewNodeWizard({ open, onClose, accessToken, onNodeCreate
                 </div>
               </TabsContent>
 
-              <TabsContent value="script" className="space-y-2 mt-2 min-h-[420px]">
+              <TabsContent value="script" className={`space-y-2 mt-2 min-h-[420px]${llmLockClass}`} {...llmLockProps}>
                 <p className="text-[11px] text-muted-foreground leading-snug">
                   Paste a script (Python, Bash, Node, Go, …) — AI picks a base and writes the Dockerfile.
                 </p>
@@ -5201,7 +5379,7 @@ export default function NewNodeWizard({ open, onClose, accessToken, onNodeCreate
                   before calling /describe-synthesize. The reducer
                   in `lib/describe-chat.ts` owns the transitions —
                   this view is dumb render + dispatch. */}
-              <TabsContent value="describe" className="space-y-2 mt-2 min-h-[420px]">
+              <TabsContent value="describe" className={`space-y-2 mt-2 min-h-[420px]${llmLockClass}`} {...llmLockProps}>
                 {!describeAvailable && isPlatformAdmin && (
                   <div className="rounded-md border border-orange-300 bg-orange-50 px-3 py-2 text-[11px] text-orange-900">
                     <div className="font-medium">Admin notice — GitHub access not configured</div>
@@ -5288,7 +5466,7 @@ export default function NewNodeWizard({ open, onClose, accessToken, onNodeCreate
                         handleComposerSend();
                       }
                     }}
-                    disabled={!composerEnabledIn(chatState.step)}
+                    disabled={!composerEnabledIn(chatState.step) || llmBlocked}
                     className="text-xs min-h-[60px]"
                     maxLength={2000}
                   />
@@ -5296,7 +5474,7 @@ export default function NewNodeWizard({ open, onClose, accessToken, onNodeCreate
                     type="button"
                     size="sm"
                     className="h-9 text-[11px]"
-                    disabled={!composerEnabledIn(chatState.step) || !composerText.trim()}
+                    disabled={!composerEnabledIn(chatState.step) || !composerText.trim() || llmBlocked}
                     onClick={handleComposerSend}
                   >
                     Send
@@ -5950,6 +6128,21 @@ export default function NewNodeWizard({ open, onClose, accessToken, onNodeCreate
                   <div className="font-medium">Couldn't start the build</div>
                   <div className="mt-0.5">{generationError}</div>
                 </div>
+              </div>
+            )}
+            {wizardLlmActions.length > 0 && (
+              <div className="flex flex-wrap gap-2" data-testid="wizard-llm-actions">
+                {wizardLlmActions.map((a) => (
+                  <button
+                    key={a.id}
+                    type="button"
+                    data-testid={`wizard-llm-action-${a.id}`}
+                    className="rounded-md border border-red-300 bg-white px-3 py-1.5 text-xs font-medium text-red-900 hover:bg-red-100"
+                    onClick={() => openWizardLlmAction(a)}
+                  >
+                    {a.label}
+                  </button>
+                ))}
               </div>
             )}
             {/* Provenance (piece 3): this script was seeded from a prior

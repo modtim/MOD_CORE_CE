@@ -2449,6 +2449,28 @@ def start_scheduler():
     else:
         logger.info("llm_idle_reclaim skipped (services.llm_idle not in this edition)")
 
+    # CAP-12 [PAID]: certification re-scoring. services.capacity_cert is
+    # paid-only (open-core manifest deny), so the tick is only scheduled when
+    # the module is in this edition. Inert until a tenant registers an eval.
+    def _capacity_cert_tick():
+        from services import capacity_cert as _cc
+        try:
+            _cc.run_certification_tick()
+        except Exception as e:  # noqa: BLE001
+            logger.exception("capacity_cert tick raised: %s", e)
+
+    if _module_available("services.capacity_cert"):
+        _scheduler.add_job(
+            _capacity_cert_tick,
+            IntervalTrigger(minutes=2),
+            id="capacity_cert_rescore",
+            name="Capacity certification re-scoring",
+            replace_existing=True,
+        )
+    else:
+        logger.info("capacity_cert_rescore skipped (services.capacity_cert "
+                    "not in this edition)")
+
     # --- Ephemeral-NIM idle reclamation (backstop for event-driven sleep-back) ---
     # sleep_back fires on /complete, /failed and cache-hit completion, but a NIM
     # can be stranded ON by a run that errored before its NIM node, and the
@@ -2505,6 +2527,28 @@ def start_scheduler():
         name="Stack-held task re-driver",
         replace_existing=True,
     )
+
+    # PAID (capacity pools CAP-11/17): controller fallback tick. The module is
+    # absent in CE (no job); mode defaults to off, so the tick is a no-op until
+    # a tenant sets capacity_controller.mode.
+    try:
+        from services import capacity_controller as _cap_ctl
+    except ImportError:
+        _cap_ctl = None
+    if _cap_ctl is not None:
+        def _capacity_controller_tick():
+            try:
+                _cap_ctl.tick()
+            except Exception as e:  # noqa: BLE001
+                logger.exception("capacity_controller tick raised: %s", e)
+
+        _scheduler.add_job(
+            _capacity_controller_tick,
+            IntervalTrigger(seconds=60),
+            id="capacity_controller",
+            name="Capacity controller (off by default)",
+            replace_existing=True,
+        )
 
     # --- scheduled-pricing applier — replaces the deleted Airflow ---
     # `apply_scheduled_pricing_dag.py` (Airflow purge, commit a35c9743e). The
@@ -4557,6 +4601,18 @@ def start_scheduler():
         )
     else:
         logger.info("mesh_metrics_refresh skipped (services.mesh_metrics not in this edition)")
+
+    # --- Mesh anchor health probe (every 60 s) ---
+    if _module_available("services.mesh_anchor_health"):
+        _scheduler.add_job(
+            _run_mesh_anchor_health_refresh,
+            IntervalTrigger(seconds=60),
+            id="mesh_anchor_health_refresh",
+            name="Mesh/anchor health probe",
+            replace_existing=True,
+        )
+    else:
+        logger.info("mesh_anchor_health_refresh skipped (services.mesh_anchor_health not in this edition)")
 
     # --- Egress metering (every 15 min, flag-gated) ---
     # add-egress-billing — accumulate per-tenant bytes-out from MinIO per-bucket
@@ -12935,6 +12991,26 @@ def _fx62_rolling_upgrade_tick():
         except Exception:  # noqa: BLE001
             pass
         logger.warning("fx62_rolling_upgrade tick raised: %s", e)
+    finally:
+        db.close()
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 12-02.MESH-ANCHORS-L3 — scheduler health-probe tick (job id
+# mesh_anchor_health_refresh).  Every 60 s: calls refresh_all which
+# probes each anchor's /health endpoint.
+# ---------------------------------------------------------------------------
+
+
+def _run_mesh_anchor_health_refresh():
+    """One scheduled health-probe pass (job id mesh_anchor_health_refresh)."""
+    db = _get_db()
+    try:
+        from services.mesh_anchor_health import refresh_all
+        refresh_all(db)
+    except Exception as e:  # noqa: BLE001 — never fatal into the scheduler
+        logger.warning("mesh_anchor_health_refresh tick raised: %s", e)
     finally:
         db.close()
     return None

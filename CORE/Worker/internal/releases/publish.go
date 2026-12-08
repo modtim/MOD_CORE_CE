@@ -179,6 +179,10 @@ type PublishOptions struct {
 	// It is set through WithAllowDowngrade (a functional option) and, at the
 	// worker CLI, through --allow-downgrade — never through a new env var.
 	AllowDowngrade bool
+	// quietKey makes the signing-key loader log at Debug instead of Warn: the
+	// background retry loop (RetryPublishUntilSigned) logs once per state
+	// change itself and must not repeat the loader's warning every 30 s.
+	quietKey bool
 }
 
 // PublishOption is the functional-option shape: a function that mutates the
@@ -266,6 +270,20 @@ func PublishIfNewer(ctx context.Context, binaries []ReleaseBinary, version strin
 	// "publish fresh": that would overwrite the live manifest on a hiccup
 	// and orphan the release the API is already advertising. Log at Warn and
 	// return: the caller logs it and nothing is overwritten.
+	// F2: the signing key is read lazily and at most once per attempt.
+	var (
+		keyLoaded  bool
+		keyCached  *ecdsa.PrivateKey
+		keyPending bool
+	)
+	getKey := func() (*ecdsa.PrivateKey, bool) {
+		if !keyLoaded {
+			keyCached, keyPending = signingKeyLoader(log, po.quietKey)
+			keyLoaded = true
+		}
+		return keyCached, keyPending
+	}
+
 	existing, err := readExistingManifest(ctx, client)
 	if err != nil {
 		if !isMissingManifestError(err) {
@@ -317,10 +335,36 @@ func PublishIfNewer(ctx context.Context, binaries []ReleaseBinary, version strin
 		} else if cmp == 0 {
 			// Same version already advertised — nothing to do. Most common
 			// case on a normal restart where the image hasn't changed.
-			log.Info("release manifest already current; skipping publish",
-				"version", version, "manifest_version", existing.Version)
-			return version, false, nil
+			//
+			// F2 (12-04): "current" also requires the release's .sig objects.
+			// A release published while no key existed has none (and the
+			// startup that follows must not skip it for ever).
+			needs, nerr := currentNeedsSigning(ctx, client, binaries, version, getKey, log)
+			if nerr != nil {
+				return version, false, nerr
+			}
+			if !needs {
+				log.Info("release manifest already current; skipping publish",
+					"version", version, "manifest_version", existing.Version)
+				return version, false, nil
+			}
+			log.Info("release manifest is current but its signatures are missing or do not match the current signing key; re-signing and re-uploading",
+				"version", version)
 		}
+	}
+
+	// FX.113.p5c-adjacent: sign every binary/artifact so the published
+	// release is something internal/selfupdate.VerifyArtifact can actually
+	// check. F2 (12-04): when the key is not readable YET (Vault not ready, or
+	// a fresh install whose API has not provisioned it) NOTHING is published:
+	// an unsigned release marked current would be skipped on every later start
+	// and never re-signed. ErrSigningKeyPending tells the caller to retry
+	// (RetryPublishUntilSigned). signingKey is nil only when Vault is not
+	// configured at all (VAULT_ADDR unset: signing can never happen here, the
+	// documented unsigned-release behaviour is kept).
+	signingKey, pendingKey := getKey()
+	if pendingKey {
+		return version, false, ErrSigningKeyPending
 	}
 
 	log.Info("publishing worker release to object store",
@@ -328,13 +372,6 @@ func PublishIfNewer(ctx context.Context, binaries []ReleaseBinary, version strin
 		"previous", existingVersionForLog(existing),
 		"binaries", len(binaries),
 	)
-
-	// FX.113.p5c-adjacent: sign every binary/artifact so the published
-	// release is something internal/selfupdate.VerifyArtifact can actually
-	// check. signingKey is nil (and already logged why) when Vault isn't
-	// reachable or carries no usable key yet — every call site below treats
-	// nil as "skip this .sig", never as a reason to fail the publish.
-	signingKey := signingKeyFromVault(log)
 
 	m := Manifest{
 		Version:    version,
@@ -767,10 +804,9 @@ func compareSemver(a, b semverParts) int {
 }
 
 // signingKeyFromVault reads the release-signing ECDSA P-256 private key from
-// Vault KV v2 at secret/release/cosign, field "key" — the same path
-// CORE/release/sign-release.sh's cosign step reads (--vault-path/
-// --vault-field there default to that exact path/field). This uses the SAME
-// Vault access the embedded worker already authenticates with elsewhere
+// Vault KV v2 at secret/release-signer/cosign, field "key", falling back to
+// secret/release/cosign (the legacy path). This uses the SAME Vault access
+// the embedded worker already authenticates with elsewhere
 // (VAULT_ADDR + VAULT_APPROLE_ROLE_ID/SECRET_ID — see internal/config and
 // cmd/worker/main.go's vaultClient); no new env var, no new secret source.
 //
@@ -780,9 +816,33 @@ func compareSemver(a, b semverParts) int {
 // capability degrades the publish, it never blocks it. Each nil path logs
 // once at Warn so the reason is visible without ever logging key material.
 func signingKeyFromVault(log *slog.Logger) *ecdsa.PrivateKey {
+	priv, _ := loadSigningKey(log, false)
+	return priv
+}
+
+// loadSigningKey is signingKeyFromVault plus a "pending" flag: pending is true
+// for every nil result that can clear by itself (login failed, key not
+// provisioned yet, empty or unparseable key); false when a key was returned or
+// when Vault is not configured at all (VAULT_ADDR unset).
+func loadSigningKey(log *slog.Logger, quiet bool) (*ecdsa.PrivateKey, bool) {
+	priv := loadSigningKeyInner(log, quiet)
+	if priv != nil {
+		return priv, false
+	}
+	if strings.TrimSpace(os.Getenv("VAULT_ADDR")) == "" {
+		return nil, false
+	}
+	return nil, true
+}
+
+func loadSigningKeyInner(log *slog.Logger, quiet bool) *ecdsa.PrivateKey {
+	warn := log.Warn
+	if quiet {
+		warn = log.Debug
+	}
 	addr := strings.TrimSpace(os.Getenv("VAULT_ADDR"))
 	if addr == "" {
-		log.Warn("skipping binary signing: VAULT_ADDR not set — published release will be unsigned")
+		warn("skipping binary signing: VAULT_ADDR not set — published release will be unsigned")
 		return nil
 	}
 	// Empty fallback role/secret: NewWithEnv reads VAULT_APPROLE_ROLE_ID /
@@ -791,22 +851,39 @@ func signingKeyFromVault(log *slog.Logger) *ecdsa.PrivateKey {
 	// pass in from this package.
 	vc := vault.NewWithEnv(addr, "", "")
 	if err := vc.Login(); err != nil {
-		log.Warn("skipping binary signing: vault login failed — published release will be unsigned", "error", err)
+		warn("skipping binary signing: vault login failed — release publish waits for a usable key (retried in the background)", "error", err)
 		return nil
 	}
-	secret, err := vc.ReadSecret("release/cosign")
+
+	secret, err := vc.ReadSecret("release-signer/cosign")
+	if err == nil {
+		keyPEM := strings.TrimSpace(secret["key"])
+		if keyPEM == "" {
+			warn("skipping binary signing: secret/release-signer/cosign has no 'key' field — release publish waits for a usable key (retried in the background)")
+			return nil
+		}
+		priv, err := parseECPrivateKeyPEM(keyPEM)
+		if err != nil {
+			warn("skipping binary signing: release signing key did not parse as an ECDSA private key — release publish waits for a usable key (retried in the background)", "error", err)
+			return nil
+		}
+		return priv
+	}
+	// 403/404 on the new path — fall back to the legacy path.
+	warn("skipping binary signing: could not read secret/release-signer/cosign — falling back to legacy path", "error", err)
+	secret, err = vc.ReadSecret("release/cosign")
 	if err != nil {
-		log.Warn("skipping binary signing: could not read secret/release/cosign — published release will be unsigned", "error", err)
+		warn("skipping binary signing: could not read secret/release/cosign — release publish waits for a usable key (retried in the background)", "error", err)
 		return nil
 	}
 	keyPEM := strings.TrimSpace(secret["key"])
 	if keyPEM == "" {
-		log.Warn("skipping binary signing: secret/release/cosign has no 'key' field — published release will be unsigned")
+		warn("skipping binary signing: secret/release/cosign has no 'key' field — release publish waits for a usable key (retried in the background)")
 		return nil
 	}
 	priv, err := parseECPrivateKeyPEM(keyPEM)
 	if err != nil {
-		log.Warn("skipping binary signing: release signing key did not parse as an ECDSA private key — published release will be unsigned", "error", err)
+		warn("skipping binary signing: release signing key did not parse as an ECDSA private key — release publish waits for a usable key (retried in the background)", "error", err)
 		return nil
 	}
 	return priv

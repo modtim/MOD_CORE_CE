@@ -9,7 +9,7 @@ from sqlalchemy.exc import IntegrityError
 import schemas, models
 from services import secrets_service
 from services import secret_expiry_service
-from dependencies import get_db, require_active_and_onboarded_user, require_capability, require_bearer_or_api_key
+from dependencies import get_db, require_active_and_onboarded_user, require_capability, require_bearer_or_api_key, require_capability_bearer_or_api_key
 
 router = APIRouter(
     tags=["Secrets"],
@@ -36,29 +36,6 @@ def _can_access_secret(db: Session, current_user: models.User, secret_id: int, c
     the resource) AND the legacy global role capability. Without this, sharing a
     secret to a user had no effect."""
     return secrets_service.can_access_secret(db, current_user, secret_id, capability)
-
-@router.post("/", response_model=schemas.Secret, status_code=status.HTTP_201_CREATED)
-def create_secret(
-    secret: schemas.SecretCreate,
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(require_capability(models.ResourceType.SECRET, "create"))
-):
-    """
-    Creates a new, encrypted secret for the tenant.
-    The secret value is encrypted by the server and is write-only.
-    """
-    try:
-        return secrets_service.create_secret(db, secret, current_user)
-    except secrets_service.ForbiddenError as e:
-        raise HTTPException(status_code=403, detail=e.message) from None
-    except secret_expiry_service.GovExpiryError as e:
-        raise HTTPException(status_code=422, detail=e.message) from None
-    except IntegrityError:
-        raise HTTPException(
-            status_code=status.HTTP_409_CONFLICT,
-            detail="A secret with this name already exists for your tenant.",
-        )
-
 
 @router.get("/", response_model=List[schemas.Secret])
 def list_secrets(
@@ -266,24 +243,6 @@ def update_secret(
         raise HTTPException(status_code=400, detail=e.message) from None
 
 
-@router.delete("/{secret_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
-def delete_secret(
-    secret_id: int,
-    db: Session = Depends(get_db),
-    current_user: models.User = Depends(require_active_and_onboarded_user)
-):
-    """
-    Soft deletes a secret.
-    """
-    try:
-        secrets_service.delete_secret(db, secret_id, current_user)
-    except secrets_service.NotFoundError as e:
-        raise HTTPException(status_code=404, detail=e.message) from None
-    except secrets_service.ForbiddenError as e:
-        raise HTTPException(status_code=403, detail=e.message) from None
-    return
-
-
 # --- FX.117 p3b: per-secret allowed-workflows scope -------------------------
 # The tenant comes from the token (crud.get_secret_by_id is tenant-scoped), so
 # another tenant's secret is a 404, never a 403. The permission is the same
@@ -461,6 +420,52 @@ def get_decrypted_secret_value(
             "worker run-token path, not this endpoint."
         ),
     )
+
+
+# --- API-key gate (12-06.SECRETS-ROUTES-API-KEY-GATE): machine callers (e.g. an app's
+# service user) create and delete secrets with an API key. Only these two routes
+# plus the by-name read below accept a key; every other route above stays
+# Bearer-only behind the router-wide dependency. The SECRET capability and the
+# per-secret service checks are unchanged.
+@service_router.post("/", response_model=schemas.Secret, status_code=status.HTTP_201_CREATED)
+def create_secret(
+    secret: schemas.SecretCreate,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_capability_bearer_or_api_key(models.ResourceType.SECRET, "create"))
+):
+    """
+    Creates a new, encrypted secret for the tenant.
+    The secret value is encrypted by the server and is write-only.
+    """
+    try:
+        return secrets_service.create_secret(db, secret, current_user)
+    except secrets_service.ForbiddenError as e:
+        raise HTTPException(status_code=403, detail=e.message) from None
+    except secret_expiry_service.GovExpiryError as e:
+        raise HTTPException(status_code=422, detail=e.message) from None
+    except IntegrityError:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="A secret with this name already exists for your tenant.",
+        )
+
+
+@service_router.delete("/{secret_id}", status_code=status.HTTP_204_NO_CONTENT, response_model=None)
+def delete_secret(
+    secret_id: int,
+    db: Session = Depends(get_db),
+    current_user: models.User = Depends(require_capability_bearer_or_api_key(None, None))
+):
+    """
+    Soft deletes a secret.
+    """
+    try:
+        secrets_service.delete_secret(db, secret_id, current_user)
+    except secrets_service.NotFoundError as e:
+        raise HTTPException(status_code=404, detail=e.message) from None
+    except secrets_service.ForbiddenError as e:
+        raise HTTPException(status_code=403, detail=e.message) from None
+    return
 
 
 @service_router.get("/by-name/{secret_name}/value", response_model=str)

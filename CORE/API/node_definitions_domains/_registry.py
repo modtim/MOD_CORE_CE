@@ -97,6 +97,7 @@ DOMAIN_REGISTRARS: tuple[tuple[str, str], ...] = (
     ("web_scraper", "register_web_scraper"),
     ("webhook_post", "register_webhook_post"),
     ("stack_service_call", "register_stack_service_call"),
+    ("stack_lifecycle", "register_stack_lifecycle"),
 )
 
 # ---------------------------------------------------------------------------
@@ -111,7 +112,7 @@ DOMAIN_REGISTRARS: tuple[tuple[str, str], ...] = (
 # legitimately absent in this edition" instead of an orphan registration.
 # Strictness is unchanged for every other module: a name NOT listed here with
 # no file on disk is still an orphan, and a present module still registers.
-PAID_OPTIONAL_DOMAIN_MODULES: frozenset[str] = frozenset({"he_seal"})
+PAID_OPTIONAL_DOMAIN_MODULES: frozenset[str] = frozenset({"he_seal", "stack_lifecycle"})
 
 # ---------------------------------------------------------------------------
 # Public API

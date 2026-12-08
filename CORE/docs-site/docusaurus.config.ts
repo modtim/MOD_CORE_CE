@@ -149,6 +149,11 @@ const config: Config = {
           position: 'left',
         },
         {
+          to: '/whats-new',
+          label: "What's New",
+          position: 'left',
+        },
+        {
           type: 'docSidebar',
           sidebarId: 'tutorialSidebar',
           position: 'left',

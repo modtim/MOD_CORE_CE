@@ -6,6 +6,18 @@ description: Common issues + how to fix them. Worker not picking up tasks, slow 
 
 # Troubleshooting
 
+## Known limits in 1.1.4
+
+These are the known limits for v1.1.4:
+
+- App addresses, including the several-services-per-app routes, are stored but not served in this edition because the app edge is not part of it.
+- Keep-warm gives no speedup on trivial images.
+- Remote workers on older agents need a one-time reinstall of the agent to move to 1.1.4. From 1.1.4 worker updates are signed by your own install, and each worker pins the first signing key it is offered, so install workers over a network you trust. Signed key rotation over the heartbeat arrives in 1.1.5.
+- On an install reached only by IP address, apps get no web address of their own.
+- The Topology tab and the Field - Capture area are not in the Community Edition.
+- Bursting to your own cloud account (Balloon Cloud) is a preview: only a static page check exists, no end-to-end run is recorded.
+- MOD is not certified against any standard.
+
 ## Common Issues
 
 ### "Email verification required" on login

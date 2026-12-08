@@ -60,8 +60,8 @@ const EXPECTED_11_20 = [
   ['admin-nodes-nav-link', '#admin-nodes'],
 ];
 
-test('page has 29 nav-link anchors (Workers row removed 12-01)', () => {
-  assert.strictEqual(anchors.length, 29);
+test('page has 30 nav-link anchors (Workers row removed 12-01; What\'s New row appended 1.1.4 at the end)', () => {
+  assert.strictEqual(anchors.length, 30);
 });
 
 test('anchors 11-20 keep id and href (ids-changed = 0)', () => {

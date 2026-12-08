@@ -369,12 +369,12 @@ def _published_host_port(stack: models.PersistentStack, service: Optional[str],
     return None
 
 
-_EMBEDDED_WORKER_NAME = "mod-worker-embedded"  # routers/persistent_stacks/_shared.py (mirrored, not imported)
+from services.embedded_worker_names import EMBEDDED_WORKER_NAME as _EMBEDDED_WORKER_NAME  # F-2: one shared constant
 # BUG-EMBEDDED-WORKER-UI — CE names the SAME on-manager embedded worker
 # `mod-worker-ce` (open-core/overlay/docker-compose.yml:949). Keying only the
 # SaaS literal made _worker_host dial `http://mod-worker-ce:<port>`, which is
 # not a resolvable host name, instead of the shared docker host.
-_EMBEDDED_WORKER_NAMES = (_EMBEDDED_WORKER_NAME, "mod-worker-ce")
+from services.embedded_worker_names import EMBEDDED_WORKER_NAMES as _EMBEDDED_WORKER_NAMES  # noqa: E402
 _MANAGER_HOST = "host.docker.internal"
 
 
@@ -466,54 +466,72 @@ def _target_service_unhealthy(stack: Optional[models.PersistentStack],
     return str(service) in [str(b) for b in bad]
 
 
+def _resolve_service_upstream(stack: Optional[models.PersistentStack],
+                              service: Optional[str],
+                              port: Optional[int]) -> Optional[str]:
+    """ONE implementation of stack-service upstream resolution: (stack, service,
+    port) -> proxy upstream, or None when THIS route is INACTIVE.
+
+    12-03.APPS-ROUTES-B3-API [V:1.1.4] — the body of ``resolve_upstream``'s
+    stack-service branch, extracted verbatim so a multi-route app can resolve
+    EACH of its (service, port) pairs with EXACTLY the same rules as the
+    legacy single route: stack must be running, the target service's health
+    verdict (STACK-HEALTH-STATUS-1126) condemns only that route, the PUBLISHED
+    host port stays FIRST and the advertised MagicDNS name is the fallback
+    (STACK-MESH-ENDPOINTS-SHAPE-MISMATCH order, proven not guessed).
+    ``resolve_upstream`` below is now a thin caller of this.
+    """
+    if not _stack_running(stack):
+        return None
+    # STACK-HEALTH-STATUS-1126 (owner decision CE7 = yes) — a stack whose
+    # status is still `running` but whose target SERVICE has been observed
+    # restarting/unhealthy/exited-non-zero for N consecutive beats answers
+    # the 503 "app target unavailable" instead of proxying traffic into a
+    # broken container. The verdict lives in `storage_refs["status_health"]`
+    # (written by services/stack_observation.py's streak updater), read
+    # edition-NEUTRALLY here: CE never writes the record, so the gate is
+    # inert there and behaviour is byte-identical. Recovery is automatic:
+    # the first clean beat resets the streak, the next site render dials
+    # the upstream again ("reconcile on state change" is this read).
+    if _target_service_unhealthy(stack, service):
+        return None
+    if not stack or service is None or not port:
+        return None
+    # STACK-MESH-ENDPOINTS-SHAPE-MISMATCH — resolution order (proven, not
+    # guessed): this upstream is dialed by TWO clients — caddy-front's
+    # reverse_proxy (render_app_site) and the API's own httpx client
+    # (routers/stack_call.py:_upstream_base). NEITHER can resolve tailnet
+    # MagicDNS names: compose gives both containers only the
+    # `host.docker.internal:host-gateway` extra_hosts mapping, and the
+    # tailnet resolver is wired into nginx and the stack-ingress caddy —
+    # different code paths, not this one. So the PUBLISHED host port (the
+    # BUG.B60 path, proven answering from inside mod_caddy_front) stays
+    # FIRST; the advertised mesh name is the fallback for the mesh-only
+    # state (_shared.py:1298 — a reachable service drops its published
+    # ports at deploy), the route that survives host moves.
+    host_port = _published_host_port(stack, service, port)
+    if host_port is not None:
+        return f"http://{_worker_host(stack)}:{host_port}"
+    name = _magicdns_name(stack, service)
+    if name:
+        return f"http://{name}:{port}"
+    return None  # nothing published and nothing advertised ⇒ 503 block
+
+
 def resolve_upstream(app: models.App, stack: Optional[models.PersistentStack]) -> Optional[str]:
     """Resolve an app route target to a proxy upstream, or None when the route
     is INACTIVE (target stack stopped / external target invalid).
 
     Returns a string like ``http://<name>:<port>`` (stack-service) or the
     fixed address (external-url). None ⇒ the site renders a 503 block.
+
+    12-03.APPS-ROUTES-B3-API [V:1.1.4]: the stack-service branch is now
+    ``_resolve_service_upstream(stack, app.stack_service, app.stack_port)`` —
+    the SAME function a multi-route app's per-route resolution calls, so there
+    is ONE implementation of the rules.
     """
     if app.target_kind == "stack-service":
-        if not _stack_running(stack):
-            return None
-        # STACK-HEALTH-STATUS-1126 (owner decision CE7 = yes) — a stack whose
-        # status is still `running` but whose target SERVICE has been observed
-        # restarting/unhealthy/exited-non-zero for N consecutive beats answers
-        # the 503 "app target unavailable" instead of proxying traffic into a
-        # broken container. The verdict lives in `storage_refs["status_health"]`
-        # (written by services/stack_observation.py's streak updater), read
-        # edition-NEUTRALLY here: CE never writes the record, so the gate is
-        # inert there and behaviour is byte-identical. Recovery is automatic:
-        # the first clean beat resets the streak, the next site render dials
-        # the upstream again ("reconcile on state change" is this read).
-        if _target_service_unhealthy(stack, app.stack_service):
-            return None
-        if not stack or app.stack_service is None or not app.stack_port:
-            return None
-        # STACK-MESH-ENDPOINTS-SHAPE-MISMATCH — resolution order (proven, not
-        # guessed): this upstream is dialed by TWO clients — caddy-front's
-        # reverse_proxy (render_app_site) and the API's own httpx client
-        # (routers/stack_call.py:_upstream_base). NEITHER can resolve tailnet
-        # MagicDNS names: compose gives both containers only the
-        # `host.docker.internal:host-gateway` extra_hosts mapping
-        # (CORE/startup/docker-compose.yml:3211 caddy-front, :1951 api), and the
-        # tailnet resolver (MOD_MAGICDNS_RESOLVER=203.0.113.100) is wired into
-        # nginx (:414) and the stack-ingress caddy (:3059) — different code
-        # paths, not this one. So the PUBLISHED host port (the BUG.B60 path,
-        # proven answering from inside mod_caddy_front) stays FIRST: fixing the
-        # mesh shape alone would have flipped these stacks onto a name nothing
-        # here resolves. The advertised mesh name is the fallback for the
-        # mesh-only state (_shared.py:1298 — a reachable service drops its
-        # published ports at deploy, so no host port is reported); it is the
-        # route that survives host moves, and a front that CAN resolve the
-        # overlay (the stack-ingress caddy) dials it on its own path already.
-        port = _published_host_port(stack, app.stack_service, app.stack_port)
-        if port is not None:
-            return f"http://{_worker_host(stack)}:{port}"
-        name = _magicdns_name(stack, app.stack_service)
-        if name:
-            return f"http://{name}:{app.stack_port}"
-        return None  # nothing published and nothing advertised ⇒ 503 block
+        return _resolve_service_upstream(stack, app.stack_service, app.stack_port)
 
     if app.target_kind == "external-url":
         if not app.external_url:
@@ -593,9 +611,51 @@ def hsts_header(indent: str = "\t") -> str:
     return f'{indent}header Strict-Transport-Security "max-age=31536000; includeSubDomains"\n'
 
 
+def _validated_route_upstreams(route_upstreams) -> List[Tuple[str, Optional[str]]]:
+    """Validate + normalise the caller's ``(path_prefix, upstream)`` list.
+
+    Every prefix goes through ``services/app_routes.validate_path_prefix`` —
+    the SAME rules the stored ``apps.routes`` table is validated with — and
+    ANY problem raises ValueError BEFORE one character is interpolated into
+    the config: a prefix lands in a Caddy ``handle <prefix>/*`` matcher, so
+    an unvalidated string could close the block and inject Caddy directives.
+    Fail closed, exactly like the client-header-strip ValueError in
+    render_app_site. Duplicates are rejected too (the caller's ``seen`` list).
+    """
+    from services import app_routes
+
+    seen: List[str] = []
+    out: List[Tuple[str, Optional[str]]] = []
+    for entry in route_upstreams:
+        if not isinstance(entry, (tuple, list)) or len(entry) != 2:
+            raise ValueError(
+                "route_upstreams entries must be (path_prefix, upstream) pairs")
+        prefix, up = entry
+        problems = app_routes.validate_path_prefix(prefix, seen)
+        if problems:
+            raise ValueError(
+                "app route path_prefix rejected — refusing to render a Caddy "
+                "site with an unvalidated matcher: " + "; ".join(problems))
+        out.append((prefix, up))
+    return out
+
+
+def _proxy_directive(up: str, indent: str) -> str:
+    """The ``reverse_proxy`` for one route, with the two header_up lines.
+
+    ``indent`` is the directive level (\\t\\t at the route-block level,
+    \\t\\t\\t inside a ``handle`` matcher)."""
+    return (f"{indent}reverse_proxy {up} {{\n"
+            f"{indent}\theader_up Host {{host}}\n"
+            f"{indent}\theader_up X-Forwarded-Proto https\n"
+            f"{indent}}}\n")
+
+
 def render_app_site(app: models.App, upstream: Optional[str],
                     fa_config: Optional[dict] = None,
-                    plain_http: bool = False) -> str:
+                    plain_http: bool = False,
+                    route_upstreams: Optional[List[Tuple[str, Optional[str]]]] =
+                    None) -> str:
     """Render one explicit Caddy site block for an app.
 
     ``upstream is None`` ⇒ the route is INACTIVE: render a 503 responder
@@ -631,12 +691,50 @@ def render_app_site(app: models.App, upstream: Optional[str],
     # previously-running Caddyfile stays live and nothing partial is pushed.
     # `upstream is None` (the 503 responder below) stays legal: no proxy,
     # nothing to spoof.
-    if fa == "" and upstream is not None:
+    # 12-03.APPS-ROUTES PART 2/3: the route table (optional). ``route_upstreams``
+    # is an ordered list of ``(path_prefix, upstream)`` pairs the CALLER built
+    # from ``services/app_routes.normalize_routes`` — several services of one
+    # stack split by PATH PREFIX inside ONE site block. None ⇒ the legacy
+    # single route (the ``upstream`` argument served at ``/``), and the render
+    # is byte-identical to before this parameter existed.
+    routes = _validated_route_upstreams(route_upstreams) if route_upstreams else []
+    if routes:
+        roots = [p for p, _ in routes if p == "/"]
+        if len(roots) != 1:
+            raise ValueError(
+                "route_upstreams must carry exactly one '/' route "
+                f"(found {len(roots)}) — refusing to render an app site whose "
+                "root is unspecified"
+            )
+        # The '/' entry's upstream is the root target; a None there falls back
+        # to the legacy ``upstream`` argument (so a single ("/", up) pair renders
+        # EXACTLY what ``upstream=up`` always rendered — the golden rule).
+        root_up = next(u for p, u in routes if p == "/")
+        if root_up is None:
+            root_up = upstream
+        # ONE route, served at '/': that IS the legacy single route, so drop
+        # the table and render the pre-1.1.4 byte-identical form (bare
+        # reverse_proxy / bare 503 responder, no ``handle`` wrapper).
+        if len(routes) == 1:
+            routes = []
+    else:
+        root_up = upstream
+
+    # A site PROXIES when the root has a target or any prefix does; only then
+    # is the client-header strip mandatory (the 503-only render has nothing to
+    # spoof, exactly as before).
+    proxies_any = root_up is not None or any(u is not None for _, u in routes)
+    if fa == "" and proxies_any:
         raise ValueError(
             "app site renders no client-header strip — refusing to push an unstripped site"
         )
 
-    if upstream is None:
+    # The bare 503 site (no route{} wrapper at all) is the LEGACY inactive
+    # render and stays byte-identical. With a route table the site is NOT
+    # inactive as a whole: the root responder moves INSIDE the route block
+    # (see the parts loop below) so the prefixes that DO have a target keep
+    # serving.
+    if upstream is None and not routes:
         body = (
             (f"\t\t{tls.strip()}\n" if tls else "")
             + hsts_header("\t\t")
@@ -660,14 +758,60 @@ def render_app_site(app: models.App, upstream: Optional[str],
                 out.append("\t\t" + line)
         return "\n".join(out) + "\n"
 
-    route_block = (
-        _reindent(auth_flow)
-        + _reindent(fa)
-        + f"\t\treverse_proxy {upstream} {{\n"
-        f"\t\t\theader_up Host {{host}}\n"
-        f"\t\t\theader_up X-Forwarded-Proto https\n"
-        f"\t\t}}\n"
-    )
+    if not routes:
+        # LEGACY single route: byte-identical to the pre-1.1.4 render (the
+        # golden tests in test_app_routing_multi_route_render.py pin it).
+        route_block = (
+            _reindent(auth_flow)
+            + _reindent(fa)
+            + _proxy_directive(root_up, "\t\t")
+        )
+    else:
+        # 12-03.APPS-ROUTES PART 2/3 — several services behind ONE app site.
+        # Ordering inside the route block: auth_flow, then forward_auth, THEN
+        # the per-prefix matchers, so the login gate protects EVERY prefix
+        # (a /api request is authenticated exactly like a / request before any
+        # matcher picks a service).
+        #
+        # Matchers are LONGEST-PREFIX-FIRST, never caller array order, and the
+        # root '/' route is ALWAYS the final bare ``handle { }`` — Caddy's
+        # route{} container preserves written order, so the specific prefixes
+        # win and everything else falls to the root service.
+        #
+        # ``handle`` (NOT ``handle_path``): the path prefix is NOT stripped
+        # before it reaches the upstream. A stack's api service therefore sees
+        # the full path (/api/v1/things arrives as /api/v1/things), which is
+        # what the apps.routes contract documents and what the service's own
+        # router expects; stripping here would silently break every service
+        # whose routes are declared under its real paths.
+        #
+        # A route whose upstream is None (its service stopped/unhealthy) renders
+        # its OWN 503 responder, so ONE stopped service does not take the whole
+        # app down — the other prefixes keep proxying.
+        parts: List[str] = []
+        for prefix, up in sorted(
+                (r for r in routes if r[0] != "/"),
+                key=lambda r: (-len(r[0]), r[0])):
+            # F-3 (12-04.APPS-ROUTE-BARE-PREFIX): ``handle /api/*`` does NOT
+            # match the bare ``/api`` (no trailing slash), which would fall
+            # through to the root route. Emit an exact ``handle /api`` block
+            # right BEFORE the wildcard one (same body). Not ``/api*``: that
+            # would also swallow /apiary. The wildcard block is unchanged.
+            if up is None:
+                body_503 = ("\t\t\trespond \"route target unavailable\" 503\n"
+                            "\t\t}\n")
+                parts.append(f"\t\thandle {prefix} {{\n" + body_503)
+                parts.append(f"\t\thandle {prefix}/* {{\n" + body_503)
+            else:
+                body_px = _proxy_directive(up, "\t\t\t") + "\t\t}\n"
+                parts.append(f"\t\thandle {prefix} {{\n" + body_px)
+                parts.append(f"\t\thandle {prefix}/* {{\n" + body_px)
+        if root_up is None:
+            parts.append('\t\trespond "app target unavailable" 503\n')
+        else:
+            parts.append("\t\thandle {\n" + _proxy_directive(root_up, "\t\t\t")
+                         + "\t\t}\n")
+        route_block = _reindent(auth_flow) + _reindent(fa) + "".join(parts)
 
     body = (
         f"\t{tls.strip()}\n" if tls else ""
@@ -689,15 +833,24 @@ def render_app_site(app: models.App, upstream: Optional[str],
 
 def render_app_sites(apps: List[models.App], upstreams: Dict[int, Optional[str]],
                      fa_configs: Optional[Dict[int, Optional[dict]]] = None,
-                     plain_http: bool = False) -> str:
+                     plain_http: bool = False,
+                     route_upstreams: Optional[Dict[int, List[Tuple[str,
+                                     Optional[str]]]]] = None) -> str:
     """Render all app site blocks (concatenated Caddyfile text).
 
     ``plain_http`` (platform setting apps.edge_plain_http) additionally emits
-    an explicit ``http://<hostname>`` site per app — see render_app_site."""
+    an explicit ``http://<hostname>`` site per app — see render_app_site.
+
+    ``route_upstreams`` (12-03.APPS-ROUTES PART 2/3) is keyed by app id: the
+    per-app ``(path_prefix, upstream)`` list, passed straight through to
+    render_app_site. Default None keeps every existing caller working and
+    keeps every render byte-identical to the single-route form."""
     fa_configs = fa_configs or {}
+    route_upstreams = route_upstreams or {}
     return "".join(
         render_app_site(a, upstreams.get(a.id), fa_configs.get(a.id),
-                        plain_http=plain_http)
+                        plain_http=plain_http,
+                        route_upstreams=route_upstreams.get(a.id))
         for a in apps
     )
 
@@ -878,6 +1031,29 @@ def admin_socket() -> str:
         "/run/caddy-admin/admin.sock"
 
 
+EDGE_NOT_SERVED_WARNING = (
+    "App routing needs the app edge, which is not part of this edition; "
+    "this address is not served.")
+
+
+def edge_not_served() -> bool:
+    """True when this install has no app edge, so app addresses are NOT served.
+
+    12-04.CE-APPS-EDGE-HONEST-STATUS [V:1.1.4]: the same condition under which
+    reconcile_routes() returns {"applied": False, "skipped": "no caddy front"}
+    (CE edition AND the caddy-front admin socket absent). Paid installs and any
+    install with the edge present always answer False (behaviour unchanged).
+    DB-free, never raises.
+    """
+    try:
+        from utils.paid_import import is_ce_edition
+        if not is_ce_edition():
+            return False
+        return not os.path.exists(admin_socket())
+    except Exception:  # noqa: BLE001 — a status helper must never break a GET
+        return False
+
+
 def apply_config(caddyfile_text: str, uds: Optional[str] = None) -> dict:
     """POST the full Caddyfile to caddy-front's admin API (atomic
     validate-then-apply) over the shared-volume UNIX socket.
@@ -945,6 +1121,48 @@ def _active_apps_with_targets(db) -> List[Tuple[int, str, Optional[str], Optiona
             stack = db.get(models.PersistentStack, app.stack_id)
         fa = app_forward_auth_config(app)  # JSONB dict, defaults applied
         out.append((app.id, app.hostname, resolve_upstream(app, stack), fa))
+    return out
+
+
+def _multi_route_upstreams(db) -> Dict[int, List[Tuple[str, Optional[str]]]]:
+    """12-03.APPS-ROUTES-B3-API [V:1.1.4] — the per-app route tables for the
+    render phase, as a SEPARATE side dict keyed by app id.
+
+    ``_active_apps_with_targets`` keeps its (id, hostname, upstream, fa_config)
+    4-tuple shape UNTOUCHED (the retarget sweep and the health check unpack it
+    in at least two places); route upstreams ride alongside it. Only apps whose
+    EFFECTIVE route table (services/app_routes.normalize_routes) has MORE THAN
+    ONE entry get an entry here: a single-route app stays on today's code path
+    exactly (render_app_site's legacy bare form, byte-identical on the wire),
+    and a single ('/', up) pair would render the same thing anyway — leaving it
+    out keeps the dict minimal and the golden rule provable.
+
+    Each route's upstream is resolved with ``_resolve_service_upstream`` — the
+    SAME rules resolve_upstream uses for the legacy route (stack running, the
+    per-service health verdict, published host port first, MagicDNS name
+    fallback); a route whose upstream is None renders its OWN 503 responder
+    (B2), so one stopped service does not kill the app's other prefixes.
+    """
+    from services import app_routes
+
+    apps = (
+        db.query(models.App)
+        .filter(models.App.deleted_at.is_(None))
+        .filter(models.App.status == "active")
+        .filter(models.App.hostname.isnot(None))
+        .all()
+    )
+    out: Dict[int, List[Tuple[str, Optional[str]]]] = {}
+    for app in apps:
+        routes = app_routes.normalize_routes(app)
+        if len(routes) <= 1:
+            continue  # legacy single route: today's path, unchanged
+        stack = None
+        if app.target_kind == "stack-service" and app.stack_id is not None:
+            stack = db.get(models.PersistentStack, app.stack_id)
+        out[app.id] = [(r["path_prefix"],
+                       _resolve_service_upstream(stack, r["service"], r["port"]))
+                       for r in routes]
     return out
 
 
@@ -1029,6 +1247,10 @@ def reconcile(db) -> dict:
         return {"apps": 0, "active": 0, "applied": False, "skipped": "disabled"}
 
     rows = _active_apps_with_targets(db)
+    # 12-03.APPS-ROUTES-B3-API [V:1.1.4]: the multi-route tables ride as a
+    # SEPARATE side dict (the 4-tuple shape above is untouched), materialised
+    # on the SAME session before it closes — same pattern as fa_config.
+    route_upstreams = _multi_route_upstreams(db)
     # PLAIN-HTTP-APP-SITE: snapshot the opt-in switch on the same session
     # before the transaction closes (same pattern as the fa configs).
     plain_http = edge_plain_http(db=db)
@@ -1055,8 +1277,12 @@ def reconcile(db) -> dict:
         # takes the SAME path as a missing base file below — applied=False + the
         # loud "REFUSED to push (fail closed)" log, no admin call, the
         # previously-running Caddyfile stays live.
+        # 12-03.APPS-ROUTES-B3-API [V:1.1.4]: the per-app route tables ride
+        # through as the side dict (B2's parameter). Apps absent from the dict
+        # (every single-route app) render the legacy byte-identical form.
         app_sites = render_app_sites(views, upstreams, fa_configs,
-                                     plain_http=plain_http)
+                                     plain_http=plain_http,
+                                     route_upstreams=route_upstreams)
         full = build_full_caddyfile(app_sites)  # ValueError if base missing
         applied = True
         apply_config(full)

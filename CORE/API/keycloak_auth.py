@@ -559,6 +559,18 @@ def _token_audience_client(refresh_token: str) -> Optional[str]:
     azp = claims.get("azp")
     if isinstance(azp, str) and azp in _FIRST_PARTY_CLIENTS:
         return azp
+    # BUILD-APP-CLIENT-DEVICE-GRANT-113 (V:1.1.3): a token minted by an APP's
+    # own OIDC client (device grant or code flow) carries azp = mod-app-<tenant>-
+    # <slug>, which is not in the static first-party set (the set cannot know
+    # the slugs). Accept that shape so the BFF refreshes under the client that
+    # actually minted the token — otherwise the refresh falls back to
+    # dashboard-client, Keycloak answers 400 "Token client and authorized
+    # client don't match", and the CLI re-logins every ~15 min. Same safety
+    # argument as the allowlist above: the azp is unverified and only picks a
+    # client_id; Keycloak still authenticates the refresh token itself and
+    # rejects a call whose client does not own it.
+    if isinstance(azp, str) and _is_public_app_client(azp):
+        return azp
     return None
 
 
@@ -630,7 +642,7 @@ def refresh_access_token(refresh_token: str, client_id: str = "dashboard-client"
         "refresh_token": refresh_token,
         "client_id": effective_client_id,
     }
-    if effective_client_id in _PUBLIC_FIRST_PARTY_CLIENTS:
+    if effective_client_id in _PUBLIC_FIRST_PARTY_CLIENTS or _is_public_app_client(effective_client_id):
         # Public client: Keycloak authenticates the refresh token itself and
         # rejects any client_secret. Secret handling for confidential clients
         # is unchanged below.

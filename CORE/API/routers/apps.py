@@ -40,6 +40,7 @@ from keycloak_auth import (
     KEYCLOAK_AUDIENCE,
 )
 from services import app_hostname, app_routing
+from services import app_routes
 from services import app_forward_auth
 SessionHmacError = app_forward_auth.SessionHmacError
 from services import stack_forward_auth
@@ -85,6 +86,21 @@ _register_settings()
 # request / response schemas (this router is the only consumer)
 # ---------------------------------------------------------------------------
 
+class AppRoute(BaseModel):
+    """12-03.APPS-ROUTES-B3-API [V:1.1.4] — one entry of an app's route table.
+
+    One App can serve SEVERAL services of its stack, split by PATH PREFIX
+    (services/app_routes.py is the single reader of the stored ``apps.routes``
+    JSONB, migration 20261204a_app_routes.py). Shape only: the semantic rules
+    (exactly one '/' root, duplicate prefixes, unknown services, port range)
+    are enforced by app_routes.validate_routes in _validate_target, so the 422
+    detail carries ONE code ('bad_routes') with every problem listed.
+    """
+    path_prefix: str
+    service: str
+    port: int = Field(..., ge=1, le=65535)
+
+
 class AppCreate(BaseModel):
     slug: str = Field(..., min_length=1, max_length=63)
     name: Optional[str] = None
@@ -93,6 +109,9 @@ class AppCreate(BaseModel):
     stack_service: Optional[str] = None
     stack_port: Optional[int] = Field(None, ge=1, le=65535)
     external_url: Optional[str] = None
+    # 12-03.APPS-ROUTES-B3-API [V:1.1.4]: the optional route table (additive).
+    # Absent/None = the legacy single route from stack_service/stack_port.
+    routes: Optional[List[AppRoute]] = None
     allowed_workflow_ids: List[int] = Field(default_factory=list)
     allowed_folder_ids: List[int] = Field(default_factory=list)
 
@@ -103,6 +122,7 @@ class AppUpdateTarget(BaseModel):
     stack_service: Optional[str] = None
     stack_port: Optional[int] = Field(None, ge=1, le=65535)
     external_url: Optional[str] = None
+    routes: Optional[List[AppRoute]] = None
 
 
 class AppUpdateScope(BaseModel):
@@ -126,6 +146,12 @@ class AppOut(BaseModel):
     stack_id: Optional[int] = None
     stack_service: Optional[str] = None
     stack_port: Optional[int] = None
+    # 12-03.APPS-ROUTES-B3-API [V:1.1.4]: the app's effective route table
+    # (additive + Optional, so every pre-1.1.4 AppOut consumer is unaffected).
+    # A stack-service app ALWAYS answers with at least the derived single
+    # '/' route (services/app_routes.normalize_routes), so a client can render
+    # ONE code path; None only for apps with no route to route (external-url).
+    routes: Optional[List[AppRoute]] = None
     external_url: Optional[str] = None
     edge_upstream: Optional[str] = None
     # 2400GX-c2-J2 (30.6.2): optional so every other _app_public caller / AppOut
@@ -136,6 +162,12 @@ class AppOut(BaseModel):
     # Optional so every other _app_public caller / AppOut consumer is unaffected
     # when it is absent. NEVER carries token bytes — only {"status", "app_id"}.
     identity: Optional[dict] = None
+    # 12-03.APPS-PORT-WARNING [V:1.1.4]: advisory notes from target validation
+    # (e.g. a stack_port the service's compose spec never declares). Optional +
+    # None when there is nothing to say, so every pre-1.1.4 AppOut consumer and
+    # golden sees no change except the new key. NEVER a failure: a service may
+    # legitimately listen on an undeclared port.
+    warnings: Optional[List[str]] = None
     allowed_workflow_ids: List[int] = Field(default_factory=list)
     allowed_folder_ids: List[int] = Field(default_factory=list)
     created_at: Optional[datetime] = None
@@ -320,22 +352,252 @@ def _check_max_apps(db_session: Session, tenant_id: int) -> None:
         raise HTTPException(status_code=409, detail=f"tenant app limit reached ({limit})")
 
 
-def _validate_target(db_session: Session, tenant_id: int, payload) -> None:
+def _effective_single_target(payload) -> tuple:
+    """12-03.APPS-ROUTES-B3-API [V:1.1.4] — the (service, port) the app's
+    LEGACY single-service columns will carry.
+
+    Explicit ``stack_service``/``stack_port`` win; when a route table is given
+    the ROOT ('/') route supplies them, so every pre-1.1.4 reader of those
+    columns (routers/stack_call.py, app_key_scope, mesh_acl_config_service,
+    resolve_upstream's legacy path) keeps working with no change of its own.
+    PURE: never mutates the payload (the write sites call this too, so the
+    value the check validates IS the value that gets stored).
+    """
+    routes = getattr(payload, "routes", None)
+    if routes:
+        root = next((r for r in routes if r.path_prefix == "/"), None)
+        if root is not None:
+            return root.service, root.port
+    return payload.stack_service, payload.stack_port
+
+
+def _route_audit_summary(routes: Optional[List[dict]]) -> Optional[List[dict]]:
+    """The audit-safe view of a route table: path_prefix + service ONLY.
+
+    12-03.APPS-ROUTES-B3-API [V:1.1.4] audit rule — the APP_ROUTE_TARGET_UPDATED
+    event records the route list (prefixes + service names); ports and any
+    resolved upstream address stay out of the audit trail.
+    """
+    if not routes:
+        return None
+    out = []
+    for r in routes:
+        if isinstance(r, dict):
+            out.append({"path_prefix": r.get("path_prefix"),
+                        "service": r.get("service")})
+    return out or None
+
+
+def _route_compare_key(routes: Optional[List[dict]],
+                       service: Optional[str] = None,
+                       port: Optional[int] = None):
+    """The EFFECTIVE route table as a compare key (order-insensitive).
+
+    Mirrors services/app_routes.normalize_routes: a stored table verbatim, else
+    the single '/' route derived from the legacy service/port. Comparing the
+    EFFECTIVE tables (not the raw column) means "routes changed" == "the
+    rendered route set changed": passing an explicit table that repeats the
+    legacy single route is NOT a change (the render is byte-identical, and
+    UPDATE-TARGET-REDEPLOY-1126's same-target no-redeploy rule keeps holding).
+    The port is part of the key because it decides the upstream.
+    """
+    if isinstance(routes, list) and routes:
+        entries = [(str(r.get("path_prefix")), str(r.get("service")),
+                   r.get("port"))
+                   for r in routes if isinstance(r, dict)]
+    elif service and port is not None:
+        entries = [("/", str(service), port)]
+    else:
+        entries = []
+    return tuple(sorted(entries)) or None
+
+
+def _routes_payload(payload) -> Optional[List[dict]]:
+    """The route table as it is STORED in ``apps.routes`` (plain dicts for the
+    JSONB column), or None when the request carried none — None is the legacy
+    single-route marker the 20261204a migration backfills, so an app created
+    without routes keeps a NULL column instead of an empty list."""
+    routes = getattr(payload, "routes", None)
+    if not routes:
+        return None
+    return [r.model_dump() for r in routes]
+
+
+def _no_host_port_warning(spec: Any, service: Any) -> Optional[str]:
+    """12-04.APPS-NO-HOST-PORT-WARNING [V:1.1.4] (B5 finding F-4).
+
+    A NEW-format stack (top-level ``x-mod.ports``) publishes a host port ONLY via
+    an ``x-mod.host_ports`` entry for the service. A service that declares
+    container ports but has no such entry gets no published port, so the app
+    edge target resolves to nothing and answers 503 'app target unavailable'.
+    Advisory only (never fails the request); a legacy stack (no ``x-mod.ports``)
+    publishes through raw ``ports:`` and is left alone.
+    """
+    if not isinstance(spec, dict) or not service:
+        return None
+    top = spec.get("x-mod") if isinstance(spec.get("x-mod"), dict) else {}
+    if "ports" not in top:
+        return None
+    services = spec.get("services") if isinstance(spec.get("services"), dict) else {}
+    if not _declared_container_ports(services.get(service)):
+        return None
+    for e in (top.get("host_ports") or []):
+        if isinstance(e, dict) and e.get("service") == service:
+            return None
+    return (f"Service {service} has no published port: add it under "
+            "x-mod.host_ports (host: any) in the stack so the app can reach it.")
+
+
+def _declared_container_ports(svc: Any) -> List[int]:
+    """The CONTAINER-side ports service ``svc`` declares in its compose entry.
+
+    Sources, in the order the platform itself reads them: the service's own
+    ``x-mod.ports`` record, then plain compose ``ports:`` (a stack imported
+    verbatim keeps that key; ``normalize_compose`` converts it to the top-level
+    record and strips it, so both shapes occur in stored specs). Accepted entry
+    shapes: int, ``"container"``, ``"host:container"``,
+    ``"ip:host:container"``, an optional ``/tcp|udp`` suffix, and the long-form
+    mapping (``target``). The CONTAINER side is the LAST ``:`` part — the host
+    side is MOD-allocated (gw-stack-networking GW.1) and never what an app
+    routes to. A malformed entry is SKIPPED, never raised: this feeds an
+    advisory warning only.
+    """
+    out: List[int] = []
+    if not isinstance(svc, dict):
+        return out
+    svc_xmod = svc.get("x-mod") if isinstance(svc.get("x-mod"), dict) else {}
+    for source in (svc_xmod.get("ports"), svc.get("ports")):
+        if isinstance(source, (int, str)):
+            source = [source]
+        if not isinstance(source, list):
+            continue
+        for entry in source:
+            if isinstance(entry, bool):
+                continue
+            if isinstance(entry, int):
+                val: Any = entry
+            elif isinstance(entry, dict):
+                val = entry.get("target", entry.get("container_port"))
+            else:
+                left = str(entry).partition("/")[0]
+                parts = [p for p in left.split(":") if p.strip()]
+                if not parts:
+                    continue
+                val = parts[-1]
+            try:
+                port = int(str(val).strip())
+            except (TypeError, ValueError):
+                continue  # malformed: skip, never raise
+            if 1 <= port <= 65535 and port not in out:
+                out.append(port)
+    return sorted(out)
+
+
+def _validate_target(db_session: Session, tenant_id: int, payload) -> List[str]:
     """Target-kind field validation (stack ownership / external-url fence).
 
     external-url validation performs blocking DNS — callers commit any pending
     DB work BEFORE calling this so the fence runs outside an open transaction
     (the "no external fetch inside a DB transaction" rule).
+
+    Returns ADVISORY warning strings (empty list = nothing to say). A warning
+    NEVER fails the request: it reports a target the platform can save and
+    serve but cannot confirm from the stack's compose spec.
     """
+    warnings: List[str] = []
+    payload_routes = getattr(payload, "routes", None)
     if payload.target_kind == "stack-service":
-        if payload.stack_id is None or not payload.stack_service or not payload.stack_port:
-            raise HTTPException(
-                status_code=400,
-                detail="stack-service target requires stack_id, stack_service and stack_port",
-            )
-        if _get_stack(db_session, payload.stack_id, tenant_id) is None:
-            raise HTTPException(status_code=404, detail="Stack not found")
+        if payload_routes:
+            # 12-03.APPS-ROUTES-B3-API [V:1.1.4]: a route table is validated
+            # FIRST, so a malformed table answers 422 {code: 'bad_routes',
+            # problems: [...]} (missing root, duplicate prefix, unknown
+            # service, bad port) instead of the legacy 400 about
+            # stack_service/stack_port — the caller asked about routes, so
+            # that is the error it needs. stack_id is still required.
+            if payload.stack_id is None:
+                raise HTTPException(
+                    status_code=400,
+                    detail="stack-service target requires stack_id, stack_service "
+                           "and stack_port",
+                )
+            stack = _get_stack(db_session, payload.stack_id, tenant_id)
+            if stack is None:
+                raise HTTPException(status_code=404, detail="Stack not found")
+            spec = stack.compose_spec if isinstance(stack.compose_spec, dict) else {}
+            services = (spec.get("services")
+                        if isinstance(spec.get("services"), dict) else {})
+            problems = app_routes.validate_routes(
+                [r.model_dump() for r in payload_routes], services=services)
+            if problems:
+                raise HTTPException(
+                    status_code=422,
+                    detail={"code": "bad_routes", "problems": problems},
+                )
+            for _svc in dict.fromkeys(r.service for r in payload_routes):
+                hp_warn = _no_host_port_warning(spec, _svc)
+                if hp_warn:
+                    warnings.append(hp_warn)
+            # validate_routes guarantees exactly one '/' root with a non-empty
+            # service and an in-range port: those are the LEGACY single-service
+            # values the write sites store (via _effective_single_target), so
+            # stack_call / app_key_scope / mesh_acl_config_service keep working.
+        else:
+            if payload.stack_id is None or not payload.stack_service \
+                    or not payload.stack_port:
+                raise HTTPException(
+                    status_code=400,
+                    detail="stack-service target requires stack_id, stack_service and stack_port",
+                )
+            stack = _get_stack(db_session, payload.stack_id, tenant_id)
+            if stack is None:
+                raise HTTPException(status_code=404, detail="Stack not found")
+            # FIX-APPS-VALIDATE-STACK-SERVICE-114-1203: a wrong service name used
+            # to save fine and only fail when the app was opened (503/502). Reject
+            # it here against the stack's compose spec. UNCHANGED for callers
+            # that carry no route table.
+            spec = stack.compose_spec if isinstance(stack.compose_spec, dict) else {}
+            services = (spec.get("services")
+                        if isinstance(spec.get("services"), dict) else {})
+            if payload.stack_service not in services:
+                raise HTTPException(
+                    status_code=422,
+                    detail={
+                        "code": "unknown_service",
+                        "message": (
+                            f"stack_service '{payload.stack_service}' is not a service in "
+                            f"this stack; valid services: {sorted(services)}"
+                        ),
+                    },
+                )
+            # 12-03.APPS-PORT-WARNING [V:1.1.4] (the earlier leg's F-1): the
+            # service name is now known good, so the PORT gets checked too — but
+            # as a WARNING, never a 422: a service may listen on a port its
+            # compose entry never declares (env-configured listeners, images
+            # that pick their own port), and refusing that would break working
+            # stacks. The declared list is quoted so the caller can fix the
+            # obvious typo.
+            declared = _declared_container_ports(services[payload.stack_service])
+            if declared and payload.stack_port not in declared:
+                warnings.append(
+                    f"stack_port {payload.stack_port} is not declared by service "
+                    f"{payload.stack_service} (declared: {declared})"
+                )
+            hp_warn = _no_host_port_warning(spec, payload.stack_service)
+            if hp_warn:
+                warnings.append(hp_warn)
     else:  # external-url
+        # 12-03.APPS-ROUTES-B3-API [V:1.1.4]: a route table is only meaningful
+        # for a stack-service target (an external URL is ONE upstream; there are
+        # no stack services to split by prefix). Rejected with the same
+        # 'bad_routes' code so the client sees one shape for "your routes are
+        # wrong", never a silently-dropped field.
+        if payload_routes:
+            raise HTTPException(
+                status_code=422,
+                detail={"code": "bad_routes",
+                        "problems": ["routes are only valid for a "
+                                     "stack-service target"]},
+            )
         if not app_routing.external_targets_enabled(db=None):
             raise HTTPException(
                 status_code=403,
@@ -345,6 +607,7 @@ def _validate_target(db_session: Session, tenant_id: int, payload) -> None:
         if not payload.external_url:
             raise HTTPException(status_code=400, detail="external_url is required")
         app_routing.validate_external_url(payload.external_url)
+    return warnings
 
 
 def _update_target_identity(db_session: Session, app: models.App,
@@ -582,6 +845,13 @@ def _app_public(app: models.App, db=None) -> dict:
         "stack_id": app.stack_id,
         "stack_service": app.stack_service,
         "stack_port": app.stack_port,
+        # 12-03.APPS-ROUTES-B3-API [V:1.1.4]: the app's EFFECTIVE route table
+        # (services/app_routes.normalize_routes): a stored table verbatim, else
+        # the single '/' route derived from the legacy columns — so a single-
+        # service app answers with exactly one route and a client can render
+        # ONE code path. None when the app has no route to route (external-url
+        # targets, and stack-service rows whose service/port are not both set).
+        "routes": (app_routes.normalize_routes(app) or None),
         "external_url": app.external_url,
         "allowed_workflow_ids": app.allowed_workflow_ids or [],
         "allowed_folder_ids": app.allowed_folder_ids or [],
@@ -598,8 +868,19 @@ def _app_public(app: models.App, db=None) -> dict:
         # here and a Vault outage can never 500 the GET (J2 vet). The ask
         # token value itself is never returned or logged — bool only (S5).
         "auth_config": app_forward_auth.config_for(app),
-        "edge_ready": app_forward_auth.edge_ready(),
+        # 12-04.CE-APPS-EDGE-HONEST-STATUS [V:1.1.4]: with no app edge the
+        # address is not served, so never claim the edge is ready and say so.
+        "edge_ready": (False if app_routing.edge_not_served()
+                       else app_forward_auth.edge_ready()),
+        "warnings": ([app_routing.EDGE_NOT_SERVED_WARNING]
+                     if app_routing.edge_not_served() else None),
     }
+
+
+def _merge_warnings(out: dict, target_warnings) -> list:
+    """Target-validation notes plus the edge-not-served note (None if empty)."""
+    merged = list(target_warnings or []) + list(out.get("warnings") or [])
+    return merged or None
 
 
 # ---------------------------------------------------------------------------
@@ -624,7 +905,7 @@ def create_app(
 
     # external-url DNS fence runs OUTSIDE any open txn.
     db.commit()
-    _validate_target(db, tenant_id, payload)
+    target_warnings = _validate_target(db, tenant_id, payload)
 
     # F16 (EARLY.APPS lifecycle): remove-then-install-again with the
     # SAME slug must work. uq_apps_tenant_slug (models.py) covers SOFT-deleted
@@ -637,6 +918,12 @@ def create_app(
     # enabled=True; ensure_app_service_user heals the soft-deleted service
     # user; _mint_app_key mints a fresh key and re-uses the slug-derived KC
     # clientId through its documented 409-reuse path).
+    # 12-03.APPS-ROUTES-B3-API [V:1.1.4]: the legacy single-service columns
+    # carry the ROOT route's (service, port) when a route table was given
+    # (_effective_single_target — the same function _validate_target checked),
+    # so stack_call / app_key_scope / mesh_acl_config_service keep working.
+    eff_service, eff_port = _effective_single_target(payload)
+
     revived = _crud_get_revived_app(db, tenant_id=tenant_id, slug=slug)
     if revived is not None:
         app = revived
@@ -648,9 +935,12 @@ def create_app(
         app.created_at = datetime.now(timezone.utc)
         app.target_kind = payload.target_kind
         app.stack_id = payload.stack_id
-        app.stack_service = payload.stack_service
-        app.stack_port = payload.stack_port
+        app.stack_service = eff_service
+        app.stack_port = eff_port
         app.external_url = payload.external_url
+        # The stored route table (plain dicts for the JSONB column); None keeps
+        # the legacy single-route semantics (migration 20261204a backfill).
+        app.routes = _routes_payload(payload)
         app.allowed_workflow_ids = list(payload.allowed_workflow_ids)
         app.allowed_folder_ids = list(payload.allowed_folder_ids)
         app.created_by_user_id = current_user.id
@@ -666,9 +956,10 @@ def create_app(
             status="provisioning",
             target_kind=payload.target_kind,
             stack_id=payload.stack_id,
-            stack_service=payload.stack_service,
-            stack_port=payload.stack_port,
+            stack_service=eff_service,
+            stack_port=eff_port,
             external_url=payload.external_url,
+            routes=_routes_payload(payload),
             allowed_workflow_ids=list(payload.allowed_workflow_ids),
             allowed_folder_ids=list(payload.allowed_folder_ids),
             created_by_user_id=current_user.id,
@@ -730,6 +1021,10 @@ def create_app(
     out = _app_public(app, db=db)
     out["key_prefix"] = key.key_prefix
     out["access_key"] = raw_key  # plaintext, surfaced exactly once (mint time)
+    # 12-03.APPS-PORT-WARNING [V:1.1.4]: the advisory notes from the target
+    # validation above (None when there are none, so the key is additive-only
+    # for existing consumers).
+    out["warnings"] = _merge_warnings(out, target_warnings)
     return out
 
 
@@ -1647,23 +1942,40 @@ def update_target(
     current_user: models.User = Depends(_require_tenant_admin),
 ):
     app = _get_app(db, app_id, current_user.tenant_id)
+    # 12-03.APPS-ROUTES-B3-API [V:1.1.4]: the pre-write snapshot carries the
+    # route table too (as the audit-safe summary: prefixes + service names),
+    # so a route-table change is visible to BOTH the audit and the re-
+    # reconcile trigger below.
     old = {
         "target_kind": app.target_kind, "stack_id": app.stack_id,
         "stack_service": app.stack_service, "stack_port": app.stack_port,
         "external_url": app.external_url,
+        "routes": _route_audit_summary(app.routes),
     }
+    # The raw pre-write table, snapshotted for the compare key below (the
+    # audit view above is prefix+service only, and `app` is already mutated
+    # by the time the comparison runs).
+    old_routes_raw = ([dict(r) for r in app.routes]
+                      if isinstance(app.routes, list) else None)
     db.commit()  # close any open txn before the external-url DNS fence
-    _validate_target(db, app.tenant_id, payload)
+    target_warnings = _validate_target(db, app.tenant_id, payload)
 
+    eff_service, eff_port = _effective_single_target(payload)
     app.target_kind = payload.target_kind
     app.stack_id = payload.stack_id
-    app.stack_service = payload.stack_service
-    app.stack_port = payload.stack_port
+    app.stack_service = eff_service
+    app.stack_port = eff_port
     app.external_url = payload.external_url
+    app.routes = _routes_payload(payload)
     db.commit()
 
     _audit(db, app, current_user.id, "APP_ROUTE_TARGET_UPDATED",
-           {"old": old, "new": payload.model_dump()})
+           {"old": old,
+            "new": {**payload.model_dump(exclude={"routes"}),
+                    # 12-03.APPS-ROUTES-B3-API [V:1.1.4] (audit rule): the
+                    # event records the route list as prefixes + service names
+                    # ONLY — no ports, no upstream addresses.
+                    "routes": _route_audit_summary(_routes_payload(payload))}})
 
     # 30.6.13 c13-J2 — the identity status of the NEW target, computed AFTER the
     # target write (never read from the body, S5) and always present (S4: no
@@ -1671,12 +1983,29 @@ def update_target(
     # field).
     # UPDATE-TARGET-REDEPLOY-1126 — a same-target call must not re-mint/redeploy
     # (compared against the pre-write snapshot `old`, before any mutation).
+    # 12-03.APPS-ROUTES-B3-API [V:1.1.4]: a changed route table MUST re-render
+    # the app site (one upstream per route), so the route list joins the
+    # old-vs-new comparison. Compared on the audit summary (prefix + service)
+    # plus the port, which is what decides the upstream — a prefix/service
+    # re-order alone is not a change (the renderer sorts longest-first).
+    # The COMPARE key carries the port too (a non-root route's port decides
+    # its upstream, so a port-only change MUST re-render); the AUDIT summary
+    # above stays prefix+service only.
+    routes_changed = (
+        _route_compare_key(old_routes_raw, old["stack_service"],
+                           old["stack_port"])
+        != _route_compare_key(_routes_payload(payload), eff_service, eff_port))
+    # Compared on the EFFECTIVE values (what is actually written), so a
+    # routes-only call whose root route repeats the current service/port is
+    # still a same-target call for UPDATE-TARGET-REDEPLOY-1126's no-redeploy
+    # rule.
     target_changed = (
         old["target_kind"] != payload.target_kind
         or old["stack_id"] != payload.stack_id
-        or old["stack_service"] != payload.stack_service
-        or old["stack_port"] != payload.stack_port
+        or old["stack_service"] != eff_service
+        or old["stack_port"] != eff_port
         or old["external_url"] != payload.external_url
+        or routes_changed
     )
     identity = _update_target_identity(db, app, current_user,
                                        target_changed=target_changed)
@@ -1685,7 +2014,11 @@ def update_target(
                {"app_id": app.id, "status": identity["status"]})
 
     app_routing.trigger_reconcile_async()
-    return {**_app_public(app, db=db), "identity": identity}
+    # 12-03.APPS-PORT-WARNING [V:1.1.4]: the advisory notes for the NEW target
+    # (None when there are none).
+    pub = _app_public(app, db=db)
+    return {**pub, "identity": identity,
+            "warnings": _merge_warnings(pub, target_warnings)}
 
 
 @router.post("/{app_id}/rotate-key", response_model=AppKeyOut)

@@ -35,6 +35,7 @@ them.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
 import threading
@@ -55,10 +56,16 @@ from services import stack_git_broker as _git_broker
 logger = logging.getLogger(__name__)
 
 MERGE_EVENT = "stack_git_merge"          # C11 audit event
+# final-outcome row written when the allowed row cannot be UPDATEd (the append-only
+# audit-table trigger); details.allowed_row_id points at the allowed row
+MERGE_RESULT_EVENT = "stack_git_merge_result"
 QUARANTINE_CHECK = "quarantine"          # the ONLY check name this release knows
 GIT_MERGE_MAX_EVIDENCE_ROWS = 200        # newest rows read (C11)
 GIT_MERGE_EVIDENCE_DAYS = 7              # evidence window (C11)
 GIT_MERGE_RATE_DEFAULT = 6               # stacks.git.merge_per_min_per_stack
+# Gitea's async `mergeable` computation: delays (s) before each of the 3
+# retries of a 405/423 merge (total ~10 s); tests patch this to (0, 0, 0).
+MERGE_RETRY_DELAYS = (1.0, 3.0, 6.0)
 GIT_MERGE_CONNECT_TIMEOUT = 10.0
 GIT_MERGE_READ_TIMEOUT = 30.0
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
@@ -232,6 +239,52 @@ def _gitea_client():
                               connect=GIT_MERGE_CONNECT_TIMEOUT))
 
 
+GIT_MERGE_MSG_MAX = 200
+_URL_RE = re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://\S+")
+_AUTH_RE = re.compile(r"(?i)\b(basic|bearer|token)\s+[A-Za-z0-9+/=._~-]{8,}")
+_LONG_TOKEN_RE = re.compile(r"\b[A-Za-z0-9+/_=-]{24,}\b")
+# Gitea's text for an empty PR ("no commits between", older/newer builds say
+# "no changes between"): the ONLY 422 that means nothing_to_merge.
+_NO_COMMITS_RE = re.compile(r"(?i)no (commits|changes) between")
+
+
+def _sanitise_upstream_msg(text, secret=None) -> str:
+    """A Gitea error text made safe for the audit row and the API log: the
+    broker secret, any URL (could carry user:pass@), Basic/Bearer/token values
+    and long token-like strings are removed; whitespace collapsed; <= 200
+    chars. Never raises."""
+    try:
+        s = str(text or "")
+        if secret:
+            s = s.replace(str(secret), "<redacted>")
+        s = _URL_RE.sub("<url>", s)
+        s = _AUTH_RE.sub(lambda m: m.group(1) + " <redacted>", s)
+        s = _LONG_TOKEN_RE.sub("<redacted>", s)
+        s = " ".join(s.split())
+        return s[:GIT_MERGE_MSG_MAX]
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _gitea_error_message(resp, secret=None) -> str:
+    """Pull Gitea's error text (json message/Error, else the body) and
+    sanitise it."""
+    raw = ""
+    try:
+        data = resp.json()
+        if isinstance(data, dict):
+            raw = str(data.get("message") or data.get("Error")
+                      or data.get("error") or "")
+    except Exception:  # noqa: BLE001
+        data = None
+    if not raw:
+        try:
+            raw = resp.text or ""
+        except Exception:  # noqa: BLE001
+            raw = ""
+    return _sanitise_upstream_msg(raw, secret)
+
+
 class GiteaClient:
     """The four calls of the merge flow on https://<host>/api/v1 with HTTP
     Basic mod-bot:<vault secret> (Gitea accepts a PAT as the Basic password).
@@ -242,6 +295,7 @@ class GiteaClient:
     def __init__(self, api_base: str, upstream: str, secret: str):
         import base64
         self._base = api_base
+        self._secret = secret  # kept ONLY to scrub it out of upstream text
         self._repo = "/".join(quote(part, safe="")
                               for part in upstream.split("/"))
         # The Basic header is built HERE (same pattern as the proxy routes of
@@ -281,23 +335,28 @@ class GiteaClient:
 
     async def create_pr(self, base: str, head: str, title: str, body: str):
         """POST /repos/{owner}/{repo}/pulls {head, base, title, body} ->
-        (201, number) or (status, None). A repeat create answers 409 (PR
-        exists) / 422 (no commits between head and base)."""
+        (201, number, None) or (status, None, sanitised_message). ``head`` MUST
+        be the source BRANCH NAME (Gitea resolves head as a branch or
+        owner:branch; a raw commit sha is not a ref and answers 422/404). A
+        repeat create answers 409 (PR exists) / 422 (no commits between head
+        and base, or another validation text: the message tells which)."""
         async with _gitea_client() as c:
             r = await c.post(  # ssrf-ok: host from platform setting stacks.git.upstream_host, never a request value
                              f"{self._base}/pulls", headers=self._auth,
                              json={"head": head, "base": base,
                                    "title": title, "body": body})
         if r.status_code == 201:
-            return (201, (r.json() or {}).get("number"))
-        return (r.status_code, None)
+            return (201, (r.json() or {}).get("number"), None)
+        return (r.status_code, None, _gitea_error_message(r, self._secret))
 
     async def merge_pr(self, index: int, head_sha: str):
         """POST /repos/{owner}/{repo}/pulls/{index}/merge with Do "merge"
         (a merge commit — the Gitea branch-protection default), head_commit_id
         = the sha read in step 1, delete_branch_after_merge False and force_
         merge ALWAYS False (force_merge would bypass branch protection; the
-        constant False is asserted in a test). -> (status, None)."""
+        constant False is asserted in a test). -> (status, sanitised_text):
+        the text is Gitea's reply (json message, else body) cleaned by
+        _sanitise_upstream_msg (<= 200 chars, no secret/URL), "" on 200."""
         async with _gitea_client() as c:
             r = await c.post(  # ssrf-ok: host from platform setting stacks.git.upstream_host, never a request value
                              f"{self._base}/pulls/{int(index)}/merge",
@@ -306,7 +365,27 @@ class GiteaClient:
                                    "head_commit_id": head_sha,
                                    "delete_branch_after_merge": False,
                                    "force_merge": False})
-        return (r.status_code, None)
+        if r.status_code == 200:
+            return (200, "")
+        return (r.status_code, _gitea_error_message(r, self._secret))
+
+    async def get_pr(self, index: int):
+        """GET /repos/{owner}/{repo}/pulls/{index} -> (200, {"merged": bool,
+        "state": str, "head_sha": str|None}) or (status, None). Used only
+        between merge retries (Gitea computes `mergeable` asynchronously)."""
+        async with _gitea_client() as c:
+            r = await c.get(  # ssrf-ok: host from platform setting stacks.git.upstream_host, never a request value
+                f"{self._base}/pulls/{int(index)}", headers=self._auth)
+        if r.status_code != 200:
+            return (r.status_code, None)
+        try:
+            d = r.json() or {}
+        except Exception:  # noqa: BLE001
+            d = {}
+        head = d.get("head") or {}
+        return (200, {"merged": bool(d.get("merged")),
+                      "state": str(d.get("state") or ""),
+                      "head_sha": head.get("sha")})
 
 
 def _api_base(db, upstream: str):
@@ -366,20 +445,59 @@ async def _run_merge_net(db, stack, repo, body, client):
     if status == 404:
         title = f"MOD agent merge: {body.source} into {body.into}"
         pr_body = f"MOD stack {stack.id}: {body.source} @ {head_sha}"
-        status, pr_number = await client.create_pr(body.into, head_sha,
-                                                   title, pr_body)
-        if status == 422:
-            # no commits between head and base: nothing to merge
-            return (409, "merge_conflict", "nothing_to_merge", None)
-        if status == 409:
+        # Gitea resolves `head` as a BRANCH (name or owner:branch): pass the
+        # source branch NAME, never the sha (a sha answered 422 and was
+        # mis-mapped to nothing_to_merge, FIX-GIT-BROKER-MERGE-PR-HEAD-REF).
+        # The merge below stays bound to head_sha via head_commit_id.
+        status, pr_number, upstream_msg = await client.create_pr(
+            body.into, body.source, title, pr_body)
+        if status == 201 and pr_number is not None:
+            pass
+        elif status == 422 and _NO_COMMITS_RE.search(upstream_msg or ""):
+            # Gitea says there is nothing between head and base: nothing to merge
+            return (409, "merge_conflict", "nothing_to_merge",
+                    {"head_sha": head_sha})
+        elif status == 409:
             status2, pr_number = await client.find_pr(body.into, body.source)
             if status2 != 200 or pr_number is None:
                 return (502, "upstream_git_unavailable", None, None)
+        else:
+            # any other create failure (a 422 with another text, 401/403/404/5xx):
+            # a generic code to the client; the SANITISED Gitea text goes to the
+            # API log and the audit row so the real cause is never hidden
+            logger.warning("git merge: PR create refused by upstream status=%s "
+                           "message=%s", status, upstream_msg)
+            return (502, "upstream_git_unavailable", "pr_create_rejected",
+                    {"head_sha": head_sha, "upstream_status": status,
+                     "upstream_message": upstream_msg})
     elif status != 200:
         return (502, "upstream_git_unavailable", None, None)
     if pr_number is None:
         return (502, "upstream_git_unavailable", None, None)
-    status, _ = await client.merge_pr(int(pr_number), head_sha)
+    status, merge_msg = await client.merge_pr(int(pr_number), head_sha)
+    if status in (405, 423):
+        # Gitea computes `mergeable` ASYNCHRONOUSLY after PR creation and
+        # refuses the merge (405 "Please try again later") while the PR is
+        # still `checking`: retry the SAME call (same head_commit_id, force
+        # stays False) with a short backoff, only while the PR is open.
+        for delay in MERGE_RETRY_DELAYS:
+            await asyncio.sleep(delay)
+            pst, pr = await client.get_pr(int(pr_number))
+            if pst == 200 and pr is not None:
+                if pr.get("merged"):
+                    return (200, "", None, {"result": "merged",
+                                            "pr_number": pr_number,
+                                            "head_sha": head_sha})
+                if pr.get("state") == "closed":
+                    status = 405
+                    merge_msg = "pull request closed"
+                    break
+                if pr.get("head_sha") and pr.get("head_sha") != head_sha:
+                    return (409, "merge_head_changed", None,
+                            {"pr_number": pr_number, "head_sha": head_sha})
+            status, merge_msg = await client.merge_pr(int(pr_number), head_sha)
+            if status not in (405, 423):
+                break
     if status == 200:
         return (200, "", None, {"result": "merged", "pr_number": pr_number,
                                 "head_sha": head_sha})
@@ -389,6 +507,13 @@ async def _run_merge_net(db, stack, repo, body, client):
     # on the SAME row instead of leaving result=allowed / pr_number=None.
     outcome = {"pr_number": pr_number, "head_sha": head_sha}
     if status in (405, 423):
+        # the real Gitea reason ("checking", "Not allowed to merge", a
+        # conflict) was invisible: carry the SANITISED text in the payload
+        # (-> audit row) and the API log
+        logger.warning("git merge: not mergeable after retries pr=%s "
+                       "status=%s message=%s", pr_number, status, merge_msg)
+        outcome["upstream_status"] = status
+        outcome["upstream_message"] = merge_msg or ""
         return (409, "merge_conflict", "not_mergeable", outcome)
     if status == 409:
         return (409, "merge_head_changed", None, outcome)

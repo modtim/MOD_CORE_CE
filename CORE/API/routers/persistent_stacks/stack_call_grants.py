@@ -17,7 +17,7 @@ service accounts to a User, none of which may decide who can call a stack.
 """
 from __future__ import annotations
 
-from typing import Optional
+from typing import Any, List, Optional
 
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
@@ -31,6 +31,19 @@ router = APIRouter()
 class CallGrantIn(BaseModel):
     caller_kind: str  # app | stack | member_keys
     caller_id: Optional[int] = None  # omitted for member_keys
+    # Optional path-level limits: [{"service"?, "methods"?, "path"}]. Omitted or
+    # null = the whole stack. Validated in services/stack_call_grants (422).
+    allowed_rules: Optional[List[Any]] = None
+
+
+def _rules_arg(body: "CallGrantIn"):
+    """allowed_rules only when the client sent the field (PUT can clear it
+    with an explicit null); omitted keeps today's behaviour exactly."""
+    from services import stack_call_grants as _g
+    fields = getattr(body, "model_fields_set", None)
+    if fields is None:
+        fields = getattr(body, "__fields_set__", set())
+    return body.allowed_rules if "allowed_rules" in fields else _g._UNSET
 
 
 @router.get("/{stack_id}/call-grants")
@@ -51,7 +64,8 @@ def add_call_grant(stack_id: int, request: Request, body: CallGrantIn,
     from services import stack_call_grants as _g
     stack = _get_owned(db, stack_id, user)
     _g._grant_manager_refusal(db, user, request=request)
-    return _g.add_grant(db, stack, user, body.caller_kind, body.caller_id)
+    return _g.add_grant(db, stack, user, body.caller_kind, body.caller_id,
+                        allowed_rules=_rules_arg(body))
 
 
 @router.put("/{stack_id}/call-grants", status_code=200)
@@ -59,10 +73,13 @@ def put_call_grant(stack_id: int, request: Request, body: CallGrantIn,
                    db: Session = Depends(get_db),
                    user: models.User = Depends(get_current_user)):
     """Same as POST (idempotent add), for clients that prefer PUT."""
+    # Also sets / replaces / clears ("allowed_rules": null) the path limits of an
+    # existing grant (kept out of the docstring: it is the OpenAPI description).
     from services import stack_call_grants as _g
     stack = _get_owned(db, stack_id, user)
     _g._grant_manager_refusal(db, user, request=request)
-    return _g.add_grant(db, stack, user, body.caller_kind, body.caller_id)
+    return _g.add_grant(db, stack, user, body.caller_kind, body.caller_id,
+                        allowed_rules=_rules_arg(body), replace=True)
 
 
 @router.delete("/{stack_id}/call-grants/{grant_id}", status_code=204)

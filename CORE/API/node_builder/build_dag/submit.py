@@ -60,12 +60,33 @@ BUILD_FARM_NO_CONTAINERIZER_MESSAGE = (
 WIZARD_LLM_NOT_CONFIGURED_CODE = "wizard_llm_not_configured"
 REPAIR_SLOT_NOT_BOUND_CODE = "repair_slot_not_bound"
 WIZARD_LLM_NOT_CONFIGURED_MESSAGE = (
-    "No AI model is configured for the Node Wizard. Turning a script or "
-    "repository into a node needs one to write the container. Open Settings > "
-    "AI configuration, pick a model for the Node Wizard (your own API key, or "
-    "a local model server) and submit again. Building from an existing "
-    "container image does not need an AI model."
+    "The node wizard needs an AI model to write your node. Pick one:"
 )
+# Where each action opens: the Dashboard Settings page, AI Configuration tab
+# (deep link `/?tab=ai#settings`, handled by Dashboard/js/settings.js
+# getActiveTab -> #main-tab-ai). The Node Wizard sub-tab is the first tab
+# there, and its provider list offers "MOD Stack" (a model on one of the
+# user's stacks) and the BYO endpoint / cloud-key fields. No new screens.
+WIZARD_LLM_SETTINGS_ROUTE = "/?tab=ai#settings"
+WIZARD_LLM_ACTIONS = (
+    {"id": "use_stack_model",
+     "label": "Use a model on one of my stacks",
+     "route": WIZARD_LLM_SETTINGS_ROUTE},
+    {"id": "use_own_endpoint",
+     "label": "Use my own endpoint or cloud key",
+     "route": WIZARD_LLM_SETTINGS_ROUTE},
+)
+
+
+def wizard_llm_not_configured_detail() -> dict:
+    """The structured 409 body: the old ``code`` string (existing clients and
+    tests key on it), a plain-language ``message`` and the two ``actions``
+    the UI renders as buttons."""
+    return {
+        "code": WIZARD_LLM_NOT_CONFIGURED_CODE,
+        "message": WIZARD_LLM_NOT_CONFIGURED_MESSAGE,
+        "actions": [dict(a) for a in WIZARD_LLM_ACTIONS],
+    }
 
 
 def build_farm_available(*, needs_containerizer: bool = False) -> "tuple[bool, str]":
@@ -144,6 +165,18 @@ def wizard_llm_configured() -> "tuple[bool, str]":
         return True, "resolver unavailable"
     if (env.get("LLM_MODEL") or "").strip() and (env.get("LLM_PROVIDER") or "").strip():
         return True, "configured"
+    # A slot bound to a Persistent Stack that is asleep/stopped resolves to {}
+    # (resolve_stack_endpoint only answers for a running stack) but IS bound:
+    # the real LLM call wakes it (resolve_slot(..., wake=True)), exactly like
+    # the repair-slot check below which does not refuse a stopped stack.
+    try:
+        from utils.tool_config import read_tool_config
+        raw = read_tool_config("wizard") or {}
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("wizard LLM preflight: config read failed (%s) - not blocking", exc)
+        return True, "resolver unavailable"
+    if (raw.get("provider") or "") == "stack" and raw.get("stack_id"):
+        return True, "bound to a stack (woken on the first model call)"
     return False, "no model configured for the wizard AI tool"
 
 
@@ -159,8 +192,7 @@ def assert_wizard_llm_configured() -> None:
     logger.info("build submit refused: %s", reason)
     raise HTTPException(
         status_code=409,
-        detail={"code": WIZARD_LLM_NOT_CONFIGURED_CODE,
-                "message": WIZARD_LLM_NOT_CONFIGURED_MESSAGE},
+        detail=wizard_llm_not_configured_detail(),
     )
 
 

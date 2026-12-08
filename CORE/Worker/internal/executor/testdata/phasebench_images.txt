@@ -1,0 +1,9 @@
+# MEASURE-KEEPWARM-REAL-IMAGE-114-1203: the image refs the warm/cold phase
+# bench loops over. One ref per line; blank lines and # comments ignored.
+# CORE/startup/tests/keepwarm_phasebench_hosttest.sh pulls every row once
+# BEFORE the run; a row that cannot be pulled, or that cannot serve a warm
+# container on this host, prints a SKIP line and is reported NOT MEASURED
+# (never a test failure).
+alpine:latest
+python:3.12-slim
+ghcr.io/modtim/base-python:3.12

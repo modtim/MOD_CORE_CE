@@ -159,6 +159,12 @@ METRIC_SOURCES = {
     "failed_runs": _metric_failed_runs,
 }
 
+try:  # PAID: route-level metrics as sources (module absent in CE = unchanged)
+    from services import capacity_controller as _capacity_controller
+    _capacity_controller.register_metric_sources(METRIC_SOURCES)
+except ImportError:  # noqa: BLE001
+    pass
+
 
 def _cmp_num(op: str, a: float, b: float) -> bool:
     return {"gt": a > b, "lt": a < b, "gte": a >= b, "lte": a <= b}.get(op, False)

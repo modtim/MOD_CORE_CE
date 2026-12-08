@@ -176,6 +176,107 @@ func TestFetchAndVerify_FailsClosedWithThePlaceholderKey(t *testing.T) {
     }
 }
 
+// VerifyDownloadedArtifactAny is the worker's path once the pin store exists
+// (A6 wires it): the .sig is fetched ONCE and accepted if ANY trusted key
+// verifies it. "Any key" is still not "any signature" — the candidate keys
+// are the ones this build was compiled with or this worker pinned under
+// signature, and the channel chooses none of them.
+
+func TestAnyKey_PinnedKeyOnlyVerifies(t *testing.T) {
+    // Only the PIN is trusted here: nothing is compiled in (the placeholder
+    // key stays in place), and an artefact the pinned key signed still applies.
+    priv, pubPEM := newReleaseKeyPair()
+    artifact := []byte("mod-worker-linux-amd64 bytes as they ship")
+    sig := blobSig(priv, artifact)
+
+    srv, client, seen := serveSig(t, http.StatusOK, sig)
+    path := stageArtefact(t, artifact)
+    headers := map[string]string{"Authorization": "Bearer bootstrap-token"}
+
+    if err := VerifyDownloadedArtifactAny(srv.URL+"/mod-worker-linux-amd64", path, client, headers,
+        [][]byte{pubPEM}); err != nil {
+        t.Fatalf("an artefact signed by the pinned key was refused: %v", err)
+    }
+    if seen[0] != "Bearer bootstrap-token" {
+        t.Fatalf("channel headers not forwarded to the .sig fetch, saw: %q", seen[0])
+    }
+}
+
+func TestAnyKey_CompiledKeyStillVerifies(t *testing.T) {
+    // The compiled key keeps working unchanged: a release build with no pin
+    // applies its own artefacts exactly as VerifyDownloadedArtifact does.
+    priv, pubPEM := newReleaseKeyPair()
+    compileInReleaseKey(t, pubPEM)
+    artifact := []byte("mod-worker-linux-amd64 bytes as they ship")
+    sig := blobSig(priv, artifact)
+
+    srv, client, _ := serveSig(t, http.StatusOK, sig)
+    path := stageArtefact(t, artifact)
+    if err := VerifyDownloadedArtifactAny(srv.URL+"/mod-worker-linux-amd64", path, client, nil,
+        TrustedKeys(PinStore{Dir: t.TempDir()})); err != nil {
+        t.Fatalf("an artefact signed by the compiled key was refused: %v", err)
+    }
+}
+
+func TestAnyKey_ThirdKeyRefused(t *testing.T) {
+    // A signature made by a key that is neither pinned nor compiled in — the
+    // re-signed-attacker-bytes shape — must fail even though two trusted keys
+    // were offered.
+    _, pubPEM := newReleaseKeyPair()
+    compileInReleaseKey(t, pubPEM)
+    attacker, _ := newReleaseKeyPair()
+    artifact := []byte("mod-worker-linux-amd64 bytes as they ship")
+
+    srv, client, _ := serveSig(t, http.StatusOK, blobSig(attacker, artifact))
+    path := stageArtefact(t, artifact)
+    if err := VerifyDownloadedArtifactAny(srv.URL+"/mod-worker-linux-amd64", path, client, nil,
+        TrustedKeys(PinStore{Dir: t.TempDir()})); err == nil {
+        t.Fatal("a signature from an untrusted key verified against two trusted ones")
+    }
+}
+
+func TestAnyKey_FailsClosedWithNoKeys(t *testing.T) {
+    // No pin and the placeholder compiled key: TrustedKeys is empty, and an
+    // empty list is a refusal, never "nothing to verify".
+    if HasReleaseKey() {
+        t.Fatal("the committed placeholder key counts as a release key")
+    }
+    priv, _ := newReleaseKeyPair()
+    artifact := []byte("mod-worker-linux-amd64 bytes as they ship")
+    srv, client, _ := serveSig(t, http.StatusOK, blobSig(priv, artifact))
+    path := stageArtefact(t, artifact)
+    if err := VerifyDownloadedArtifactAny(srv.URL+"/mod-worker-linux-amd64", path, client, nil,
+        TrustedKeys(PinStore{Dir: t.TempDir()})); err == nil {
+        t.Fatal("an artefact verified with no trusted keys at all")
+    }
+    // Explicit empty list refuses too, whatever the caller passes.
+    if err := VerifyDownloadedArtifactAny(srv.URL+"/mod-worker-linux-amd64", path, client, nil,
+        [][]byte{}); err == nil {
+        t.Fatal("an explicit empty key list verified an artefact")
+    }
+}
+
+func TestAnyKey_MissingOrCorruptSignatureRefused(t *testing.T) {
+    // Same fail-closed wording as the compiled-key path: a 404 .sig, an empty
+    // one, and a corrupt one all refuse even with a trusted key present.
+    _, pubPEM := newReleaseKeyPair()
+    artifact := []byte("mod-worker-linux-amd64 bytes as they ship")
+    path := stageArtefact(t, artifact)
+
+    srv404, client404, _ := serveSig(t, http.StatusNotFound, nil)
+    if err := VerifyDownloadedArtifactAny(srv404.URL+"/mod-worker-linux-amd64", path, client404, nil,
+        [][]byte{pubPEM}); err == nil {
+        t.Fatal("an artefact with a 404 .sig verified")
+    }
+    for _, bad := range []string{"not base64!!!", "c291d", "   "} {
+        srv, client, _ := serveSig(t, http.StatusOK, []byte(bad))
+        if err := VerifyDownloadedArtifactAny(srv.URL+"/mod-worker-linux-amd64", path, client, nil,
+            [][]byte{pubPEM}); err == nil {
+            t.Fatalf("a corrupt signature %q verified", bad)
+        }
+    }
+}
+
 func TestSignatureURL_KeepsArtefactExtension(t *testing.T) {
     // The .sig is a sibling, appended: a windows/mac artefact keeps its
     // extension (the loader/AV contract in publish.go) and still signs as

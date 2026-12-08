@@ -83,7 +83,7 @@ test('only anchors 1-10 are hooked here; later anchors untouched by B1-1', () =>
   const rest = anchors().slice(10);
   // workers / capture-devices carry the OZ-WIRING data-theme-key on their label span (checked in oz-wiring-label-hook)
   assert.ok(rest.every((x) => x.key === null || x.key === 'workers' || x.key === 'capture-devices' || LEG_A_KEYS.has(x.key)));
-  assert.strictEqual(anchors().length, 29);
+  assert.strictEqual(anchors().length, 30);
 });
 
 // IMPL-OZ-NAMES-LEG-A: the 10 sidebar entries for the Leg-0 keys (all Leg-0 keys

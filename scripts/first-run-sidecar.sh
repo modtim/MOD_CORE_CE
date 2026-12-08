@@ -114,9 +114,19 @@ PERSIST_FILE="/var/lib/mod/gocryptfs-pass"
 # redirect the two key paths into a scratch dir, but ONLY under SIDECAR_TEST_MODE=1 AND a
 # non-root euid. Production code paths can never move the key files: a plain run or even
 # `sudo -E` (euid 0, or no test flag) ignores both hooks and uses the pinned paths.
+# FIX-CE-INSTALL-GITGATE-KEY-GAP (12-07): the git-gate shared key
+# (/var/lib/mod/git-gate-key, uid 10001, mode 0400) lives under the same root-owned
+# /var/lib/mod as the passphrase, so a normal account cannot create it. The ONE sudo line
+# this script prints therefore also creates it (see ensure_gate_key below). The path and
+# owner are pinned; the two hooks below move them ONLY under SIDECAR_TEST_MODE=1 AND a
+# non-root euid, exactly like the passphrase hooks above.
+GATE_KEY_FILE="/var/lib/mod/git-gate-key"
+GATE_KEY_OWNER="10001:10001"
 if [ "${SIDECAR_TEST_MODE:-}" = 1 ] && [ "$(id -u)" -ne 0 ]; then
   PASS_FILE="${SIDECAR_PASS_FILE:-$PASS_FILE}"
   PERSIST_FILE="${SIDECAR_PERSIST_PASS_FILE:-$PERSIST_FILE}"
+  GATE_KEY_FILE="${SIDECAR_GATE_KEY_FILE:-$GATE_KEY_FILE}"
+  GATE_KEY_OWNER="${SIDECAR_GATE_KEY_OWNER:-$GATE_KEY_OWNER}"
 fi
 # FIX-CE-REBOOT-RECOVERY-ENCSTORE-UNIT-BEFORE-DOCKER-AND-DIR-GUARD: a reboot leaves an
 # EMPTY DIRECTORY at the /run copy (dockerd auto-creates the bind SOURCE on tmpfs before
@@ -159,7 +169,7 @@ writable_p() { # writable_p <path> -> 0 if we can create it without privilege
 }
 
 if [ "$(id -u)" -ne 0 ]; then
-  for p in "$CIPHER_DIR" "$VALKEY_CIPHER_DIR" "$QDRANT_CIPHER_DIR" "$PASS_FILE" "$PERSIST_FILE"; do
+  for p in "$CIPHER_DIR" "$VALKEY_CIPHER_DIR" "$QDRANT_CIPHER_DIR" "$PASS_FILE" "$PERSIST_FILE" "$GATE_KEY_FILE"; do
     [ -e "$p" ] && continue
     writable_p "$p" && continue
     echo "first-run-sidecar: needs root: $p"
@@ -172,6 +182,49 @@ if [ "$(id -u)" -ne 0 ]; then
     exit 1
   done
 fi
+
+# --- git-gate key: created/repaired by the same one sudo line --------------------
+# Independent of the encrypted-store guards below (it is not tied to any ciphertext), so it
+# runs first. ONLY acts as root (the sudo line) or under the test hooks; a normal-user re-run
+# never touches it (first-run-secrets.sh and install.sh only check it). Rules, same idiom as
+# first-run-secrets.sh: generated ONCE and only if absent or empty; 32 random bytes as
+# urlsafe base64; mktemp under umask 077 -> chown -> chmod 0400 -> mv; an existing key only
+# has its owner/mode repaired IN PLACE (the value is never rewritten). The value is never
+# printed. A DIRECTORY at the path (a bind-mount artifact) is rmdir-ed, never deleted
+# recursively.
+gate_note=""
+ensure_gate_key() {
+  local f="$GATE_KEY_FILE" owner="$GATE_KEY_OWNER" tmp
+  if [ "$(id -u)" -ne 0 ] && [ "${SIDECAR_TEST_MODE:-}" != 1 ]; then return 0; fi
+  if [ -d "$f" ]; then
+    rmdir "$f" 2>/dev/null || die "a directory is in the way at $f and it is not empty. Move it aside (mv $f $f.old) and run this again."
+  fi
+  if [ -s "$f" ]; then
+    if [ "$(stat -c '%u:%g' "$f" 2>/dev/null)" = "$owner" ] && [ "$(stat -c '%a' "$f" 2>/dev/null)" = "400" ]; then
+      gate_note="kept"; return 0
+    fi
+    chown "$owner" "$f" 2>/dev/null || true
+    chmod 0400 "$f" 2>/dev/null || true
+    if [ "$(stat -c '%u:%g' "$f" 2>/dev/null)" = "$owner" ] && [ "$(stat -c '%a' "$f" 2>/dev/null)" = "400" ]; then
+      gate_note="repaired"; return 0
+    fi
+    die "could not set the git-gate key $f to owner $owner mode 0400 (value untouched). Run: sudo chown $owner $f && sudo chmod 0400 $f"
+  fi
+  mkdir -p "$(dirname "$f")" 2>/dev/null || die "could not create $(dirname "$f"). Run this script with sudo."
+  tmp="$(umask 077; mktemp "$(dirname "$f")/.git-gate-key.XXXXXX")" || die "could not create a temp file next to $f"
+  if ! ( umask 077; head -c 32 /dev/urandom | base64 | tr '+/' '-_' | tr -d '=\n' >"$tmp" ) 2>/dev/null || [ ! -s "$tmp" ]; then
+    rm -f "$tmp"; die "could not generate the git-gate key (need head, base64 and /dev/urandom)."
+  fi
+  chmod 0600 "$tmp" 2>/dev/null || true
+  chown "$owner" "$tmp" 2>/dev/null || true
+  chmod 0400 "$tmp" 2>/dev/null || true
+  if ! mv "$tmp" "$f" 2>/dev/null; then rm -f "$tmp"; die "could not move the git-gate key into place at $f"; fi
+  if [ "$(stat -c '%u:%g' "$f" 2>/dev/null)" != "$owner" ] || [ "$(stat -c '%a' "$f" 2>/dev/null)" != "400" ]; then
+    die "the git-gate key was written at $f but is not owner $owner mode 0400. Run: sudo chown $owner $f && sudo chmod 0400 $f"
+  fi
+  gate_note="generated"
+}
+ensure_gate_key
 
 # --- cannot-read: the plain, non-scary refusal (nothing is written) -----------
 # The key files are 0600 root-owned and the cipher dirs 0700 root-owned, so the
@@ -351,5 +404,10 @@ case "$pass_note" in
   generated) echo "sidecar: generated the passphrase into $PERSIST_FILE (mode 0600) and copied it to $PASS_FILE. Its value is never printed and is NOT in .env." ;;
 esac
 echo "sidecar: versitygw cipher $CIPHER_DIR ($(stat -c %a "$CIPHER_DIR")) | valkey cipher $VALKEY_CIPHER_DIR ($(stat -c %a "$VALKEY_CIPHER_DIR")) | qdrant cipher $QDRANT_CIPHER_DIR ($(stat -c %a "$QDRANT_CIPHER_DIR")) | passfile $PASS_FILE ($(stat -c %a "$PASS_FILE")) | persistent key $PERSIST_FILE ($(stat -c %a "$PERSIST_FILE"))"
+case "$gate_note" in
+  generated) echo "sidecar: generated the git-gate key at $GATE_KEY_FILE (owner $GATE_KEY_OWNER, mode 0400). Its value is never printed and is NOT in .env." ;;
+  repaired) echo "sidecar: repaired the owner/mode of the git-gate key at $GATE_KEY_FILE (now $GATE_KEY_OWNER, 0400); value untouched." ;;
+  kept) echo "sidecar: git-gate key $GATE_KEY_FILE already correct (owner $GATE_KEY_OWNER, 0400) - left as is." ;;
+esac
 echo "sidecar: do NOT run 'gocryptfs -init' yourself — the store entrypoint inits once, over a virgin cipher dir only."
 echo "back this up (contents never printed here): the PERSISTENT passphrase file $PERSIST_FILE (the $PASS_FILE copy is rebuilt from it) and the gocryptfs.conf inside EACH cipher dir — the versitygw one (e.g. $CIPHER_DIR/gocryptfs.conf), the Valkey one (e.g. $VALKEY_CIPHER_DIR/gocryptfs.conf) and the Qdrant one (e.g. $QDRANT_CIPHER_DIR/gocryptfs.conf). Losing either means that store never starts and its data is unrecoverable."

@@ -100,3 +100,4 @@ func decodeSignature(sigB64 []byte) ([]byte, error) {
 func hasPEMBlock(s string) bool {
     return containsSub(s, "-----BEGIN PUBLIC KEY-----")
 }
+

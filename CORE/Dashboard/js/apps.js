@@ -75,7 +75,20 @@ function _suffixIsIp(suffix) {
     return /^\.?(\d{1,3}\.){3}\d{1,3}(:\d+)?$/.test(suffix || '');
 }
 
-function _statusBadge(status, failureDetail) {
+// 12-04.CE-APPS-EDGE-HONEST-STATUS: the API says an address is not served by
+// returning edge_ready === false plus a warnings entry ending "not served."
+// (only when no app edge is running). Returns that text, or '' otherwise.
+function _edgeNotServedText(app) {
+    if (!app || app.edge_ready !== false || !Array.isArray(app.warnings)) return '';
+    const w = app.warnings.find((x) => typeof x === 'string' && /not served\.?$/.test(x));
+    return w || '';
+}
+
+function _statusBadge(status, failureDetail, edgeNotServed) {
+    if (status === 'active' && edgeNotServed) {
+        return `<span class="px-2 py-0.5 rounded-full text-xs bg-amber-100 text-amber-700" data-testid="app-edge-not-served" title="${escapeHtml(edgeNotServed)}">not served</span>`
+            + `<div class="text-xs text-amber-700 mt-1 max-w-xs mx-auto">${escapeHtml(edgeNotServed)}</div>`;
+    }
     const detail = failureDetail && failureDetail.error
         ? ` title="${escapeHtml(failureDetail.error)}"` : '';
     if (status === 'active') {
@@ -407,7 +420,7 @@ function renderApps() {
             <td class="py-2 px-4">${escapeHtml(a.name || a.slug || '')}</td>
             <td class="py-2 px-4 text-sm text-gray-600">${hostCell}</td>
             <td class="py-2 px-4 text-sm text-gray-600">${_targetLabel(a)}</td>
-            <td class="py-2 px-4 text-center">${_statusBadge(a.status, a.failure_detail)}</td>
+            <td class="py-2 px-4 text-center">${_statusBadge(a.status, a.failure_detail, _edgeNotServedText(a))}</td>
             <td class="py-2 px-4 text-center whitespace-nowrap" data-testid="app-auth-chip-${a.id}">${_authChip(a.auth_config, a.edge_ready)}</td>
             <td class="py-2 px-4 text-sm text-gray-500 whitespace-nowrap">${_fmtCreated(a.created_at)}</td>
             <td class="py-2 px-4 text-right whitespace-nowrap">
@@ -671,7 +684,19 @@ function _resolveService(selValue, typedValue) {
     return selValue || '';
 }
 
-function _targetPayload(kind) {
+// The last option of every service select (the root control AND each advanced
+// row): picking it reveals a text input for a name MOD did not detect.
+function _otherOptionHtml() {
+    return `<option value="${_OTHER_SERVICE}">Other (type a name)...</option>`;
+}
+
+// 12-03.APPS-ROUTES-B4-FORM-UI [V:1.1.4]: ``extraRoutes`` is the caller's list of
+// the ADVANCED rows ({path_prefix, service, port} read off the form). With NO
+// rows the payload is EXACTLY today's (same keys, same order, no 'routes' key
+// at all) so a one-service app posts the same body it always did. With rows the
+// route table is added ROOT-FIRST; stack_service/stack_port still carry the ROOT
+// row's values (the legacy columns the API keeps writing from the '/' route).
+function _targetPayload(kind, extraRoutes) {
     const $ = (id) => document.getElementById(id);
     const payload = { target_kind: kind };
     if (kind === 'stack-service') {
@@ -680,6 +705,13 @@ function _targetPayload(kind) {
             ($('app-target-service-other') || {}).value) || null;
         const port = parseInt($('app-target-port').value, 10);
         payload.stack_port = (!isNaN(port) && port > 0) ? port : null;
+        const extras = (extraRoutes || []).filter(r => r && r.path_prefix);
+        if (extras.length) {
+            payload.routes = [{ path_prefix: '/', service: payload.stack_service,
+                                port: payload.stack_port }]
+                .concat(extras.map(r => ({ path_prefix: r.path_prefix,
+                                          service: r.service, port: r.port })));
+        }
     } else {
         payload.external_url = $('app-target-url').value.trim() || null;
     }
@@ -751,6 +783,12 @@ async function openRegisterAppModal(app) {
                                    placeholder="8000" value="${app && app.stack_port ? app.stack_port : ''}" required />
                         </div>
                     </div>
+                    <p class="text-xs text-gray-600 mt-2">The service and port above are the ROOT route '/' — they cannot be removed.</p>
+                </div>
+                <button type="button" id="app-route-add" class="mt-3 text-xs font-medium text-primary underline" aria-expanded="false" aria-controls="app-route-rows">Add more services (advanced)</button>
+                <div id="app-route-rows" class="mt-2 hidden">
+                    <p class="text-xs text-gray-600">Add more services (advanced): the service picked above is the root address '/' and cannot be removed. Each extra service opens under its own path prefix.</p>
+                    <div id="app-route-row-list" class="mt-1"></div>
                 </div>
             </div>
             <div id="app-target-url-fields" class="mt-3 ${app && app.target_kind !== 'external-url' ? 'hidden' : ''}">
@@ -813,6 +851,186 @@ async function openRegisterAppModal(app) {
     wireToggle($('app-register-limit-toggle'), $('app-register-limit-box'), $('app-register-limit-arrow'));
     wireToggle(changeBtn, manualBox);
     if (!isEdit) wireToggle($('app-register-slug-edit'), $('app-register-slug-box'));
+
+    // ---------------------------------------------------------------------
+    // 12-03.APPS-ROUTES-B4-FORM-UI [V:1.1.4] — the ADVANCED multi-service editor.
+    // The one-service flow above is UNCHANGED and stays the default: with no
+    // rows the payload is byte-for-byte today's. The rows live behind the
+    // clearly labelled 'Add more services (advanced)' link (id app-route-add),
+    // collapsed until it is pressed. The ROOT '/' route is the existing
+    // service/port controls: it is labelled as the root and cannot be removed.
+    // Every user-derived string goes through textContent / .value (never
+    // innerHTML), and the classes are the ones the neighbouring inputs already
+    // use (neutral gray card, text-gray-700/800 labels) so light AND dark stay
+    // readable — no green-on-green, no new colour classes.
+    const routeRowsBox = $('app-route-rows');
+    const routeAddBtn = $('app-route-add');
+    const routeList = $('app-route-row-list');
+    const routeRows = [];   // {prefixInput, svcSel, portInput, rowEl}
+
+    const setRoutesOpen = (open) => {
+        routeAddBtn.setAttribute('aria-expanded', open ? 'true' : 'false');
+        routeRowsBox.classList.toggle('hidden', !open);
+    };
+
+    // One row = path prefix + service + port + a remove button.
+    const addRouteRow = (prefill) => {
+        const rowEl = document.createElement('div');
+        rowEl.setAttribute('class', 'mt-2 rounded-md border border-gray-300 bg-gray-50 px-3 py-2');
+        const n = routeRows.length + 1;
+        const grid = document.createElement('div');
+        grid.setAttribute('class', 'grid grid-cols-3 gap-2');
+        const inCls = 'block w-full mt-1 px-3 py-2 border border-gray-300 rounded-md text-sm';
+        const labelCls = 'block text-sm font-medium text-gray-700';
+
+        const prefixInput = document.createElement('input');
+        prefixInput.setAttribute('type', 'text');
+        prefixInput.setAttribute('class', inCls);
+        prefixInput.setAttribute('placeholder', '/api');
+        prefixInput.setAttribute('autocomplete', 'off');
+
+        const svcSel = document.createElement('select');
+        svcSel.setAttribute('class', inCls);
+
+        const portInput = document.createElement('input');
+        portInput.setAttribute('type', 'number');
+        portInput.setAttribute('min', '1');
+        portInput.setAttribute('max', '65535');
+        portInput.setAttribute('class', inCls);
+
+        const mkLabel = (text) => {
+            const l = document.createElement('label');
+            l.setAttribute('class', labelCls);
+            l.textContent = text;
+            return l;
+        };
+        const cell = (labelText, control) => {
+            const wrap = document.createElement('div');
+            wrap.appendChild(mkLabel(labelText));
+            wrap.appendChild(control);
+            return wrap;
+        };
+        grid.appendChild(cell(`Path prefix (service ${n})`, prefixInput));
+        grid.appendChild(cell('Service', svcSel));
+        grid.appendChild(cell('Port', portInput));
+        rowEl.appendChild(grid);
+
+        const removeBtn = document.createElement('button');
+        removeBtn.setAttribute('type', 'button');
+        removeBtn.setAttribute('class', 'mt-2 text-xs font-medium text-gray-700 underline');
+        removeBtn.textContent = 'Remove this service';
+        removeBtn.addEventListener('click', () => {
+            const idx = routeRows.findIndex(r => r.rowEl === rowEl);
+            if (idx >= 0) routeRows.splice(idx, 1);
+            if (rowEl.parentNode) rowEl.parentNode.removeChild(rowEl);
+            if (!routeRows.length) setRoutesOpen(false);
+        });
+        rowEl.appendChild(removeBtn);
+        routeList.appendChild(rowEl);
+        // A row can also name a service MOD did not detect: the same Other
+        // (type a name) path the root control uses.
+        const otherBox = document.createElement('div');
+        otherBox.setAttribute('class', 'mt-1 hidden');
+        const otherLabel = document.createElement('label');
+        otherLabel.setAttribute('class', labelCls);
+        otherLabel.textContent = 'Service name';
+        const otherInput = document.createElement('input');
+        otherInput.setAttribute('type', 'text');
+        otherInput.setAttribute('class', inCls);
+        otherInput.setAttribute('placeholder', 'name of the service in the stack');
+        otherInput.setAttribute('autocomplete', 'off');
+        otherBox.appendChild(otherLabel);
+        otherBox.appendChild(otherInput);
+        rowEl.appendChild(otherBox);
+
+        const syncRowOther = () => otherBox.classList.toggle('hidden', svcSel.value !== _OTHER_SERVICE);
+        prefixInput.addEventListener('input', () => renderCard(currentStack()));
+        portInput.addEventListener('input', () => renderCard(currentStack()));
+        svcSel.addEventListener('change', () => { syncRowOther(); renderCard(currentStack()); });
+        otherInput.addEventListener('input', () => renderCard(currentStack()));
+        syncRowOther();
+
+        routeRows.push({ prefixInput, svcSel, portInput, otherInput, rowEl,
+                         removeBtn, syncOther, pending: '' });
+        const row = routeRows[routeRows.length - 1];
+        if (prefill) {
+            prefixInput.value = prefill.path_prefix || '';
+            portInput.value = prefill.port || '';
+            // The service lands once the options are filled (fillRowOptions):
+            // a name MOD does not detect becomes Other + the typed name.
+            row.pending = prefill.service || '';
+        }
+        return row;
+    };
+
+    // The service select in every row carries the SAME options as app-target-service
+    // (plus the same Other (type a name) option). A saved service MOD cannot
+    // detect lands in Other with the name typed, exactly like the root control.
+    const fillRowOptions = (stack) => {
+        const names = _servicesForStack(stack);
+        for (const r of routeRows) {
+            const keep = r.pending
+                || (r.svcSel.value === _OTHER_SERVICE ? (r.otherInput.value || '') : r.svcSel.value);
+            r.svcSel.innerHTML = names.map(nm =>
+                `<option value="${escapeHtml(nm)}">${escapeHtml(nm)}</option>`).join('') + _otherOptionHtml();
+            if (keep && names.includes(keep)) {
+                r.svcSel.value = keep;
+            } else if (keep) {
+                r.svcSel.value = _OTHER_SERVICE;
+                r.otherInput.value = keep;
+            }
+            r.pending = '';
+            r.syncOther();
+        }
+    };
+
+    // The rows as they will be sent: prefix + service + port, in row order.
+    const routeRowsPayload = () => routeRows.map(r => ({
+        path_prefix: r.prefixInput.value.trim(),
+        service: r.svcSel.value === _OTHER_SERVICE
+            ? String((r.otherInput || {}).value || '').trim() : r.svcSel.value,
+        port: parseInt(r.portInput.value, 10),
+    }));
+
+    // Client-side checks BEFORE submit (the server stays the authority: a 422
+    // bad_routes problems list lands in the same error box below).
+    const routeRowProblems = () => {
+        const seen = ['/'];   // the root row is always '/'
+        for (const r of routeRows) {
+            const p = r.prefixInput.value.trim();
+            if (!p.startsWith('/')) return `Path prefix '${p}' must start with '/'.`;
+            if (/\s/.test(p)) return `Path prefix '${p}' must not contain spaces.`;
+            if (seen.includes(p)) return `Path prefix '${p}' is used twice; each service needs its own prefix.`;
+            seen.push(p);
+            const port = parseInt(r.portInput.value, 10);
+            if (!(port >= 1 && port <= 65535)) return `Enter the port for '${p}' (1 to 65535).`;
+            if (!r.svcSel.value || (r.svcSel.value === _OTHER_SERVICE && !((r.otherInput || {}).value || '').trim())) {
+                return `Pick the service for '${p}'.`;
+            }
+        }
+        return '';
+    };
+
+    // '+ Add another service': every press appends one row.
+    routeAddBtn.addEventListener('click', () => {
+        const open = routeAddBtn.getAttribute('aria-expanded') !== 'true';
+        setRoutesOpen(open);
+        if (open) addRouteRow(null);
+        fillRowOptions(currentStack());
+        renderCard(currentStack());
+    });
+
+    // Editing an app that ALREADY has a route table: prefill the rows (the
+    // root route is shown by the existing controls, never as a removable row).
+    if (app && Array.isArray(app.routes) && app.routes.length > 1) {
+        for (const r of app.routes) {
+            if (r && r.path_prefix && r.path_prefix !== '/') addRouteRow(r);
+        }
+        if (routeRows.length) {
+            setRoutesOpen(true);
+            fillRowOptions(currentStack());
+        }
+    }
 
     // The summary card always mirrors the service + port that will be sent.
     const renderCard = (stack) => {
@@ -945,12 +1163,24 @@ async function openRegisterAppModal(app) {
                 (!svcName ? (svcSel.value === _OTHER_SERVICE ? otherInput : svcSel) : portInput).focus();
                 return;
             }
+            // 12-03.APPS-ROUTES-B4-FORM-UI: the advanced rows are checked HERE
+            // (prefix starts with '/', no spaces, no duplicate, port 1-65535,
+            // a service picked). The server stays the authority: its 422
+            // bad_routes problems list is shown in this same box below.
+            const rowBad = routeRowProblems();
+            if (rowBad) {
+                setRoutesOpen(true);
+                errBox.textContent = rowBad;
+                errBox.classList.remove('hidden');
+                (routeRows[0] || {}).prefixInput?.focus?.();
+                return;
+            }
         }
         const body = {
             target_kind: kind,
             allowed_workflow_ids: _scopeIds($('app-register-workflows').value),
             allowed_folder_ids: _scopeIds($('app-register-folders').value),
-            ..._targetPayload(kind),
+            ..._targetPayload(kind, routeRowsPayload()),
         };
         try {
             if (isEdit) {

@@ -17,7 +17,9 @@ package executor
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -66,6 +68,39 @@ type warmFake struct {
 	onExec    func(ctrID string, cmds []string)
 	execCtr   map[string]string // exec id -> container id
 	ctrVol    map[string]string // container id -> first bind's volume
+	// 12-03.KEEPWARM-COLD-COOLDOWN: makes the pool's volume create fail, i.e. a
+	// REAL INFRA failure inside warmAcquire (default false = unchanged behaviour
+	// for every existing test).
+	failVolCreate bool
+	// 12-03.KEEPWARM-POOL-OWNERSHIP: the pool volume's OWN seed (prepareDataVolume
+	// through the API path: one created-never-started helper container + one
+	// archive PUT + three stats). Recorded separately from `creates` so the
+	// existing "ONE container per key" assertions stay about the WARM container
+	// only, and failSeed makes the seed itself fail (an INFRA failure).
+	seedCtrs   []map[string]any
+	seedPuts   int
+	seedStats  int
+	seedRms    []string
+	failSeed   bool
+}
+
+// seedStatHeaderB64 renders the X-Docker-Container-Path-Stat value for a directory
+// at mode 0777 (os.ModeDir|0o777 = 16895) — what the pool volume's seed must get
+// back for /data, /data/input and /data/output. Built at runtime so the number
+// stays readable.
+func seedStatHeaderB64() string {
+	var mode = int(os.ModeDir | 0o777)
+	var j = `{"name":"data","size":4096,"mode":`+strconv.Itoa(mode)+`,"mtime":"2026-11-25T15:18:00Z","linkTarget":""}`
+	return base64.StdEncoding.EncodeToString([]byte(j))
+}
+
+// isSeedCreate tells the fake's create handler that this container is the pool
+// volume's OWN seed (prepareDataVolumeAPI: Entrypoint ["/bin/sh"], Cmd ["-c","true"],
+// never started) and not a warm container.
+func isSeedCreate(body map[string]any) bool {
+	ep := warmAsList(body["Entrypoint"])
+	cmd := warmAsList(body["Cmd"])
+	return len(ep) == 1 && ep[0] == "/bin/sh" && warmEqList(cmd, []string{"-c", "true"})
 }
 
 // prepOKLine is the byte-identical `ls -ld` text the legacy prep helper printed
@@ -107,6 +142,34 @@ func (f *warmFake) failsNode() bool {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	return f.failNodeExec
+}
+
+// callsSnapshot returns the recorded calls as of now (a copy, under the fake's
+// mutex) so a test can assert on the calls made AFTER a given point.
+// callsCount is the number of recorded calls as of now (the index a later
+// snapshot must be sliced from to see ONLY the calls made after this point).
+func (f *warmFake) callsCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return len(f.calls)
+}
+
+func (f *warmFake) callsSnapshot() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.calls...)
+}
+
+func (f *warmFake) failsSeed() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.failSeed
+}
+
+func (f *warmFake) failsVol() bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.failVolCreate
 }
 
 // demuxFrame renders one stdout frame the way docker's stdcopy demuxes it:
@@ -178,6 +241,23 @@ func newWarmExec(t *testing.T, f *warmFake, on bool) (*Executor, *bytes.Buffer) 
 			io.WriteString(w, s)
 		}
 		switch {
+		// 12-03.KEEPWARM-POOL-OWNERSHIP: the pool volume's OWN seed (prepareDataVolume
+		// through the API path) is a PUT of "/" + three HEAD stats. Served here,
+		// BEFORE the warmFS onArchive hook, so the file-bridge tests keep their own
+		// archive semantics (their PUTs target /data/input and /data/output).
+		case strings.HasSuffix(p, "/archive") && r.Method == "HEAD":
+			f.mu.Lock(); f.seedStats++; f.mu.Unlock()
+			w.Header().Set("X-Docker-Container-Path-Stat", seedStatHeaderB64())
+			send(200, "")
+		case strings.HasSuffix(p, "/archive") && r.Method == "PUT" &&
+			r.URL.Query().Get("path") == "/":
+			if f.failsSeed() {
+				send(500, `{"message":"pool volume seed refused (infra failure)"} `); break
+			}
+			var seedRaw, _ = io.ReadAll(r.Body)
+			_ = seedRaw
+			f.mu.Lock(); f.seedPuts++; f.mu.Unlock()
+			send(200, "")
 		case strings.HasSuffix(p, "/archive") && f.onArchive != nil:
 			var seg = strings.Split(p, "/")
 			var cid string
@@ -193,9 +273,18 @@ func newWarmExec(t *testing.T, f *warmFake, on bool) (*Executor, *bytes.Buffer) 
 			w.WriteHeader(code)
 			w.Write(out)
 		case strings.HasSuffix(p, "/volumes/create"):
+			if f.failsVol() {
+				send(500, `{"message":"volume create refused (infra failure)"} `); break
+			}
 			f.mu.Lock(); f.nextID++; var vol string = "poolvol"+strconv.Itoa(f.nextID)
 			f.volCreates = append(f.volCreates, body); f.mu.Unlock()
 			send(201, `{"Name":"`+vol+`","Driver":"local","Labels":{}}`)
+		case strings.HasSuffix(p, "/containers/create") && isSeedCreate(body):
+			// The pool volume's seed helper: recorded apart from the warm containers
+			// so the "ONE container per key" assertions stay about the warm container.
+			f.mu.Lock(); f.nextID++; var sid string = "seedctr"+strconv.Itoa(f.nextID)
+			f.seedCtrs = append(f.seedCtrs, body); f.mu.Unlock()
+			send(201, `{"Id":"`+sid+`","Warnings":[]}`)
 		case strings.HasSuffix(p, "/containers/create"):
 			f.mu.Lock(); f.nextID++; var id string = "ctr"+strconv.Itoa(f.nextID)
 			f.creates = append(f.creates, body)
@@ -241,6 +330,12 @@ func newWarmExec(t *testing.T, f *warmFake, on bool) (*Executor, *bytes.Buffer) 
 			send(200, ``)
 		case strings.HasSuffix(p, "/stop"):
 			f.mu.Lock(); f.stops = append(f.stops, p); f.mu.Unlock()
+			send(204, ``)
+		case strings.Contains(p, "/containers/") && r.Method == "DELETE" &&
+			strings.Contains(p, "seedctr"):
+			// the pool volume's seed helper removal (prepareDataVolumeAPI's async
+			// cleanup) — kept apart from the warm container removals.
+			f.mu.Lock(); f.seedRms = append(f.seedRms, p); f.mu.Unlock()
 			send(204, ``)
 		case strings.Contains(p, "/containers/") && r.Method == "DELETE":
 			f.mu.Lock(); f.ctrRms = append(f.ctrRms, p); f.mu.Unlock()
@@ -574,14 +669,20 @@ func TestWarmExecDoesNoUploadOrScan(t *testing.T) {
 	var p = basePayload()
 	var a, err = warmAcq(e, 1, "sha256:aaa", p)
 	if err != nil || a == nil { t.Fatalf("acquire: %v", err) }
+	// 12-03.KEEPWARM-POOL-OWNERSHIP: acquire itself seeds the pool volume (PUT
+	// /archive?path=/ + three HEAD stats) — legitimate volume prep, NOT part of
+	// the exec path — so the scan covers the calls made AFTER acquire only.
+	var nAcquire = f.callsCount()
 	var env = e.warmExecEnv(p, warmCreds(), "sha256:aaa")
 	var rerr error
 	if _, _, _, rerr = e.warmRunExec(context.Background(), a, p, env, 5*time.Second, Callbacks{}); rerr != nil {
 		t.Fatalf("clean exec: %v", rerr)
 	}
-	for _, c := range f.calls {
-		if strings.Contains(c, "/archive") || strings.Contains(c, "put") || strings.Contains(c, "upload") {
-			t.Fatalf("the warm exec path must not read/write outputs or upload: %v", f.calls)
+	var afterAcquire = f.callsSnapshot()[nAcquire:]
+	for _, c := range afterAcquire {
+		if strings.Contains(c, "/archive") || strings.Contains(c, "put") ||
+			strings.Contains(c, "upload") {
+			t.Fatalf("the warm exec path must not read/write outputs or upload: %v", afterAcquire)
 		}
 	}
 	// exactly the housekeeping + one node exec
@@ -710,6 +811,70 @@ func TestWarmWipeVerifiesEmptyAndRetiresOnNonEmpty(t *testing.T) {
 	}
 }
 
+// ---- 9b. 12-03.KEEPWARM-POOL-OWNERSHIP: the pool volume is SEEDED at acquire
+// ----    with the SAME call the cold path makes for a task volume, so an image
+// ----    whose own /data is owned by a non-root user can never poison the
+// ----    fail-closed wipe; a seed failure is an INFRA failure (volume removed,
+// ----    the caller runs cold). -----------------------------------------------
+func TestWarmPoolVolumeSeededAtAcquire(t *testing.T) {
+	var f = newWarmFake()
+	var e, logs = newWarmExec(t, f, true)
+	var a, err = warmAcq(e, 1, "sha256:aaa", basePayload())
+	if err != nil || a == nil {
+		t.Fatalf("acquire: %v calls=%v logs=%s", err, f.callsSnapshot(), logs.String())
+	}
+	// ONE seed helper per pool volume, created with the NODE'S OWN image (already
+	// local: the warm container is created from the same ref) and NEVER started.
+	if len(f.seedCtrs) != 1 {
+		t.Fatalf("the pool volume must be seeded once at acquire, seedCtrs=%d", len(f.seedCtrs))
+	}
+	var sc = f.seedCtrs[0]
+	if warmStringOf(sc["Image"]) != "sha256:aaa" {
+		t.Fatalf("the seed helper must be the node's own image ref (no extra pull), got %q",
+			warmStringOf(sc["Image"]))
+	}
+	if hc, ok := sc["HostConfig"].(map[string]any); !ok ||
+		!strings.Contains(warmJsonOf(hc["Binds"]), a.volumeName) {
+		t.Fatalf("the seed helper must mount THIS pool volume, got %v", sc)
+	}
+	// one archive PUT of "/" + three stats (the same API seed the cold path uses)
+	if f.seedPuts != 1 { t.Fatalf("seed PUTs=%d, want 1", f.seedPuts) }
+	if f.seedStats != 3 { t.Fatalf("seed stats=%d, want 3", f.seedStats) }
+	// the seed helper is removed off the critical path (prepareDataVolumeAPI's
+	// async cleanup), kept apart from the warm container removals.
+	var seedRms = 0
+	for i := 0; i < 40 && seedRms == 0; i++ {
+		f.mu.Lock(); seedRms = len(f.seedRms); f.mu.Unlock()
+		if seedRms == 0 { time.Sleep(25*time.Millisecond) }
+	}
+	if seedRms != 1 { t.Fatalf("the seed helper must be removed, seedRms=%d", seedRms) }
+	// and the warm container itself is still exactly ONE
+	if len(f.creates) != 1 { t.Fatalf("warm containers=%d, want 1", len(f.creates)) }
+}
+
+func TestWarmPoolSeedFailureRunsCold(t *testing.T) {
+	var f = newWarmFake()
+	var e, _ = newWarmExec(t, f, true)
+	f.failSeed = true
+	var a, err = warmAcq(e, 1, "sha256:aaa", basePayload())
+	if err == nil || a != nil {
+		t.Fatalf("a pool-volume seed failure must fail acquire, got %v", err)
+	}
+	if !strings.Contains(err.Error(), "warm pool volume seed") {
+		t.Fatalf("acquire error must name the seed, got %v", err)
+	}
+	// the half-built volume is removed and NO warm container is created (a warm
+	// container is the one create carrying the warm-pool label; the cold-path
+	// seed fallback may still have made its own helper create).
+	if len(f.volRms) != 1 { t.Fatalf("a failed seed must remove the volume, volRms=%d", len(f.volRms)) }
+	for _, c := range f.creates {
+		if lbl, ok := c["Labels"].(map[string]any); ok &&
+			warmStringOf(lbl[warmPoolLabel]) == "1" {
+			t.Fatalf("a failed seed must not create a warm container: %v", c)
+		}
+	}
+}
+
 // ---- 10. idle timeout and max_calls retire the entry (the call runs cold) --
 func TestWarmMaxCallsAndIdleRetire(t *testing.T) {
 	var f = newWarmFake()
@@ -761,6 +926,137 @@ func TestWarmMaxCallsAndIdleRetire(t *testing.T) {
 		e2.warmExecEnv(q, warmCreds(), "sha256:idle"))
 	if derr == nil || d != nil {
 		t.Fatalf("an idle entry must be retired (caller runs cold), got %v", derr)
+	}
+}
+
+// ---- 10c. 12-03.KEEPWARM-COLD-COOLDOWN: a POLICY decline (idle / busy /
+// ----    max_calls) runs the task cold but leaves the key WARM-capable: NO
+// ----    120 s forced-cold cooldown, and the NEXT call is warm again
+// ----    immediately. A real INFRA failure still cools the key. -------------
+func TestWarmPolicyDeclineDoesNotCoolKey(t *testing.T) {
+	var f = newWarmFake()
+	var e, _ = newWarmExec(t, f, true)
+	var p = basePayload()
+	var pol = warmPol(); pol.IdleSeconds = 1
+	var env = e.warmExecEnv(p, warmCreds(), "sha256:cool")
+	var a, aerr = e.warmAcquire(context.Background(), 11, 1, "sha256:cool", p, pol, "net1", env)
+	if aerr != nil || a == nil { t.Fatalf("first acquire: %v", aerr) }
+	e.warmFinishCall(a)
+	// the idle window expires BEFORE the reaper can remove the container: the
+	// next arrival must decline with the idle sentinel.
+	time.Sleep(1200 * time.Millisecond)
+	var b, berr = e.warmAcquire(context.Background(), 12, 1, "sha256:cool", p, pol, "net1", env)
+	if b != nil || berr == nil { t.Fatalf("an idle entry must still decline the call") }
+	if !errors.Is(berr, errWarmIdle) {
+		t.Fatalf("an idle decline must carry errWarmIdle, got %v", berr)
+	}
+	if !warmDeclinedNoCooldown(berr) {
+		t.Fatalf("an idle decline must NOT be an infra failure (no cooldown), got %v", berr)
+	}
+	// executor.go's branch: a policy decline runs cold WITHOUT
+	// warmMarkColdOnly. The NEXT call for the SAME key must therefore be WARM
+	// again immediately (this is the red-before assertion: with the old code
+	// the key cooled for 120 s and this acquire refused).
+	var c, cerr = e.warmAcquire(context.Background(), 13, 1, "sha256:cool", p, pol, "net1", env)
+	if cerr != nil || c == nil {
+		t.Fatalf("after an idle decline the next call must be warm again, got %v", cerr)
+	}
+	if c.containerID == a.containerID {
+		t.Fatalf("the retired idle entry must be replaced by a FRESH container")
+	}
+	e.warmFinishCall(c)
+}
+
+func TestWarmBusyDeclineDoesNotCoolKey(t *testing.T) {
+	var f = newWarmFake()
+	var e, _ = newWarmExec(t, f, true)
+	var p = basePayload()
+	var a, aerr = warmAcq(e, 1, "sha256:busy", p)
+	if aerr != nil || a == nil { t.Fatalf("acquire A: %v", aerr) }
+	// A is BUSY mid-call: the second caller runs cold with the busy sentinel.
+	var b, berr = warmAcq(e, 1, "sha256:busy", p)
+	if b != nil || berr == nil { t.Fatalf("a busy entry must decline the second call") }
+	if !errors.Is(berr, errWarmBusy) || !warmDeclinedNoCooldown(berr) {
+		t.Fatalf("a busy decline must be errWarmBusy with NO cooldown, got %v", berr)
+	}
+	// once the live call finishes the SAME container serves again (no cooldown
+	// window in between).
+	e.warmFinishCall(a)
+	var c, cerr = warmAcq(e, 1, "sha256:busy", p)
+	if cerr != nil || c == nil || c.containerID != a.containerID {
+		t.Fatalf("after the busy call ends the same container must serve, got %v", cerr)
+	}
+	e.warmFinishCall(c)
+}
+
+func TestWarmMaxCallsDeclineAllowsFreshWarmContainer(t *testing.T) {
+	var f = newWarmFake()
+	var e, _ = newWarmExec(t, f, true)
+	var p = basePayload()
+	var pol = warmPol(); pol.MaxCalls = 1
+	var env = e.warmExecEnv(p, warmCreds(), "sha256:maxc")
+	var a, aerr = e.warmAcquire(context.Background(), 11, 1, "sha256:maxc", p, pol, "net1", env)
+	if aerr != nil || a == nil { t.Fatalf("acquire 1: %v", aerr) }
+	e.warmRunExec(context.Background(), a, p, env, 5*time.Second, Callbacks{})
+	e.warmFinishCall(a)
+	// max_calls reached: decline with the max_calls sentinel, no cooldown.
+	var b, berr = e.warmAcquire(context.Background(), 12, 1, "sha256:maxc", p, pol, "net1", env)
+	if b != nil || berr == nil { t.Fatalf("past max_calls the pool must decline") }
+	if !errors.Is(berr, errWarmMaxCalls) || !warmDeclinedNoCooldown(berr) {
+		t.Fatalf("a max_calls decline must be errWarmMaxCalls with NO cooldown, got %v", berr)
+	}
+	// the NEXT call creates a FRESH warm container for the same key.
+	var c, cerr = e.warmAcquire(context.Background(), 13, 1, "sha256:maxc", p, pol, "net1", env)
+	if cerr != nil || c == nil {
+		t.Fatalf("after a max_calls decline the next call must be warm, got %v", cerr)
+	}
+	if c.containerID == a.containerID { t.Fatalf("a fresh container is required past max_calls") }
+	e.warmFinishCall(c)
+}
+
+// A REAL INFRA failure inside warmAcquire (the pool's volume create is refused)
+// must STILL start the cooldown: the retry under max_attempts 3 runs cold and
+// must not race a container the daemon cannot serve.
+func TestWarmInfraDeclineStillCoolsKey(t *testing.T) {
+	var f = newWarmFake()
+	var e, _ = newWarmExec(t, f, true)
+	var p = basePayload()
+	f.mu.Lock(); f.failVolCreate = true; f.mu.Unlock()
+	var a, aerr = warmAcq(e, 1, "sha256:infra", p)
+	if a != nil || aerr == nil { t.Fatalf("a volume-create failure must decline the call") }
+	if warmDeclinedNoCooldown(aerr) {
+		t.Fatalf("an infra failure must NOT be a policy decline, got %v", aerr)
+	}
+	// executor.go's branch calls warmMarkColdOnly for a non-sentinel error;
+	// the retry must therefore be refused by the cooldown.
+	e.warmMarkColdOnly(1, "sha256:infra")
+	var b, berr = warmAcq(e, 1, "sha256:infra", p)
+	if b != nil || berr == nil {
+		t.Fatalf("after a real infra failure the retry must run cold (cooldown must fire)")
+	}
+	if !strings.Contains(berr.Error(), "cooling down") {
+		t.Fatalf("the infra retry must be refused BY the cooldown, got %v", berr)
+	}
+}
+
+// Source pin (L-6 idiom): executor.go's warm branch must guard the cooldown
+// with warmDeclinedNoCooldown, so a future edit cannot re-merge the two
+// decline classes into one.
+func TestWarmCooldownGuardWiredInExecutor(t *testing.T) {
+	var src, serr = os.ReadFile("executor.go")
+	if serr != nil { t.Fatalf("read executor.go: %v", serr) }
+	var s = string(src)
+	var at = strings.Index(s, "var ent, werr = e.warmAcquire(")
+	if at < 0 { t.Fatalf("the warm acquire call site is missing from executor.go") }
+	var body = s[at:at+2500]
+	if !strings.Contains(body, "warmDeclinedNoCooldown(werr)") {
+		t.Fatalf("the warm branch does not classify the decline (12-03.KEEPWARM-COLD-COOLDOWN)")
+	}
+	// the cooldown call must come AFTER the classification, in the else arm.
+	var guard = strings.Index(body, "warmDeclinedNoCooldown(werr)")
+	var cool = strings.Index(body, "e.warmMarkColdOnly(task.TenantID, executedImageDigest)")
+	if cool < 0 || cool < guard {
+		t.Fatalf("warmMarkColdOnly must run only for a non-sentinel acquire error")
 	}
 }
 
@@ -898,6 +1194,11 @@ func TestWarmLogLinesIdentical(t *testing.T) {
 		}
 		if strings.Contains(line, "warm container retired") { continue } // retire path
 		if strings.Contains(line, "msg=container") { continue } // identical to cold
+		// 12-03.KEEPWARM-POOL-OWNERSHIP: the pool volume's acquire-time seed logs
+		// the SAME "data volume prepared" line the cold path emits for a task
+		// volume (byte-identical prep OK text), so the warm log stays on the
+		// cold path's own vocabulary.
+		if strings.Contains(line, `msg="data volume prepared"`) { continue }
 		t.Fatalf("unexpected extra log line: %s", line)
 	}
 }
