@@ -42,6 +42,45 @@ from sqlalchemy import text as satext
 
 log = logging.getLogger("mod.db_bootstrap_guards")
 
+
+def _ce_edition() -> bool:
+    """Edition check via the ONE sentinel (utils.paid_import); False on error.
+
+    CE-QUIET: on a fresh CE install the manifest-denied paid-only/SSO
+    migration files are absent by design, so their guard/statement failures
+    are the expected state, not a problem. Paid trees keep WARNINGs.
+    """
+    try:
+        from utils import paid_import
+        return paid_import.is_ce_edition()
+    except Exception:  # noqa: BLE001 - logging choice must never break boot
+        return False
+
+
+def _log_missing_migration(name: str) -> None:
+    if _ce_edition():
+        log.debug("append-only guards: migration %s missing (not in this edition), skipped",
+                  name)
+    else:
+        log.warning("append-only guards: migration %s missing, skipped", name)
+
+
+def _bootstrap_statement_failed(prefix: str, sql: str, e: Exception) -> None:
+    """Log a bootstrap statement failure; DEBUG only for a CE 'does not exist'.
+
+    On CE the FK/constraint target tables (e.g. tenant_idp_configs, the SSO
+    group CE deliberately does not ship) legitimately do not exist, so that
+    failure is expected. Any other failure -- or any failure on a paid tree --
+    stays a WARNING.
+    """
+    msg = str(e)[:200]
+    if _ce_edition() and "does not exist" in msg:
+        log.debug("%s: statement for table(s) %s failed (non-fatal, target absent "
+                  "in this edition): %s", prefix, _tables_named(sql), msg)
+    else:
+        log.warning("%s: statement for table(s) %s failed (non-fatal): %s",
+                    prefix, _tables_named(sql), msg)
+
 # Migrations whose guard/trigger SQL is imported (never copied). Each exposes
 # `_STATEMENTS` / `STATEMENTS` (list of (label, sql)) or `_sql_statements()`.
 _MIGRATION_MODULES: tuple[str, ...] = (
@@ -143,7 +182,7 @@ def _load_imported_statements() -> list[tuple[str, str]]:
     for name in _MIGRATION_MODULES:
         path = steps.get(name)
         if not path:
-            log.warning("append-only guards: migration %s missing, skipped", name)
+            _log_missing_migration(name)
             continue
         # Import by file path (the migrations are not a package).
         import importlib.util
@@ -697,10 +736,7 @@ def apply_append_only_guards(engine) -> dict:
             summary["applied"] += 1
         except Exception as e:  # noqa: BLE001 - boot must never fail on a guard
             summary["failed"].append((label, str(e)[:200]))
-            log.warning(
-                "append-only guards: statement for table(s) %s failed (non-fatal): %s",
-                _tables_named(sql), str(e)[:200],
-            )
+            _bootstrap_statement_failed("append-only guards", sql, e)
     return summary
 
 
@@ -749,10 +785,7 @@ def apply_migration_constraints(engine) -> dict:
             summary["applied"] += 1
         except Exception as e:  # noqa: BLE001 - boot must never fail on a constraint
             summary["failed"].append((label, str(e)[:200]))
-            log.warning(
-                "migration constraints: statement for table(s) %s failed (non-fatal): %s",
-                _tables_named(sql), str(e)[:200],
-            )
+            _bootstrap_statement_failed("migration constraints", sql, e)
     return summary
 
 
@@ -1376,8 +1409,5 @@ def apply_migration_tables(engine) -> dict:
             summary["applied"] += 1
         except Exception as e:  # noqa: BLE001 - boot must never fail on a table
             summary["failed"].append((label, str(e)[:200]))
-            log.warning(
-                "migration tables: statement for table(s) %s failed (non-fatal): %s",
-                _tables_named(sql), str(e)[:200],
-            )
+            _bootstrap_statement_failed("migration tables", sql, e)
     return summary

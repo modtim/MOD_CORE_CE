@@ -44,7 +44,8 @@ def acknowledge_host_access(stack_id: int, body: _AcknowledgeHostAccessRequest,
 @router.get("", response_model=List[schemas.PersistentStack])
 def list_stacks(db: Session = Depends(get_db),
                 user: models.User = Depends(get_current_user)):
-    return _psw_svc.list_stacks(db, user)
+    rows = _psw_svc.list_stacks(db, user)
+    return rows
 
 @router.get("/templates")
 def list_templates(user: models.User = Depends(get_current_user)):

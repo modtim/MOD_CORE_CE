@@ -57,12 +57,23 @@ def get_keycloak_user_info(email: str) -> dict:
     return None
 
 def main():
-    database.initialize()
-    # Get configuration from environment
+    # Get configuration from environment (validated BEFORE touching the DB:
+    # a set-but-blank INITIAL_USER_* bypasses the default and used to flow
+    # through silently — the __main__ exit would still be 0 on some paths).
     username = os.getenv('INITIAL_USER_USERNAME', 'admin').strip('"').strip("'")
     email = os.getenv('INITIAL_USER_EMAIL', 'admin@yourdomain.com').strip('"').strip("'")
     first_name = os.getenv('INITIAL_USER_FIRST_NAME', 'Platform').strip('"').strip("'")
     last_name = os.getenv('INITIAL_USER_LAST_NAME', 'Admin').strip('"').strip("'")
+
+    if not username.strip() or not email.strip():
+        logger.error(
+            "Refusing to create platform admin: INITIAL_USER_USERNAME and "
+            "INITIAL_USER_EMAIL must be non-blank (got username=%r, email set=%s). "
+            "Set them in .env.secrets and re-run.",
+            username, bool(email.strip()))
+        return None
+
+    database.initialize()
 
     logger.info("=" * 60)
     logger.info("Creating Platform Admin User")

@@ -401,6 +401,15 @@ def set_git_policy(stack_id: int,
         stack.caller_identity_config, dict) else None
     old_policy = (old_cfg or {}).get(_gp.GIT_POLICY_KEY)
 
+    # 12-21.REPO-ACCESS-GRANTS (design §1.3): a repo_id link must point at a
+    # LIVE git repo of THIS tenant — refuse the write otherwise (422).
+    try:
+        _gp.validate_repo_links(db, stack, body.repos)
+    except ValueError as exc:
+        raise HTTPException(status_code=422,
+                            detail={"code": "invalid_repo_link",
+                                    "detail": str(exc)}) from None
+
     new_policy = body.model_dump(mode="json")
     new_policy["updated_by_user_id"] = user.id
     new_policy["updated_at"] = datetime.now(timezone.utc).isoformat()

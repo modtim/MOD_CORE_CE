@@ -264,6 +264,35 @@ func envHasKey(svc *yaml.Node, key string) bool {
 	return false
 }
 
+// platformSidecarImages are images the platform itself adds to a stack. They
+// keep their image ENTRYPOINT and are never CA-wrapped.
+var platformSidecarImages = []string{"stack-ingress-forwarder"}
+
+// isPlatformSidecarImage reports whether the service's image is a
+// platform-owned sidecar (matched on the repository name, any registry/tag).
+func isPlatformSidecarImage(svc *yaml.Node) bool {
+	img := mapGet(svc, "image")
+	if img == nil || img.Kind != yaml.ScalarNode {
+		return false
+	}
+	repo := img.Value
+	if i := strings.Index(repo, "@"); i >= 0 {
+		repo = repo[:i]
+	}
+	if i := strings.LastIndex(repo, ":"); i > strings.LastIndex(repo, "/") {
+		repo = repo[:i]
+	}
+	if i := strings.LastIndex(repo, "/"); i >= 0 {
+		repo = repo[i+1:]
+	}
+	for _, s := range platformSidecarImages {
+		if repo == s {
+			return true
+		}
+	}
+	return false
+}
+
 // caWrapService adds the fetch-at-start CA step (merged system+MOD trust
 // bundle) to one service, mirroring _trust_site_ca_at_start's
 // `sh -c "...; exec <original>"` pattern: exec-form entrypoint/command become
@@ -275,6 +304,16 @@ func caWrapService(svc *yaml.Node, host string) bool {
 		return false
 	}
 	merged := resolveMergedMapping(svc)
+	// Platform-owned sidecars are command-only services whose IMAGE carries the
+	// real ENTRYPOINT (the ingress forwarder is `/sbin/tini -- /forward.sh`,
+	// the compose `command` is only its arguments). The wrapper cannot see the
+	// image, would take that command as the whole argv and replace the
+	// entrypoint, so the sidecar would exec its own argument and crash-loop with
+	// exit 127 (12-08.STACK-INGRESS-FORWARDER-CA-WRAP-127). They also never call
+	// the platform API, so they need no CA: leave them exactly as generated.
+	if isPlatformSidecarImage(merged) {
+		return false
+	}
 	wantSSL := !envHasKey(merged, "SSL_CERT_FILE")
 	wantReqBundle := !envHasKey(merged, "REQUESTS_CA_BUNDLE")
 	wantNodeExtra := !envHasKey(merged, "NODE_EXTRA_CA_CERTS")

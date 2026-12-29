@@ -22,6 +22,7 @@ import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
+from sqlalchemy import text as sa_text
 from sqlalchemy.orm import Session
 
 import models
@@ -32,6 +33,49 @@ logger = logging.getLogger(__name__)
 # the previous deploy task was created (heartbeats arrive every ~15 s and a
 # failed deploy must not turn into a hot loop).
 RECOVERY_BACKOFF_SECONDS = 120
+
+# BUG-1213c — lock-key namespace for the per-stack secret-loss recovery
+# advisory lock. Distinct from every other advisory key in the tree (seeds,
+# main.py leader locks): the key below is the namespaced project string, so a
+# collision with unrelated locking is impossible by construction.
+STACK_RECOVERY_LOCK_KEY_PREFIX = "mod:stack-secret-recovery:"
+
+
+def try_lock_stack_recovery(db: Session, stack_id: int) -> bool:
+    """Take this stack's recovery lock for the CURRENT transaction. True = held.
+
+    BUG-1213c — why a lock and not just the in-flight guards: two heartbeat
+    handlers overlap (beats land every ~15 s and the recovery loop renders
+    compose + resolves secrets per stack, so it can outlast the next beat).
+    Each runs in its own READ COMMITTED transaction, so an enqueue that has not
+    committed yet is INVISIBLE to the other handler's `_pending_deploy_in_flight`
+    — both queue a deploy for the same stack, and the two compose runs race the
+    stack's containers into a netns-less state (12-13: stack 35, tasks 11498 +
+    11504, fourteen seconds apart). The backoff guard cannot catch it either:
+    `_record_attempt` stamps the same uncommitted transaction.
+
+    Semantics that make this safe:
+      * `pg_TRY_advisory_xact_lock` never blocks — the loser of the race stands
+        down this beat and the next one retries, so a heartbeat can never be
+        held hostage by a slow recovery.
+      * xact-scoped — released by the caller's commit (immediately after the
+        enqueue, so the task row is also VISIBLE to the next beat) or by a
+        rollback, so a crashed handler can never wedge recovery.
+      * re-entrant per session — the same transaction may take it repeatedly,
+        which is what lets the existing single-session tests keep passing.
+
+    Postgres advisory locks take one bigint here (the two-argument int,int form
+    does not exist on PG 13, the version this ships against); `hashtext` is
+    stable within a major version and every backend in a cluster shares it,
+    which is all the lock needs. A hypothetical key collision between two stack
+    ids only ever costs a moment of unnecessary serialization, never
+    correctness.
+    """
+    row = db.execute(
+        sa_text("SELECT pg_try_advisory_xact_lock(hashtext(:k))"),
+        {"k": f"{STACK_RECOVERY_LOCK_KEY_PREFIX}{int(stack_id)}"},
+    ).first()
+    return bool(row and row[0])
 
 _PROJECT_RE = re.compile(r"^modstack(\d+)")
 
@@ -75,18 +119,36 @@ def redeploy_for_lost_secrets(db: Session, worker_name: str,
         _resolve_stack_secrets)
     from services import stack_variables as _sv
 
-    if (stack.desired_state or "running") != "running":
+    def _guards_hold() -> bool:
+        if (stack.desired_state or "running") != "running":
+            return False
+        if stack.status in _SKIP_STATUS:
+            return False
+        if not stack.target_worker or stack.target_worker != worker_name:
+            # Review H1 (11-20): only the stack's OWN assigned worker may pull
+            # its deploy (and its secret files). An unassigned stack, or any
+            # other (possibly freshly auto-registered) worker name, never
+            # triggers one.
+            return False
+        if psd_crud.list_nonterminal_deploy_tasks(db, stack.id):
+            return False
+        if _recently_dispatched(db, stack.id):
+            return False
+        return True
+
+    if not _guards_hold():
         return False
-    if stack.status in _SKIP_STATUS:
+
+    # BUG-1213c — an overlapping heartbeat handler may be recovering THIS stack
+    # right now, and its uncommitted enqueue is invisible to the guards above
+    # (separate READ COMMITTED transaction). Take the per-stack recovery lock
+    # and re-check under it; stand down if another handler holds the lock.
+    if not try_lock_stack_recovery(db, stack.id):
+        logger.info("stack %s: secret-loss recovery standing down — another "
+                    "recovery holds the stack's lock", stack.id)
         return False
-    if not stack.target_worker or stack.target_worker != worker_name:
-        # Review H1 (11-20): only the stack's OWN assigned worker may pull its
-        # deploy (and its secret files). An unassigned stack, or any other
-        # (possibly freshly auto-registered) worker name, never triggers one.
-        return False
-    if psd_crud.list_nonterminal_deploy_tasks(db, stack.id):
-        return False
-    if _recently_dispatched(db, stack.id):
+    db.refresh(stack)
+    if not _guards_hold():
         return False
 
     demand = _aggregate_accelerator_demand(stack.accelerator_requirements or {})
@@ -120,7 +182,11 @@ def redeploy_for_lost_secrets(db: Session, worker_name: str,
         event_name="STACK_RESUMED_AFTER_FENCE",
         details={"stack": stack.name, "stack_id": stack.id, "worker": worker_name,
                  "reason": "stack secrets lost with tmpfs after host restart; redeploying"}))
-    db.flush()
+    # BUG-1213c — commit per stack, not at end of beat: this makes the queued
+    # deploy visible to the NEXT overlapping beat's in-flight guard (the exact
+    # hole that produced tasks 11498 + 11504) AND releases the advisory lock
+    # taken above. The heartbeat handler's own commit stays as a no-op safety.
+    db.commit()
     return True
 
 
@@ -133,10 +199,18 @@ def recover_lost_secrets(db: Session, worker_name: str,
     for entry in hosted or []:
         if not isinstance(entry, dict) or not entry.get("secrets_missing"):
             continue
-        if "down" in entry:
-            continue  # worker-controlled start: restore_down_stacks rewrites the files
         project = str(entry.get("project") or "")[:255]
         try:
+            # BUG-1213b: only a stack that is actually DOWN is left to the
+            # worker-controlled start loop — restore_down_stacks' boot_restore
+            # rewrites the secret files on its way up. A loop-mode worker
+            # reports `down: 0` for every healthy project, and the old
+            # `"down" in entry` skip hid exactly the case this function exists
+            # for once the worker began flagging loss on fully-up stacks too
+            # (Dorothy stack 49, 12-13: healthy containers, empty identity
+            # dir, silent outbound 401s until a person noticed).
+            if int(entry.get("down") or 0) > 0:
+                continue
             stack = _stack_for_project(db, project)
             if stack is not None and redeploy_for_lost_secrets(db, worker_name, stack):
                 queued += 1

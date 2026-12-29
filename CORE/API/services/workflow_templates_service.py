@@ -19,8 +19,11 @@ untouched — never updated, never deleted — so an admin's later edit survives
 every boot. In CE, a template whose graph references a node the CE node-seed
 keeplist never seeds is SKIPPED (logged once per boot) rather than seeded
 broken, because the clone endpoint resolves `data.nodeDefinitionName` against
-the cloning tenant's visible NodeDefinitions. The catalogue itself is never
-duplicated here — it is imported from the migration, which ships wholesale
+the cloning tenant's visible NodeDefinitions. In CE a spec marked
+`"paid_only": True` in the catalogue is also skipped (Branch on Status —
+If/Else: the If/Else node does not execute in CE, clean-room REPORT-5 B1);
+paid installs seed it. The catalogue itself is never duplicated here — it is
+imported from the migration, which ships wholesale
 (`open-core/manifest.yaml` allows `CORE/API/migrations/*.py`).
 """
 from __future__ import annotations
@@ -111,9 +114,20 @@ def _referenced_node_names(spec: dict) -> Set[str]:
 
 
 def _is_available(spec: dict, allowed: Optional[Set[str]]) -> bool:
-    """True when every node the template references exists in this edition."""
+    """True when every node the template references exists in this edition.
+
+    `allowed is None` means the edition probe found a paid tree
+    (`_ce_allowed_node_names`), so nothing is gated. In CE (`allowed` is a
+    set) a `"paid_only"` spec is gated outright, before the keeplist check.
+    """
     if allowed is None:
         return True
+    if spec.get("paid_only"):
+        logger.info(
+            "seed_workflow_templates: '%s' is paid_only — skipped in CE",
+            spec["name"],
+        )
+        return False
     missing = _referenced_node_names(spec) - allowed
     if missing:
         logger.info(

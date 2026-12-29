@@ -43,7 +43,7 @@ PRODUCT_NAMES: dict[str, dict[str, str]] = {
     },
     "plane": {
         "codename": "Dorothy",
-        "label": "Dorothy - Voice",
+        "label": "Dorothy - Chat",
         "subtitle": "Talk to MOD, hands free",
     },
     "workflow-builder": {
@@ -120,6 +120,16 @@ PRODUCT_NAMES: dict[str, dict[str, str]] = {
         "codename": "Emeralds",
         "label": "Emeralds - Stacks",
         "subtitle": "Run models on your hardware",
+    },
+    "apps": {
+        "codename": "The House",
+        "label": "The House - Apps",
+        "subtitle": "Your app's whole footprint, in one named bundle",
+    },
+    "suites": {
+        "codename": "Patchwork",
+        "label": "Patchwork - Suites",
+        "subtitle": "Your app's pieces, stitched into named groups",
     },
     "workers": {
         "codename": "Quadlings",
@@ -389,6 +399,7 @@ PRODUCT_NAMES: dict[str, dict[str, str]] = {
     # (Permissions) is PROPOSED. Key = '<page>-tab-<tab>'.
     "settings-tab-integrations": {"codename": "Gearworks", "label": "Gearworks - Integrations", "subtitle": "Connect email, mobile and outside services"},
     "settings-tab-secrets": {"codename": "Gearworks", "label": "Gearworks - Secrets", "subtitle": "Store passwords and tokens safely"},
+    "settings-tab-code-repos": {"codename": "Gearworks", "label": "Gearworks - Code Repos", "subtitle": "Git repositories your pipelines can use"},
     "settings-tab-permission-settings": {"codename": "Gearworks", "label": "Gearworks - Permission Settings", "subtitle": "Set the default sharing rules"},
     "settings-tab-api-keys": {"codename": "Gearworks", "label": "Gearworks - API Keys", "subtitle": "Create keys for programs to use"},
     "settings-tab-ai-configuration": {"codename": "Gearworks", "label": "Gearworks - AI Configuration", "subtitle": "Choose how the AI assistant works"},

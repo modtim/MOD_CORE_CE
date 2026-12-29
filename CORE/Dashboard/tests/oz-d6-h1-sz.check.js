@@ -51,7 +51,12 @@ const COUNTS = [
   // 286dec1707 / a629bbc055 (KEEPWARM-UI, 2026-11-25) added keep-warm sub-tab ids to settings.html: 291→300.
   // 3ea4e0f54f (V112-ROLE-VIEWS-1130, owner 11-30) added the Settings "View" tab: 300→307 = +7 ids
   // (main-tab-view, main-panel-view, view-current-label, view-choice-user/devops/sysadmin, view-scope-note).
-  ['settings.html', 307, 1],
+  // 47bef05875 (WARM-DAEMON-DASHBOARD-SWITCH, 1.1.3) added two keep-warm daemon ids
+  // (keep-warm-daemon-row, keep-warm-daemon-enabled): 307→309. Ids are unique; stale expectation, not a dup.
+  // code-repos-management (owner Tim 12-20) added the Settings "Code Repos" tab: 309→311 = +2 ids
+  // (main-tab-coderepos, main-panel-coderepos), both inside PAID-ONLY blocks
+  // (stripped on CE; this count pins the paid tree).
+  ['settings.html', 311, 1],
 ];
 
 // Every s-z page on disk (names starting s..z, .html).

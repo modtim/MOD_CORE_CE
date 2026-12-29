@@ -193,6 +193,7 @@ const ROUTE_TITLES = {
     'secrets': 'Secrets',
     'storage': 'Storage',
     'apps': 'Apps',
+    'suites': 'Suites',
     'data-requests': 'Data Requests',
     'access-reviews': 'Access Reviews',
     'consent-register': 'Likeness Consent Register',
@@ -727,6 +728,16 @@ export async function navigateToPage(hash) {
     // local variable is normalized.
     targetPageId = targetPageId.split('?')[0];
 
+    // 12-08 ROAD-ORCHESTRATION-404 — '#workflows' (sidebar "The Road - Orchestration",
+    // dashboard-shell.html workflow-builder-link) is NOT a dashboard page: it opens the
+    // Workflow Builder origin through the link's own handler (Harbor check + token
+    // fragment). With no branch here the hash fell through to pages/workflows.html,
+    // which does not exist (nginx 404), and the page rendered "Error: Page not found".
+    if (targetPageId === 'workflows') {
+        document.getElementById('workflow-builder-link')?.click();
+        return;
+    }
+
     // BUG.B29b1 — the sub-tab a deep link asks for, read from EITHER URL shape:
     // tab-state.js keeps it in the real query string (/?tab=x#page — the form a
     // refresh restores, see getActiveTab below) while a hand-written bookmark
@@ -799,6 +810,11 @@ export async function navigateToPage(hash) {
         // Old #apps bookmarks resolve to pages/analytics.html and land on the
         // Apps tab through initializeAnalyticsPage('apps') below.
         'apps': 'analytics',
+        // 12-17.APP-SUITES P3 (owner Tim 12-18) — Suites is a main tab on the
+        // System page (The City - System), immediately after Apps and before
+        // Settings. #suites resolves to pages/analytics.html and lands on the
+        // Suites tab through initializeAnalyticsPage('suites') below.
+        'suites': 'analytics',
         // BUG.B36c — the retired Settings → Integrations → Outbound Webhooks sub-tab:
         // the old #webhooks bookmark rides the same analytics page file as #apps and
         // lands on the Apps tab's ONE "Webhooks" section through the dispatch branch
@@ -957,7 +973,13 @@ export async function navigateToPage(hash) {
         // nested pathname, where a page-relative fetch resolved to /pages/pages/x.html
         // and nginx's SPA fallback (nginx.conf:67-69) answered index.html with a 200 —
         // res.ok was true, so page-content got the whole index document.
-        const pageContent = await fetch(`/pages/${pageFile}.html`).then(res => {
+        // 12-17.APP-SUITES P3.3 (stale-fragment hardening): bypass the HTTP
+        // cache for page fragments outright. The server now sends no-store for
+        // /pages/ (nginx.conf), but entries cached BEFORE that fix are still
+        // heuristically "fresh" in browsers and hid the Suites tab behind a
+        // stale analytics.html copy. cache:'no-store' forces a network read
+        // regardless of what the browser believes it already has.
+        const pageContent = await fetch(`/pages/${pageFile}.html`, { cache: 'no-store' }).then(res => {
             if (!res.ok) throw new Error(`Could not load page: ${pageFile}.html`);
             return res.text();
         });
@@ -1205,6 +1227,15 @@ export async function navigateToPage(hash) {
             // falls back to System Health for a non-tenant-root user (same
             // isSuperAdmin gate the old apps-nav-link used).
             await initializeAnalyticsPage('apps');
+        } else if (targetPageId === 'suites') {
+            // 12-17.APP-SUITES P3 (owner Tim 12-18) — Suites. Main tab on the
+            // System page (The City - System), immediately after Apps and
+            // before Settings — NOT a standalone page. The #suites bookmark
+            // lands on the System page + Suites tab; analytics.js fetches
+            // pages/suites.html into the panel and js/suites.js wires it
+            // (tenant-root gate, same as Apps; no edition gate — suites ship
+            // to CE and paid alike).
+            await initializeAnalyticsPage('suites');
         } else if (targetPageId === 'access-reviews') {
             // GY.C10 — access-review campaigns + SoD conflict report.
             // Tenant-admin only (same gate as Data Requests).

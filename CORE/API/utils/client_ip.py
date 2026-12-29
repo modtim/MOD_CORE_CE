@@ -80,7 +80,7 @@ def _parse_cidrs(raw: str) -> list:
     return nets
 
 
-def get_trusted_networks() -> list:
+def get_trusted_networks(db=None) -> list:
     """Trusted-proxy network list from the platform setting (TTL-cached).
 
     Falls back to the built-in default (loopback + docker bridge) when the
@@ -88,6 +88,13 @@ def get_trusted_networks() -> list:
     degrades to "trust only the immediate proxy" rather than to "trust no
     XFF at all" (which would collapse audit attribution) or "trust all RFC1918"
     (the R-011 hole).
+
+    ``db`` is an optional caller-supplied session seam (mirrors
+    ``platform_settings.get_setting``): when supplied it is passed through
+    and rolled back on a lookup failure so a failed read cannot leave the
+    caller's transaction aborted. With ``db=None`` the lookup opens its
+    own short session, whose rollback is handled in
+    ``platform_settings.get_setting``.
     """
     global _trust_cache
     now = time.monotonic()
@@ -96,8 +103,16 @@ def get_trusted_networks() -> list:
     raw = DEFAULT_TRUSTED
     try:
         from services import platform_settings as _ps
-        raw = _ps.get_setting(SETTING_KEY)
+        raw = _ps.get_setting(SETTING_KEY, db=db) if db is not None \
+            else _ps.get_setting(SETTING_KEY)
     except Exception as e:
+        # Failed read may have aborted the caller's transaction; roll
+        # back so the session is reusable (12-27). Guarded.
+        if db is not None:
+            try:
+                db.rollback()
+            except Exception:
+                pass
         logger.warning("client_ip: %s lookup failed (%s); using default", SETTING_KEY, e)
     nets = _parse_cidrs(raw)
     if not nets:

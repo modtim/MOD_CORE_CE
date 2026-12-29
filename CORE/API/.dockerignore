@@ -14,3 +14,9 @@ tests/
 .env*
 htmlcov/
 .coverage
+# 12-10.INSTALLATION-ID-BAKED-INTO-IMAGE: never bake an installation id (or any per-install licence state) into the image
+.license/installation_id
+.license/license.jwt
+.license/license_key
+.license/license_cache.json
+.license/registry_credentials.json

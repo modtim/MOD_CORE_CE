@@ -161,6 +161,34 @@ _PY_HINTS_RE = re.compile(
 _SHEBANG_RE = re.compile(r"^#!\s*(\S+)(?:\s+(\S+))?")
 
 
+# FIX-WIZARD-SCRIPT-OUTPUT-TYPE-DEFAULT-1210 (12-10.WIZARD-SCRIPT-OUTPUT-TYPE-DEFAULT): a script submitted
+# WITHOUT a declared output_type used to default to "image", so a script that writes JSON failed the
+# test-and-repair strict gate ("output counts.json vs declared output_type 'image'", wizard live test 12-10).
+# When the submitter declares nothing, look at what the script WRITES and use that. Deterministic, no LLM.
+# Priority when several signals are present: image > json > csv > text; no signal -> None (the caller keeps the
+# legacy default). A DECLARED output_type is never overridden.
+_IMAGE_WRITE_RE = re.compile(
+    r"(cv2\.imwrite\(|\bimwrite\(|\bimsave\(|savefig\(|Image\.fromarray|"
+    r"['\"][\w./{}%-]*\.(?:png|jpe?g|gif|bmp|webp|tiff?)['\"])", re.I)
+_JSON_WRITE_RE = re.compile(r"(\bjson\.dumps?\(|\bjson\.dump\(|['\"][\w./{}%-]*\.json['\"]|\bjq\b)")
+_CSV_WRITE_RE = re.compile(r"(\bcsv\.(?:writer|DictWriter)\(|\.to_csv\(|['\"][\w./{}%-]*\.csv['\"])")
+_TEXT_WRITE_RE = re.compile(r"(^|\s)print\(|sys\.stdout\.write\(|\becho\s|console\.log\(", re.M)
+
+
+def infer_script_output_type(script_body: str) -> Optional[str]:
+    """What kind of output the script produces: "image" | "json" | "csv" | "text", or None when nothing says."""
+    body = script_body or ""
+    if _IMAGE_WRITE_RE.search(body):
+        return "image"
+    if _JSON_WRITE_RE.search(body):
+        return "json"
+    if _CSV_WRITE_RE.search(body):
+        return "csv"
+    if _TEXT_WRITE_RE.search(body):
+        return "text"
+    return None
+
+
 def extract_script_plan(
     *,
     script_body: str,

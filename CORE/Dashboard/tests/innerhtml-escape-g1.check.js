@@ -77,10 +77,15 @@ assert.ok(reqRawRe.test(REQ_OLD),
     'g1 non-vacuity: raw-req regex must match the OLD unescaped :3107 line');
 assert.ok(!reqRawRe.test(w),
     'workers.js:3107 must not interpolate raw ${req} into the onclick attribute');
+// 1.1.5: the card's numbers now come from the pure view-model _overheadMeasuredView(m),
+// which validates every figure with Number.isFinite(Number(v)) and hands the click handler
+// reqAttr = 'null' | String(<validated number>), copied to a local `reqAttr` before the template.
 assert.ok(w.includes('setOverheadRecovery(${reqAttr})'),
     'workers.js:3107 must call setOverheadRecovery with the coerced reqAttr');
-assert.ok(/const reqAttr = [\s\S]{0,200}Number\.isFinite\(Number\(req\)\)/.test(w),
-    'workers.js must coerce req with Number.isFinite(Number(req)) before the attribute');
+assert.ok(/function _overheadMeasuredView[\s\S]{0,400}Number\.isFinite\(Number\(v\)\)/.test(w),
+    'workers.js must coerce each figure with Number.isFinite(Number(v)) in _overheadMeasuredView');
+assert.ok(/reqAttr: req === null \? 'null' : String\(req\)/.test(w),
+    'workers.js must build reqAttr only from the validated number');
 
 // site 8 — inline on* handler attributes (rc20-batch inline pass): worker names
 //   interpolated into onclick="..." with only a JS-quote replace (\') — inside a

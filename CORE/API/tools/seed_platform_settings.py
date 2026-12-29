@@ -61,11 +61,16 @@ def _cli() -> int:
                         help="Apply the seed and commit.")
     args = parser.parse_args()
 
+    import database
     from database import SessionLocal
     from services.platform_settings_seed import (
         preview_seed_platform_settings, seed_platform_settings,
     )
 
+    # SessionLocal() raises "Database not initialized" until initialize()
+    # has built the engine (Vault dynamic creds / inherited fd). This CLI
+    # previously skipped it, so every direct/mod_migrate invocation failed.
+    database.initialize()
     db = SessionLocal()
     try:
         if args.dry_run:

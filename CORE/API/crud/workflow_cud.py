@@ -9,7 +9,7 @@ from sqlalchemy.orm import joinedload
 from fastapi import HTTPException  # FORTRESS.2.6 — save-time validation refusals
 from sqlalchemy import func
 import logging
-from utils.paid_import import optional_paid
+from utils.paid_import import missing_module_absent, optional_paid
 
 if TYPE_CHECKING:
     pass
@@ -177,7 +177,14 @@ def create_workflow_run(
         with db.begin_nested():
             _deterministic_seeds.ensure_run_seeds(db, tenant_id, db_run)
     except Exception as exc:
-        logger.warning("FORTRESS.2.8 seed allocation failed: %s", type(exc).__name__)
+        # services/deterministic_seeds.py is manifest-denied in CE: absence
+        # is the edition (DEBUG), a failure inside a shipped module warns.
+        if missing_module_absent(exc, "services.deterministic_seeds"):
+            logger.debug("FORTRESS.2.8 seed allocation skipped: "
+                         "deterministic_seeds not in this edition")
+        else:
+            logger.warning("FORTRESS.2.8 seed allocation failed: %s",
+                           type(exc).__name__)
 
     # Create WorkflowNode and NodeRun records for each node in the graph
     node_run_by_graph_id: Dict[str, "models.NodeRun"] = {}

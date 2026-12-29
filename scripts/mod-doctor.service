@@ -1,0 +1,20 @@
+# mod-doctor.service - boot-time self-check (DUR.5). Runs AFTER Docker, never before and never required by it:
+# a failing or slow check can never stop Docker or delay boot. The script always exits 0.
+# Installed by scripts/install.sh to /etc/systemd/system with the script at the FIXED path /usr/local/sbin/mod-doctor.
+# Check:  systemctl status mod-doctor.service ; journalctl -t mod-doctor -u mod-doctor.service
+[Unit]
+Description=MOD boot-time self-check (repairs the safe failure classes, reports the rest)
+After=docker.service mod-ce-encstore.service network-online.target
+Wants=docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=no
+User=root
+ExecStart=/usr/local/sbin/mod-doctor
+TimeoutStartSec=120
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target

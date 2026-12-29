@@ -32,6 +32,7 @@ not a collision on a specific one.
 """
 from __future__ import annotations
 
+import logging
 import re
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple, Union
@@ -41,6 +42,8 @@ from sqlalchemy.orm import Session
 
 import models
 from utils.accelerator_fit import ACTIVE_STACK_STATUSES
+
+logger = logging.getLogger(__name__)
 
 # GW.2 fix (stale reading) — the worker's 30s-cadence heartbeat carries the
 # last host-bound-ports reading forward when a beat omits the field, so the
@@ -607,3 +610,267 @@ def record_host_port_allocation(db: Session, stack: models.PersistentStack,
     stack.storage_refs = refs  # reassign so SQLAlchemy detects the JSONB change
     db.add(stack)
     return changed
+
+
+def declared_host_port_services(spec: Union[Dict[str, Any], str, None]) -> Set[str]:
+    """Service names that declare ANY `x-mod.host_ports` entry in the spec
+    (fixed integer hosts AND `host: "any"`). Unlike `requested_host_ports`
+    this includes the `any` kind: it answers "which services still publish a
+    host port after this redeploy", which is what stale-mapping pruning needs."""
+    xmod = _load_spec(spec).get("x-mod")
+    if not isinstance(xmod, dict):
+        return set()
+    out: Set[str] = set()
+    for entry in (xmod.get("host_ports") or []):
+        if isinstance(entry, dict) and entry.get("service") is not None:
+            out.add(str(entry["service"]))
+    return out
+
+
+def drop_stale_host_port_mappings(db: Session, stack: models.PersistentStack) -> bool:
+    """12-08.STACK-STALE-HOST-PORT-AFTER-REDEPLOY — after a SUCCESSFUL deploy,
+    remove recorded host-port mappings for services that no longer declare any
+    `x-mod.host_ports` entry in the stack's current spec. `record_host_port_
+    allocation` only ever ADDS/overwrites (and the deploy-result ingest skips it
+    when the worker reports nothing), so a redeploy that dropped a service's
+    host ports left the old mapping in `storage_refs["host_port_mappings"]` and
+    the stack record kept showing a port nobody publishes.
+
+    Handles both stored shapes (flat list of {service, ...} and the tolerated
+    {service: [entries]} dict). The whole key is removed when nothing is left.
+    Returns True when the stored mapping changed (caller re-points routes)."""
+    if stack is None:
+        return False
+    refs = dict(stack.storage_refs or {})
+    mapping = refs.get("host_port_mappings")
+    if not mapping:
+        return False
+    live = declared_host_port_services(stack.compose_spec)
+    if isinstance(mapping, dict):
+        kept: Any = {svc: items for svc, items in mapping.items() if str(svc) in live}
+    elif isinstance(mapping, list):
+        # An entry with no service name cannot be attributed: keep it while
+        # the spec still publishes any host port, drop it when none remain.
+        kept = [e for e in mapping
+                if isinstance(e, dict)
+                and ((str(e.get("service")) in live) if e.get("service") is not None
+                     else bool(live))]
+    else:
+        return False
+    if kept == mapping:
+        return False
+    if kept:
+        refs["host_port_mappings"] = kept
+    else:
+        refs.pop("host_port_mappings", None)
+    stack.storage_refs = refs  # reassign so SQLAlchemy detects the JSONB change
+    db.add(stack)
+    return True
+
+
+# =============================================================================
+# self-healing a stale recorded mapping (BUG-1213e)
+# =============================================================================
+
+def _live_ports_for_protocol(by_project: Any, project: str,
+                             protocol: str) -> Set[int]:
+    """The host ports this project ACTUALLY holds for `protocol`, from the
+    worker's per-beat `host_bound_ports_by_project` report
+    (`{project: {protocol: [ports]}}`). Junk entries are skipped; ports are
+    validated as ints in range (same tolerance as the recording readers)."""
+    if not isinstance(by_project, dict):
+        return set()
+    entry = by_project.get(project)
+    if not isinstance(entry, dict):
+        return set()
+    ports = entry.get(protocol)
+    if not isinstance(ports, list):
+        return set()
+    out: Set[int] = set()
+    for p in ports:
+        if isinstance(p, bool) or not isinstance(p, int) or not 1 <= p <= 65535:
+            continue
+        out.add(p)
+    return out
+
+
+def reconcile_recorded_ports(db: Session, worker_name: str,
+                             by_project: Any) -> int:
+    """BUG-1213e — heal a STALE `host_port_mappings` record from the worker's
+    live port report.
+
+    The deploy-result ingest records the ports a worker allocated
+    (`record_host_port_allocation`), but only on a SUCCESSFUL deploy/migrate
+    result. A stack's published host ports can also rotate without one: a
+    recovery redeploy whose compose-up FAILED still recreates containers, and
+    the worker-side restart loop brings the stack back with docker-assigned
+    random ports (observed 12-13: stack 35's manager moved 20002 -> 32768
+    while the record stayed 20002, so every stack_call to it 502'd —
+    Dorothy's "can't add repos").
+
+    The per-beat `host_bound_ports_by_project` report is the live truth of
+    what is bound. This compares it against the record of every RUNNING stack
+    assigned to `worker_name` and fixes the record ONLY when the pairing is
+    unambiguous:
+
+      * exactly one recorded entry's host is not bound, AND exactly one bound
+        port belongs to no recorded entry -> that port is the entry's new host
+        (service/target unchanged);
+      * anything else — nothing stale, several stale without a 1:1 unmatched
+        port, nothing bound at all (the stack is DOWN, not rotated), no record
+        to compare — leaves the record alone and logs. A guessed pairing is
+        worse than a stale one.
+
+    On a fix: re-points the app routes (best effort, same as the deploy
+    ingest) and recomputes the stack's lb_endpoint. Returns the number of
+    stacks fixed. Never raises — a reconcile problem must not touch the
+    heartbeat that called it.
+    """
+    if not worker_name or not isinstance(by_project, dict):
+        return 0
+    try:
+        stacks = (db.query(models.PersistentStack)
+                  .filter(models.PersistentStack.target_worker == worker_name,
+                          models.PersistentStack.status == "running")
+                  .all())
+    except Exception:  # noqa: BLE001 - reconcile must never break the caller
+        logger.warning("host-port reconcile: stack query failed for %s",
+                       worker_name, exc_info=True)
+        return 0
+
+    fixed = 0
+    for stack in stacks:
+        try:
+            if (stack.desired_state or "running") != "running":
+                continue
+            refs = stack.storage_refs
+            if not isinstance(refs, dict):
+                continue
+            project = refs.get("project")
+            recorded = refs.get("host_port_mappings")
+            if not isinstance(project, str) or not project:
+                continue
+            # Tolerate both recorded shapes (flat list and {service: [entries]})
+            # the same way the routing readers do.
+            if isinstance(recorded, list):
+                pairs: List[Tuple[Optional[str], int, Dict[str, Any]]] = [
+                    (None, i, e) for i, e in enumerate(recorded)
+                    if isinstance(e, dict)]
+            elif isinstance(recorded, dict):
+                pairs = [(str(svc), i, e) for svc, items in recorded.items()
+                         if isinstance(items, list)
+                         for i, e in enumerate(items) if isinstance(e, dict)]
+            else:
+                continue
+            if not pairs:
+                continue
+
+            # Group by protocol so a udp entry never pairs with a tcp port.
+            by_proto: Dict[str, List[Tuple[Optional[str], int, Dict[str, Any]]]] = {}
+            for svc, idx, e in pairs:
+                proto = e.get("protocol")
+                proto = proto if isinstance(proto, str) and proto else "tcp"
+                by_proto.setdefault(proto, []).append((svc, idx, e))
+
+            refs = dict(refs)
+            changed_here = False
+            for proto, entries in by_proto.items():
+                live = _live_ports_for_protocol(by_project, project, proto)
+                if not live:
+                    continue  # nothing bound: the stack is down, not rotated
+                hosts: List[int] = []
+                stale: List[Tuple[Optional[str], int, Dict[str, Any]]] = []
+                for svc, idx, e in entries:
+                    host = e.get("host")
+                    if isinstance(host, bool) or not isinstance(host, int) \
+                            or not 1 <= host <= 65535:
+                        continue  # junk host: not ours to reason about
+                    hosts.append(host)
+                    if host not in live:
+                        stale.append((svc, idx, e))
+                if not stale:
+                    continue
+                unmatched = live - set(hosts)
+                if len(stale) != 1 or len(unmatched) != 1:
+                    logger.warning(
+                        "host-port reconcile: stack %s project %s %s record "
+                        "stale (%d entr(y/ies)) with %d unbound port(s) — "
+                        "pairing ambiguous, record left as-is",
+                        stack.id, project, proto, len(stale), len(unmatched))
+                    continue
+                new_host = next(iter(unmatched))
+                svc, idx, e = stale[0]
+                old_host = e.get("host")
+                e = dict(e)
+                e["host"] = new_host
+                if isinstance(recorded, list):
+                    new_recorded = list(recorded)
+                    new_recorded[idx] = e
+                else:
+                    new_recorded = {k: (list(v) if isinstance(v, list) else v)
+                                    for k, v in recorded.items()}
+                    new_recorded[svc or ""][idx] = e
+                refs["host_port_mappings"] = new_recorded
+                refs["_port_reconcile"] = {
+                    "at": datetime.now(timezone.utc).isoformat(),
+                    "worker": worker_name,
+                    "service": e.get("service") or svc,
+                    "protocol": proto,
+                    "old_host": old_host,
+                    "new_host": new_host,
+                }
+                changed_here = True
+                fixed += 1
+                logger.warning(
+                    "host-port reconcile: stack %s project %s service %s moved "
+                    "%s -> %s (record healed from the worker's live port report)",
+                    stack.id, project, e.get("service") or svc, old_host,
+                    new_host)
+
+            if not changed_here:
+                continue
+            stack.storage_refs = refs  # reassign so SQLAlchemy detects the change
+            db.add(stack)
+        except Exception:  # noqa: BLE001 - one bad stack must not stop the rest
+            logger.warning("host-port reconcile failed for stack %s",
+                           getattr(stack, "id", "?"), exc_info=True)
+            continue
+
+    if not fixed:
+        return 0
+    db.commit()
+
+    # Post-commit, best effort — same discipline as the deploy ingest: a
+    # caddy/DB problem here can never change the reconcile outcome.
+    try:
+        from services import app_routing
+        for stack in stacks:
+            try:
+                app_routing.refresh_routes_for_stack(db, stack.id)
+            except Exception:  # noqa: BLE001
+                logger.warning("app-route retarget failed for stack %s",
+                               stack.id, exc_info=True)
+    except Exception:  # noqa: BLE001
+        logger.warning("app-route retarget module unavailable", exc_info=True)
+
+    # lb_endpoint was computed from the recorded port; recompute it now that
+    # the record carries the healed one (same helper the deploy ingest uses).
+    try:
+        from crud import worker_management as worker_management_crud
+        from routers.persistent_stacks import _compute_lb_endpoint
+        for stack in stacks:
+            if not stack.target_worker:
+                continue
+            try:
+                w = worker_management_crud.get_worker_by_name(
+                    db, stack.target_worker)
+                if w is not None:
+                    stack.lb_endpoint = _compute_lb_endpoint(stack, w)
+            except Exception:  # noqa: BLE001
+                logger.warning("lb_endpoint recompute failed for stack %s",
+                               stack.id, exc_info=True)
+        db.commit()
+    except Exception:  # noqa: BLE001
+        db.rollback()
+        logger.warning("lb_endpoint recompute skipped", exc_info=True)
+    return fixed

@@ -2453,7 +2453,10 @@ def start_scheduler():
     # paid-only (open-core manifest deny), so the tick is only scheduled when
     # the module is in this edition. Inert until a tenant registers an eval.
     def _capacity_cert_tick():
-        from services import capacity_cert as _cc
+        try:
+            from services import capacity_cert as _cc
+        except ImportError:  # CE: module not shipped (the job is only scheduled when it is)
+            return
         try:
             _cc.run_certification_tick()
         except Exception as e:  # noqa: BLE001

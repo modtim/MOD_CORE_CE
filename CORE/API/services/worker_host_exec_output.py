@@ -457,6 +457,22 @@ def forget_job_stored_bytes(job_id) -> None:
     _JOB_STORED_BYTES.pop(job_id, None)
 
 
+def _obj_key(obj) -> str:
+    """Object name of one LIST row, for either client shape.
+
+    utils.storage.get_service_client() is a MinIO client whose list rows
+    (minio.datastructures.Object) carry `object_name`; boto-like rows carry
+    `key`. Reading only `.key` made GET output.bin answer 500 and the live
+    tail return nothing on a real deployment (12-08.WORKER-HOST-EXEC-OUTPUT-
+    RETRIEVAL-500)."""
+    name = getattr(obj, "object_name", None)
+    if not name:
+        name = getattr(obj, "key", None)
+    if not name:
+        raise AttributeError("object-store list row has neither object_name nor key")
+    return str(name)
+
+
 def list_chunks(job: "models.WorkerHostExecJob") -> list:
     """Stored chunks for a job in seq order: [{seq, stream, data_b64}].
     Reads from the same tenant-scoped (or system, for shared-pool jobs)
@@ -466,18 +482,18 @@ def list_chunks(job: "models.WorkerHostExecJob") -> list:
     prefix = _prefix_for(job.id)
     out = []
     for obj in client.list_objects(bucket, prefix=prefix):
-        seq = _seq_from_key(obj.key)
+        seq = _seq_from_key(_obj_key(obj))
         if seq is None:
             continue
         try:
-            raw = client.get_object(bucket, obj.key).read()
+            raw = client.get_object(bucket, _obj_key(obj)).read()
         except Exception as e:  # noqa: BLE001 -- absent mid-list: skip
             if not _object_absent(e):
                 raise
             continue
         out.append({
             "seq": seq,
-            "stream": _stream_from_key(obj.key),
+            "stream": _stream_from_key(_obj_key(obj)),
             "data_b64": base64.b64encode(raw).decode("ascii"),
         })
     out.sort(key=lambda c: (c["seq"], c["stream"]))
@@ -523,10 +539,10 @@ def chunk_index(job: "models.WorkerHostExecJob", stream: str = "stdout") -> list
     prefix = _prefix_for(job.id)
     rows = []
     for obj in client.list_objects(bucket, prefix=prefix):
-        seq = _seq_from_key(obj.key)
+        seq = _seq_from_key(_obj_key(obj))
         if seq is None:
             continue
-        st = _stream_from_key(obj.key)
+        st = _stream_from_key(_obj_key(obj))
         if st not in ("stdout", "stderr"):
             continue
         if stream != "both" and st != stream:
@@ -535,7 +551,7 @@ def chunk_index(job: "models.WorkerHostExecJob", stream: str = "stdout") -> list
             size = int(getattr(obj, "size", 0) or 0)
         except (TypeError, ValueError):
             size = 0
-        rows.append({"seq": seq, "stream": st, "key": obj.key, "size": size})
+        rows.append({"seq": seq, "stream": st, "key": _obj_key(obj), "size": size})
     rows.sort(key=lambda r: (0 if r["stream"] == "stdout" else 1, r["seq"]))
     return rows
 
@@ -673,6 +689,14 @@ async def stream_events(db: Session, job: "models.WorkerHostExecJob"):
             seen.add((chunk["seq"], chunk["stream"]))
             yield {"kind": "chunk", **chunk}
         job = db.get(models.WorkerHostExecJob, job_id)
+        if job is not None:
+            # db.get() answers from the session's identity map, so a job that
+            # the worker closed AFTER this tail started kept its old status
+            # forever and the tail ran to the 1 h cap. Re-read the row.
+            try:
+                db.refresh(job)
+            except Exception:  # noqa: BLE001 -- the row is gone
+                job = None
         if job is None:
             yield {"kind": "final", "status": "unknown",
                    "exit_code": None, "truncated": False}

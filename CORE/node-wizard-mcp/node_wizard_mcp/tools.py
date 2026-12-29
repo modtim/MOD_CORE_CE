@@ -125,8 +125,12 @@ def build_tools(client: NodeAuthoringClient) -> Dict[str, Callable[..., Dict[str
         body["dockerfile"] = dockerfile
         return client.create_node(body)
 
-    def get_build_status(task_id: int) -> Dict[str, Any]:
-        """Poll a build task id returned by build_node."""
+    def get_build_status(task_id: Optional[int] = None,
+                         workflow_run_id: Optional[int] = None) -> Dict[str, Any]:
+        """Poll a build returned by build_node: by task_id, or (Community, where the
+        build is a workflow run and task_id is null) by workflow_run_id."""
+        if task_id is None and workflow_run_id is not None:
+            return client.build_run_status(workflow_run_id)
         return client.build_status(task_id)
 
     tools: Dict[str, Callable[..., Dict[str, Any]]] = {

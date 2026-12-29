@@ -184,6 +184,9 @@ ARG MOD_PRO_COMPILE=0
 # ship inconsistent.
 ARG MOD_CUSTOMER_ID=
 ARG MOD_FP=
+# 12-10 (batch 5): the Nuitka job count is a build arg (default 8, the 12-02 value) so a RAM-tight host
+# (xeon shares memory with the paid rooms) can build with --build-arg MOD_PRO_JOBS=4.
+ARG MOD_PRO_JOBS=8
 RUN if [ "$MOD_PRO_COMPILE" != "1" ]; then \
         echo "pro compile (GT.P3): OFF (MOD_PRO_COMPILE=$MOD_PRO_COMPILE) — no-op"; \
     else \
@@ -198,7 +201,7 @@ RUN if [ "$MOD_PRO_COMPILE" != "1" ]; then \
             && apt-get install -y --no-install-recommends gcc g++ libc6-dev python3-dev patchelf ccache \
             && rm -rf /var/lib/apt/lists/* \
             && pip install --no-cache-dir nuitka ordered-set zstandard \
-            && python3 /app/pro_compile.py /app --context-root /app/.pro-src-sentinel --manifest /app/manifest.yaml --jobs=8 $FP_ARGS \
+            && python3 /app/pro_compile.py /app --context-root /app/.pro-src-sentinel --manifest /app/manifest.yaml --jobs=${MOD_PRO_JOBS} $FP_ARGS \
             && rm -f /app/pro_compile.py /app/build_public_repo.py /app/manifest.yaml \
             && pip uninstall -y nuitka ordered-set zstandard \
             && apt-get remove -y --purge gcc g++ libc6-dev python3-dev patchelf ccache \
@@ -278,6 +281,10 @@ WORKDIR /app
 
 ENV PYTHONUNBUFFERED=1
 
+# No git in the API image (owner rule, 11-28): git stays out of the shipped API
+# image (tests/test_stack_git_quarantine.py::test_api_image_has_no_git). Git-
+# dependent suites (tests/test_git_gate_service.py) run in the test harness
+# environment, not in this image.
 RUN apt-get update && apt-get install -y --no-install-recommends curl libatomic1 \
     && apt-get clean \
     && rm -rf /var/lib/apt/lists/*
@@ -317,4 +324,12 @@ EXPOSE 80
 
 RUN groupadd -g 10001 app && useradd -u 10001 -g app -s /bin/sh -d /app app
 RUN chown 10001:10001 /run
+# 12-10.PAID-COMPOSE-API-WRITABLE-PATHS (lane b5c): /app/.license (license.jwt, license_key, license_cache.json,
+# installation_id, registry_credentials.json: routers/platform_license.py, utils/license_client.py,
+# utils/registry_credentials_client.py) is runtime STATE the uid-10001 API writes. The tree is copied root-owned
+# on purpose (the compiled code stays unwritable), so give THIS one directory to the runtime user (non-recursive:
+# the baked installation_id file keeps its owner). Compose mounts the named volume api_license_data on top (the
+# volume seeds from this dir at first create and perms-init re-owns the mountpoint), so a container recreate
+# keeps the licence; without a volume the image layer alone would lose it on recreate.
+RUN mkdir -p /app/.license && chown 10001:10001 /app/.license
 USER 10001

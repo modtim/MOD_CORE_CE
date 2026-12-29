@@ -1108,3 +1108,88 @@ func TestInjectAPIHost_SkipsNetnsJoiners(t *testing.T) {
 		t.Fatalf("netns owner must get extra_hosts; out=%s", out)
 	}
 }
+
+// 12-08.STACK-INGRESS-FORWARDER-CA-WRAP-127: the platform's own ingress
+// forwarder sidecar is a command-only service whose IMAGE carries the real
+// ENTRYPOINT (`/sbin/tini -- /forward.sh`); the compose `command` is just its
+// arguments (`tcp:8080:web:8080`). The CA wrapper cannot know that, treated the
+// command as the whole argv and replaced the entrypoint with
+// `sh -c '...; exec "$0" "$@"'`, so the sidecar ran `exec tcp:8080:web:8080`
+// and crash-looped with exit 127: the host port was never published.
+const forwarderCompose = `services:
+  web:
+    image: nginx
+    entrypoint: ["/docker-entrypoint.sh"]
+    command: ["nginx", "-g", "daemon off;"]
+  ingress-web:
+    image: modtim/stack-ingress-forwarder:1.0.0
+    command: ["tcp:8080:web:8080"]
+    ports: ["8080:8080"]
+`
+
+func seqValues(n *yaml.Node) []string {
+	var out []string
+	if n != nil && n.Kind == yaml.SequenceNode {
+		for _, it := range n.Content {
+			out = append(out, it.Value)
+		}
+	}
+	return out
+}
+
+func serviceNode(t *testing.T, y, name string) *yaml.Node {
+	t.Helper()
+	var root yaml.Node
+	if err := yaml.Unmarshal([]byte(y), &root); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	svcs := mapGet(root.Content[0], "services")
+	for i := 0; i+1 < len(svcs.Content); i += 2 {
+		if svcs.Content[i].Value == name {
+			return svcs.Content[i+1]
+		}
+	}
+	t.Fatalf("service %q not found", name)
+	return nil
+}
+
+func TestIngressForwarderKeepsImageEntrypoint(t *testing.T) {
+	out, _, err := injectAPIHostYAML(forwarderCompose, "dev-api.example.org", loopback)
+	if err != nil {
+		t.Fatalf("inject: %v", err)
+	}
+	fwd := serviceNode(t, out, "ingress-web")
+	if ep := mapGet(fwd, "entrypoint"); ep != nil {
+		t.Fatalf("forwarder entrypoint must stay the image's, got %v", seqValues(ep))
+	}
+	cmd := seqValues(mapGet(fwd, "command"))
+	if len(cmd) != 1 || cmd[0] != "tcp:8080:web:8080" {
+		t.Fatalf("forwarder command must be untouched, got %v", cmd)
+	}
+	if mapGet(fwd, "ports") == nil {
+		t.Fatalf("forwarder must keep its published ports")
+	}
+	// The user's own service is still CA-wrapped (the fix must not disable the wrapper).
+	web := serviceNode(t, out, "web")
+	ep := seqValues(mapGet(web, "entrypoint"))
+	if len(ep) != 3 || ep[0] != "sh" || ep[1] != "-c" || !strings.Contains(ep[2], modCAFile) {
+		t.Fatalf("web must still be CA-wrapped, entrypoint=%v", ep)
+	}
+}
+
+// An image-ENTRYPOINT-only service (no compose command, no compose entrypoint)
+// cannot be hooked and must be left exactly as it is.
+func TestEntrypointOnlyImageUntouched(t *testing.T) {
+	const y = `services:
+  tool:
+    image: some/entrypoint-only-image:1
+`
+	out, _, err := injectAPIHostYAML(y, "dev-api.example.org", loopback)
+	if err != nil {
+		t.Fatalf("inject: %v", err)
+	}
+	tool := serviceNode(t, out, "tool")
+	if mapGet(tool, "entrypoint") != nil || mapGet(tool, "command") != nil {
+		t.Fatalf("entrypoint-only image must not get an entrypoint/command: %s", out)
+	}
+}

@@ -15,14 +15,10 @@ import (
 func okStat(string) (os.FileInfo, error) { return nil, nil }
 func noStat(string) (os.FileInfo, error) { return nil, errors.New("absent") }
 
-func TestSecretsMissingWith_DirMissingRequestsRedeploy(t *testing.T) {
+func TestSecretsMissingWith_DirMissingReportsMissing(t *testing.T) {
 	readMissing := func(string) ([]os.DirEntry, error) { return nil, errors.New("gone") }
-	missing := secretsMissingWith("m", "d", okStat, readMissing)
-	if !missing {
+	if !secretsMissingWith("m", "d", okStat, readMissing) {
 		t.Fatal("marker present + secrets dir gone must report missing")
-	}
-	if !SecretRedeployWanted(0, 2, missing) {
-		t.Fatal("stack down with lost secrets must request a redeploy")
 	}
 	empty := func(string) ([]os.DirEntry, error) { return nil, nil }
 	if !secretsMissingWith("m", "d", okStat, empty) {
@@ -35,9 +31,8 @@ func TestSecretsMissingWith_DirPresentNoop(t *testing.T) {
 	if err := os.WriteFile(dir+"/s1", []byte("x"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	missing := secretsMissingWith("m", dir, okStat, os.ReadDir)
-	if missing || SecretRedeployWanted(0, 2, missing) {
-		t.Fatal("populated secrets dir must request nothing")
+	if secretsMissingWith("m", dir, okStat, os.ReadDir) {
+		t.Fatal("populated secrets dir must report nothing missing")
 	}
 }
 
@@ -46,8 +41,28 @@ func TestSecretsMissingWith_NoMarkerOrHealthyNoop(t *testing.T) {
 	if secretsMissingWith("m", "d", noStat, gone) {
 		t.Fatal("a stack that never had secrets must not be flagged")
 	}
-	if SecretRedeployWanted(2, 2, true) {
-		t.Fatal("a fully running stack must not be redeployed")
+}
+
+// BUG-1213 follow-up (host restart 12-13): the heartbeat flag no longer
+// depends on the container posture — the old `running < total` gate hid the
+// loss on fully-up stacks. Detection alone decides (the call site in
+// cmd/worker/main.go raises `secrets_missing` on this verdict; the manager
+// side owns the guards). This is the Dorothy stack 49 case: docker recreated
+// the identity dir empty at boot, every container stayed healthy, and the
+// stack silently 401'd outbound until a person noticed.
+func TestSecretsMissingWith_FullyUpStackIdentityLossReportsMissing(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(dir+"/identity", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !secretsMissingWith("m", dir, okStat, os.ReadDir) {
+		t.Fatal("fully-up stack with an empty identity dir must report missing")
+	}
+	if err := os.WriteFile(dir+"/identity/mod_identity_token", []byte("x"), 0o444); err != nil {
+		t.Fatal(err)
+	}
+	if secretsMissingWith("m", dir, okStat, os.ReadDir) {
+		t.Fatal("a present identity token must report nothing missing")
 	}
 }
 

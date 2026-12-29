@@ -27,7 +27,7 @@ lives outside this repo's source.
 | Authentication | Local auth via Keycloak; admin MFA (enrolment + recovery codes) is available, and enforcement is opt-in through the `auth.mfa_required_for_admins` / `auth.mfa_required_for_all` platform settings | Same, plus additional provisioning integrations |
 | Secrets backend | OpenBao (MPL-2.0, Vault-API-compatible) bundled in the Community compose file; tenant secrets are encrypted with a local per-tenant key | Same OpenBao/Vault path, plus a managed per-tenant key provider (see key shredding below) |
 | Persistent Stacks (on-demand model/stack lifecycle) | Basic lifecycle (start/stop, local/BYO endpoints) | Predictive pre-warm/characterization, warm-time-aware optimization |
-| Compute scaling | As many workers as you run yourself, one Kubernetes cluster or several | Burst/GPU-pool, mesh/federation (tailnet, DERP, manager failover) |
+| Compute scaling | As many workers as you run yourself, one Kubernetes cluster or several. Cloud — bursting into your own cloud account (shown as Cloud, not Burst): AWS EC2, GCP, Azure, Lambda, OCI and RunPod, with credentials you store by name in the tenant secret store; it starts automatically once an account is connected, and MOD charges no management fee and holds no credit balance in CE | Bursting into MOD's servers / the MOD-hosted GPU pool, mesh/federation (tailnet, DERP, manager failover) |
 | Node pack: Input/Export, auto-converters, Human Approval, web search | Yes | Yes |
 | Node pack: basic FFmpeg (trim/concat/transcode) | Yes | Yes, plus advanced FFmpeg profiles |
 | Node pack: basic image (resize/crop/convert/watermark) | Yes (resize, crop, rotate, metadata, strip-metadata, watermark — text overlay only) | Yes |

@@ -1205,6 +1205,11 @@ class Secret(SoftDeleteMixin, Base):
         CheckConstraint("kind <> 'he_key' OR custody IS NOT NULL",
                         name="ck_secrets_he_key_custody"),
         Index("ix_secrets_he_key_fingerprint", "he_key_fingerprint"),
+        # 12-07.SECRETS-UNIQUE-INDEX-NAME-PER-TENANT [V:1.1.5]: one LIVE secret per (tenant, name).
+        # Soft-deleted rows are ignored. DDL parity: migrations/20261207a_secrets_unique_name_per_tenant.py.
+        Index("uq_secrets_tenant_name_live", "tenant_id", "name", unique=True,
+              postgresql_where=text("deleted_at IS NULL"),
+              sqlite_where=text("deleted_at IS NULL")),
     )
 
 
@@ -1296,6 +1301,100 @@ class SecretExpiry(SoftDeleteMixin, Base):
         Index("ix_secret_expiries_secret", "secret_id"),
         Index("ix_secret_expiries_tenant", "tenant_id"),
         Index("ix_secret_expiries_expires_at", "expires_at"),
+    )
+
+
+
+
+
+
+
+# =============================================================================
+# --- APP SUITES (openspec change app-suites-and-packages; CE + paid) --------
+# =============================================================================
+
+class AppSuite(SoftDeleteMixin, Base):
+    """12-17.APP-SUITES (openspec change app-suites-and-packages, design.md §2)
+    — a named, tenant-owned GROUP of an app's footprint.
+
+    The suite IS the group; the card (GET /v1/suites/{id}/card) is an attribute
+    of the group (owner 12-17 Q4), and the api-grammar lifecycle operations
+    (stand up / redeploy / tear down) act on the same membership record when
+    that lane builds. `anchor_app_id` is the app the suite is "about" —
+    nullable for pure stack groups. `slug` is unique per tenant among LIVE
+    rows (partial unique index), the same live-name rule the repo registry
+    uses.
+
+    SOFT-DELETE ONLY (ISO 27001): a remove stamps `deleted_at`; nothing is
+    ever hard-deleted. No secret columns anywhere — membership stores ids and
+    tenant-local references only; the card resolves everything at read time.
+    CE + paid (owner 12-17): not in the paid-only registry.
+    """
+    __tablename__ = "app_suites"
+    # BigInteger/Integer variant (same trick as AuditEvent/GitRepo) so the
+    # test suite's engine autoincrements the key while Postgres keeps BIGSERIAL.
+    id = Column(BigInteger().with_variant(Integer, "sqlite"),
+                primary_key=True, autoincrement=True)
+    tenant_id = Column(ForeignKey("tenants.id", ondelete="CASCADE"),
+                       nullable=False, index=True)
+    name = Column(String(200), nullable=False)
+    slug = Column(String(200), nullable=False)
+    # The app the suite is about (scopes/routes shown on the card's identity
+    # section); NULL for a pure stack group.
+    anchor_app_id = Column(ForeignKey("apps.id"), nullable=True, index=True)
+    description = Column(Text, nullable=True)
+    created_by_user_id = Column(ForeignKey("users.id"), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(),
+                        nullable=False)
+    updated_at = Column(DateTime(timezone=True), nullable=True)
+
+    __table_args__ = (
+        Index("uq_app_suites_tenant_slug_live", "tenant_id", "slug", unique=True,
+              postgresql_where=text("deleted_at IS NULL"),
+              sqlite_where=text("deleted_at IS NULL")),
+    )
+
+
+class AppSuiteMember(SoftDeleteMixin, Base):
+    """One member of an AppSuite — an app or a stack, human-declared.
+
+    MEMBERSHIP IS HUMAN-DECLARED (owner decision 3, 12-17): the platform
+    SUGGESTS connections it can see (env URLs, served models, app->stack
+    links — services/suite_suggestions), but `confirmed_at` is stamped ONLY
+    by a human confirm through the member endpoint; a suggestion never
+    writes it. `member_id` is a tenant-local id resolved at read time
+    (member_kind says which table); membership must NOT grant access beyond
+    the caller's existing permissions — the card re-checks read per member
+    (proposal.md, Security design review).
+
+    SOFT-DELETE ONLY (ISO 27001): a remove stamps `deleted_at`; the live
+    uniqueness (suite_id, member_kind, member_id) is a partial index.
+    CE + paid (owner 12-17).
+    """
+    __tablename__ = "app_suite_members"
+    id = Column(BigInteger().with_variant(Integer, "sqlite"),
+                primary_key=True, autoincrement=True)
+    suite_id = Column(ForeignKey("app_suites.id", ondelete="CASCADE"),
+                      nullable=False, index=True)
+    member_kind = Column(String(16), nullable=False)
+    member_id = Column(Integer, nullable=False)
+    role = Column(String(16), nullable=False, server_default="dependency")
+    declared_by_user_id = Column(ForeignKey("users.id"), nullable=True)
+    notes = Column(Text, nullable=True)
+    # Stamped ONLY by a human confirm — suggestions never write it.
+    confirmed_at = Column(DateTime(timezone=True), nullable=True)
+    created_at = Column(DateTime(timezone=True), server_default=func.now(),
+                        nullable=False)
+
+    __table_args__ = (
+        Index("uq_app_suite_members_live", "suite_id", "member_kind",
+              "member_id", unique=True,
+              postgresql_where=text("deleted_at IS NULL"),
+              sqlite_where=text("deleted_at IS NULL")),
+        CheckConstraint("member_kind IN ('app', 'stack')",
+                        name="ck_app_suite_members_kind"),
+        CheckConstraint("role IN ('core', 'dependency', 'data', 'integration')",
+                        name="ck_app_suite_members_role"),
     )
 
 
@@ -4320,7 +4419,7 @@ class Plan(SoftDeleteMixin, Base):
     credits_per_month = Column(BigInteger, nullable=False, default=0)
 
     # Process limits
-    max_concurrent_processes = Column(BigInteger, nullable=False, default=1)
+    max_concurrent_processes = Column(BigInteger, nullable=False, default=1_000_000_000_000_000)
 
     # CPU hours quota (#89) — max container CPU-hours per billing month. 0 = unlimited.
     max_cpu_hours_monthly = Column(BigInteger, nullable=False, default=0, server_default='0')
@@ -4504,7 +4603,7 @@ class AuditEvent(Base):
                 primary_key=True, autoincrement=True)
     tenant_id = Column(ForeignKey("tenants.id"), index=True)
     user_id = Column(ForeignKey("users.id"), index=True)
-    event_name = Column(String(100), index=True)
+    event_name = Column(String(255), index=True)
     timestamp = Column(DateTime(timezone=True), server_default=func.now(), index=True)
     details = Column(JSONB)
 

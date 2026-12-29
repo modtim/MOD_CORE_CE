@@ -14,8 +14,13 @@ assert.ok(start > 0, 'getVersionBadge not found');
 const end = src.indexOf('\n}\n', start) + 2;
 const fnSrc = src.slice(start, end);
 const esc = (x) => String(x).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+// 1.1.5: getVersionBadge orders versions with _semverGreater (a worker AHEAD of the
+// published release must not show an update arrow), so the sandbox needs it too.
+const sgStart = src.indexOf('function _semverGreater(');
+assert.ok(sgStart > 0, '_semverGreater not found');
+const sgSrc = src.slice(sgStart, src.indexOf('\n}\n', sgStart) + 2);
 const getVersionBadge = new Function('_latestRelease', 'escapeHtml',
-    fnSrc + '\nreturn getVersionBadge;')({}, esc);
+    sgSrc + fnSrc + '\nreturn getVersionBadge;')({}, esc);
 
 test('non-version latest renders plain version, no arrow', () => {
     for (const bad of ['ce', 'dev', 'docker', 'fivekproject-733-ge109fd2e', '<b>x</b>']) {

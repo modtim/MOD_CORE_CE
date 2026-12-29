@@ -207,7 +207,21 @@ class GateClient:
         if status == 413:
             return {"ok": False, "error": "too_large"}
         if status == 422:
-            return {"ok": False, "error": "pack_rejected"}
+            # 12-21.REPO-ACCESS-GRANTS (§6): the 422 BODY distinguishes a
+            # GRANT path refusal (path_denied) from a malformed pack. An
+            # absent/unknown/unparseable body keeps the C12 default
+            # (pack_rejected) — never a pass, never a stranger reason.
+            err = None
+            try:
+                body = json.loads(
+                    resp.content[:GATE_MAX_RESPONSE_BYTES].decode("utf-8"))
+                if isinstance(body, dict):
+                    err = body.get("error")
+            except (ValueError, UnicodeError):
+                err = None
+            return {"ok": False,
+                    "error": err if err in ("pack_rejected",
+                                            "path_denied") else "pack_rejected"}
         if status >= 500:
             raise QuarantineError("gate_unavailable")
         if status != 200:
@@ -252,9 +266,16 @@ class GateClient:
 
     def check(self, key: str, commands, pack: bytes, *,
               max_pack_bytes: int, max_commits: int,
-              timeout_seconds: int) -> dict:
+              timeout_seconds: int, path_scope: dict | None = None) -> dict:
         """One gate /check: the frame carries the commands + caps, then the
-        pushed (thin) pack bytes. -> the C12 facts dict."""
+        pushed (thin) pack bytes. -> the C12 facts dict.
+
+        12-21.REPO-ACCESS-GRANTS (§6): ``path_scope`` (path_allow/path_deny
+        lists built by stack_git_broker.path_scope_for) adds the OPTIONAL
+        grant path keys to the frame — ONLY when the ladder resolved them
+        (mode≠off + linked entry). An OLD gate image refuses unknown frame
+        keys (400), so the keys must stay absent otherwise; the new gate
+        validates them like every other frame input."""
         meta = {"commands": [{"old": str(getattr(c, "old", "")),
                               "new": str(getattr(c, "new", "")),
                               "ref": str(getattr(c, "ref", ""))}
@@ -263,6 +284,11 @@ class GateClient:
                 "max_pack_bytes": int(max_pack_bytes),
                 "max_commits": int(max_commits),
                 "timeout_seconds": int(timeout_seconds)}
+        if path_scope:
+            if path_scope.get("path_allow") is not None:
+                meta["path_allow"] = [str(p) for p in path_scope["path_allow"]]
+            if path_scope.get("path_deny"):
+                meta["path_deny"] = [str(p) for p in path_scope["path_deny"]]
         return self._expect("check", self._request(
             "POST", f"/v1/repos/{key}/check", body=encode_frame(meta, pack)))
 
@@ -556,10 +582,18 @@ def evaluate_verdict(facts: dict, policy_repo, *, max_commits: int,
                      commands) -> QuarantineVerdict:
     """PURE policy decision over the gate's facts (no network, no DB).
 
-    Order of the FIRST failure (binding): pack_rejected, too_many_commits,
-    merge_commit_not_allowed, author_mismatch, committer_mismatch.
+    Order of the FIRST failure (binding): path_denied, pack_rejected,
+    too_many_commits, merge_commit_not_allowed, author_mismatch,
+    committer_mismatch. (path_denied and pack_rejected are mutually
+    exclusive at the wire — the gate answers one or the other — the order
+    only pins which wins should a frame ever carry both.)
     """
     tips = _tips_of(commands)
+    if facts.get("error") == "path_denied":
+        # 12-21.REPO-ACCESS-GRANTS (§4.5/§6): the gate refused the push's
+        # changed paths against the grant path terms — a POLICY denial
+        # (403 ref_denied, deny_reason path_denied), not a malformed pack.
+        return QuarantineVerdict(False, "ref_denied", "path_denied", 0, tips)
     if not facts.get("ok", True) or facts.get("error") in ("pack_rejected",
                                                            "too_large"):
         return QuarantineVerdict(False, "malformed_push", "pack_rejected", 0,
@@ -593,18 +627,22 @@ def evaluate_verdict(facts: dict, policy_repo, *, max_commits: int,
 
 def check_push(client: GateClient, stack_id: int, alias: str, pack: bytes,
                commands, policy_repo, *, max_pack_bytes: int,
-               max_commits: int, timeout_seconds: int) -> QuarantineVerdict:
+               max_commits: int, timeout_seconds: int,
+               path_scope: dict | None = None) -> QuarantineVerdict:
     """The whole API-side push check: delete-only pushes never call the gate;
     an oversized pack is refused BEFORE any gate call (QuarantineError
     "pack_too_large" — WIRE maps it to 413, it is not a verdict reason);
     otherwise ask the gate and judge the facts. QuarantineError propagates
-    (fail closed)."""
+    (fail closed). ``path_scope`` (12-21.REPO-ACCESS-GRANTS §6) rides to the
+    gate frame ONLY when given — never drop it here: a caller that resolves
+    grant path terms and does not forward them silently un-enforces them."""
     if not needs_check(commands):
         return QuarantineVerdict(True, None, None, 0, [])
     if len(pack) > max_pack_bytes:
         raise QuarantineError("pack_too_large")
     key = gate_key(stack_id, alias)
     facts = client.check(key, commands, pack, max_pack_bytes=max_pack_bytes,
-                         max_commits=max_commits, timeout_seconds=timeout_seconds)
+                         max_commits=max_commits, timeout_seconds=timeout_seconds,
+                         path_scope=path_scope)
     return evaluate_verdict(facts, policy_repo, max_commits=max_commits,
                             commands=commands)

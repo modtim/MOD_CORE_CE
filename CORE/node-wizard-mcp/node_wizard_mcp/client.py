@@ -160,3 +160,6 @@ class NodeAuthoringClient:
 
     def build_status(self, task_id: int) -> ApiResult:
         return self._get(f"/v1/node-authoring/builds/{int(task_id)}")
+
+    def build_run_status(self, workflow_run_id: int) -> ApiResult:
+        return self._get(f"/v1/node-authoring/builds/runs/{int(workflow_run_id)}")

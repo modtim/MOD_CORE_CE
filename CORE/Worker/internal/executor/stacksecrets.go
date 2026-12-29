@@ -346,12 +346,54 @@ func refreshStackSecretFiles(dir string, files []transport.StackSecretFile) (int
 	return len(writes), values, nil
 }
 
+// euidForOwnerCheck is the effective uid the ownership check compares against;
+// a variable only so the test can exercise the foreign-owner branch without
+// being root.
+var euidForOwnerCheck = os.Geteuid
+
+// adoptForeignOwnedDir handles the reboot case (12-09): /run is tmpfs, so a
+// reboot wipes /run/mod-secrets and docker, restarting a stack's containers
+// with restart policies, RE-CREATES each bind source (`modstackNg0`, with an
+// empty `identity` inside) owned by ROOT. The worker runs as an unprivileged
+// uid, so the chmod below would fail with EPERM ("chmod secrets dir: operation
+// not permitted") and every redeploy of that stack would fail until an
+// operator chowned the dir by hand.
+//
+// The parent (/run/mod-secrets) is owned by the worker, and renaming a
+// directory WITHIN its own parent needs write access on the parent only, so the
+// worker moves the foreign-owned dir aside (`<name>.foreign-<unix>`) and lets
+// the normal path create a fresh one it owns. Nothing is read from, or deleted
+// inside, the moved dir; it is empty bind-source scaffolding. A dir the worker
+// already owns (or a path that does not exist) is left untouched. Never touches
+// anything outside `dir`'s own name.
+func adoptForeignOwnedDir(dir string) error {
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	if !fi.IsDir() {
+		return nil
+	}
+	uid, ok := ownerUID(fi)
+	if !ok || uid == uint32(euidForOwnerCheck()) {
+		return nil
+	}
+	aside := fmt.Sprintf("%s.foreign-%d", dir, time.Now().Unix())
+	return os.Rename(dir, aside)
+}
+
 // writeStackSecrets materializes each secret file into dir (creating it 0700),
 // decoding base64 content and writing it via temp-file + rename so a reader
 // never sees a half-written secret and a redeploy overwrites atomically. It
 // returns the dir used and the decoded values (for the caller to add to its
 // log-redaction list). It never logs content.
 func writeStackSecrets(dir string, files []transport.StackSecretFile) (string, []string, error) {
+	if err := adoptForeignOwnedDir(dir); err != nil {
+		return "", nil, fmt.Errorf("adopt secrets dir: %w", err)
+	}
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", nil, fmt.Errorf("create secrets dir: %w", err)
 	}
@@ -721,9 +763,12 @@ func StackSecretsMissing(project string) bool {
 		stackSecretsDirFor(project, root), os.Stat, os.ReadDir)
 }
 
-// SecretRedeployWanted decides whether the heartbeat should ask the manager to
-// re-dispatch this project's deploy (fresh payload = fresh secrets): the secret
-// dir is missing and the stack is not fully up.
-func SecretRedeployWanted(running, total int, missing bool) bool {
-	return missing && running < total
-}
+// SecretRedeployWanted was REMOVED (BUG-1213 follow-up, host restart 12-13).
+// It gated the heartbeat's secrets_missing flag on `running < total`, so a
+// FULLY-UP stack that had lost its secret files was never flagged — and the
+// identity dir is a directory bind: docker recreates it empty at boot, every
+// container stays healthy, and the stack silently fails outbound MOD API
+// calls until a person notices (Dorothy stack 49, 12-13). The flag is now
+// raised on the loss alone (see the call site in cmd/worker/main.go); the
+// manager side owns the guards (desired state, assigned worker, in-flight
+// deploy, backoff), so one loss yields one recovery, not a loop.

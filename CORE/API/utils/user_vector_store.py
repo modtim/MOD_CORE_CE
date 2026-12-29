@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import logging
 import os
+import re
 from typing import Any, Dict, List, Optional
 
 logger = logging.getLogger(__name__)
@@ -61,6 +62,65 @@ def collection_name(tenant_id: int) -> str:
     return f"t{int(tenant_id)}_vectors"
 
 
+# SC25 slice 2 (12-10, results-1110/VECTOR-STORE-DESIGN-1210.md): size-aware tenant
+# collections. The default collection `t{tenant}_vectors` holds ONE vector size
+# (384, the Knowledge Base model), so vectors from another embedding model would be
+# refused by qdrant. When USER_VECTOR_SIZE_AWARE is on AND a caller supplies a
+# `collection` tag, the collection name is built HERE from the authenticated tenant,
+# the sanitised tag and the vector size: `t{tenant}_c_{tag}_{dim}`. The name never
+# comes from the client, so a tenant can never address another tenant's collection.
+# OFF by default; callers that give no tag always use `t{tenant}_vectors`
+# (byte-identical to before, flag on or off).
+_TAG_RE = re.compile(r"^[a-z0-9][a-z0-9_]{0,31}$")
+_MAX_DIM = 65536
+
+
+def size_aware_enabled() -> bool:
+    return os.getenv("USER_VECTOR_SIZE_AWARE", "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def normalize_tag(tag: Optional[str]) -> Optional[str]:
+    """None when no tag was supplied; otherwise the lowercase tag, or ValueError."""
+    if tag is None:
+        return None
+    t = str(tag).strip().lower()
+    if not t:
+        return None
+    if not _TAG_RE.match(t):
+        raise ValueError(
+            "collection tag must be 1-32 characters: a-z, 0-9 and underscore, "
+            "starting with a letter or digit")
+    return t
+
+
+def sized_collection_name(tenant_id: int, tag: str, dim: int) -> str:
+    """`t{tenant}_c_{tag}_{dim}`: the tenant id is coerced to int, the tag is
+    validated and the dim is an int in range. Anything else raises ValueError."""
+    t = normalize_tag(tag)
+    if t is None:
+        raise ValueError("collection tag is required")
+    d = int(dim)
+    if d < 1 or d > _MAX_DIM:
+        raise ValueError("vector size out of range")
+    return f"t{int(tenant_id)}_c_{t}_{d}"
+
+
+def resolve_collection(tenant_id: int, tag: Optional[str], dim: Optional[int]) -> str:
+    """The one place a (tenant, tag, size) maps to a collection name.
+    No tag -> the default collection, whatever the flag says. A tag with the flag
+    OFF is refused (never silently routed into the default collection, which would
+    mix embedding models)."""
+    t = normalize_tag(tag)
+    if t is None:
+        return collection_name(tenant_id)
+    if not size_aware_enabled():
+        raise ValueError("collection tags are not enabled on this install")
+    if dim is None:
+        raise ValueError("vector size is required for a collection tag")
+    return sized_collection_name(tenant_id, t, int(dim))
+
+
 def _client():
     try:
         from qdrant_client import QdrantClient
@@ -84,9 +144,10 @@ def _reset_client() -> None:
     _CLIENT = None
 
 
-def _ensure_collection(client, tenant_id: int, dim: int) -> str:
-    """Return the tenant collection, creating it (cosine, `dim`) on first use."""
-    name = collection_name(tenant_id)
+def _ensure_collection(client, tenant_id: int, dim: int, name: Optional[str] = None) -> str:
+    """Return the tenant collection, creating it (cosine, `dim`) on first use.
+    `name` is only ever produced by resolve_collection() (server-built)."""
+    name = name or collection_name(tenant_id)
     try:
         client.get_collection(name)
         return name
@@ -103,6 +164,7 @@ def _ensure_collection(client, tenant_id: int, dim: int) -> str:
 
 def upsert(
     tenant_id: int, points: List[Dict[str, Any]], *, dim: Optional[int] = None,
+    collection_tag: Optional[str] = None,
 ) -> int:
     """Upsert points into the tenant's collection. Each point:
     {"id": <int|str>, "vector": [float, ...], "payload": {...}}. Returns count.
@@ -111,6 +173,17 @@ def upsert(
         return 0
     vec0 = points[0].get("vector") or []
     use_dim = int(dim or (len(vec0) if vec0 else DEFAULT_DIM))
+    target = None
+    if normalize_tag(collection_tag) is not None:
+        # Size-aware path: the size comes from the vectors themselves and every
+        # vector in the batch must have it. ValueError -> the endpoint answers 400.
+        sizes = {len(p.get("vector") or []) for p in points}
+        if len(sizes) != 1 or 0 in sizes:
+            raise ValueError("all vectors in one request must have the same, non-zero size")
+        use_dim = sizes.pop()
+        if dim is not None and int(dim) != use_dim:
+            raise ValueError("dim does not match the vector size")
+        target = resolve_collection(tenant_id, collection_tag, use_dim)
     client = _client()
     from qdrant_client.models import PointStruct
     structs = [
@@ -121,7 +194,7 @@ def upsert(
         for p in points
     ]
     try:
-        name = _ensure_collection(client, tenant_id, use_dim)
+        name = _ensure_collection(client, tenant_id, use_dim, target)
         client.upsert(collection_name=name, points=structs)
     except Exception as e:
         # Reset the pooled client so a dead connection (qdrant-user restart)
@@ -145,7 +218,7 @@ def _payload_filter(where: Optional[Dict[str, Any]]):
 
 def query(
     tenant_id: int, vector: List[float], *, top_k: int = 8,
-    where: Optional[Dict[str, Any]] = None,
+    where: Optional[Dict[str, Any]] = None, collection_tag: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Top-k nearest neighbors from the tenant's collection. Returns
     [{"id", "score", "payload"}]. Empty list if the collection doesn't exist.
@@ -153,7 +226,7 @@ def query(
     every hit must match; None (the default) filters nothing — the shared
     collection mixes KB and workflow vectors, so KB callers pass source=="kb"."""
     client = _client()
-    name = collection_name(tenant_id)
+    name = resolve_collection(tenant_id, collection_tag, len(vector) if vector else None)
     try:
         hits = client.search(
             collection_name=name, query_vector=list(vector), limit=int(top_k),
@@ -186,13 +259,24 @@ def drop_tenant(tenant_id: int) -> bool:
     """Delete the tenant's collection entirely (per-tenant / GDPR deletion)."""
     client = _client()
     name = collection_name(tenant_id)
+    dropped = False
     try:
         client.delete_collection(collection_name=name)
         logger.info("user vector store: dropped collection %s", name)
-        return True
+        dropped = True
     except Exception as e:
         logger.info("user vector store: drop %s no-op (%s)", name, e)
-        return False
+    if size_aware_enabled():
+        # A purge must remove ALL of the tenant's data, including the size-aware
+        # collections (only this tenant's `t{id}_c_*` names are ever touched).
+        for sized in _tenant_sized_collections(client, tenant_id):
+            try:
+                client.delete_collection(collection_name=sized)
+                logger.info("user vector store: dropped collection %s", sized)
+                dropped = True
+            except Exception as e:
+                logger.info("user vector store: drop %s no-op (%s)", sized, e)
+    return dropped
 
 
 def delete_by_document(tenant_id: int, kb_document_id: Any) -> bool:
@@ -238,7 +322,22 @@ def delete_by_document(tenant_id: int, kb_document_id: Any) -> bool:
     return True
 
 
-def delete_by_namespace(tenant_id: int, namespace: str) -> bool:
+def _tenant_sized_collections(client, tenant_id: int, tag: Optional[str] = None) -> List[str]:
+    """Names of THIS tenant's size-aware collections (optionally one tag, any size).
+    Anchored on the numeric tenant id and the `_c_` marker, so tenant 1 never
+    matches tenant 12's collections."""
+    t = normalize_tag(tag)
+    pat = re.compile(
+        r"^t%d_c_%s_(\d+)$" % (int(tenant_id), re.escape(t) if t else r"[a-z0-9][a-z0-9_]*"))
+    try:
+        cols = client.get_collections().collections
+    except Exception as e:
+        _reset_client()
+        raise VectorStoreUnavailable(f"list collections failed: {e}")
+    return sorted(c.name for c in cols if pat.match(c.name))
+
+
+def delete_by_namespace(tenant_id: int, namespace: str, *, collection_tag: Optional[str] = None) -> bool:
     """Delete every point stamped with ``payload.namespace == namespace`` from the
     tenant collection, leaving all other namespaces (other RAGs, KB, workflow
     vectors) untouched. Used by the RAG Builder's MODE=replace to clear a named
@@ -249,27 +348,39 @@ def delete_by_namespace(tenant_id: int, namespace: str) -> bool:
     (raises VectorStoreUnavailable)."""
     if not namespace:
         return False
+    tag = normalize_tag(collection_tag)
+    if tag is not None:
+        # Raises ValueError when the flag is off (a tag is never silently ignored).
+        resolve_collection(tenant_id, tag, 1)
     client = _client()
-    name = collection_name(tenant_id)
+    # No tag: the default collection, exactly as before. With a tag: every size of
+    # THIS tenant's tag (the size is not known when clearing a namespace).
+    names = [collection_name(tenant_id)] if tag is None else _tenant_sized_collections(
+        client, tenant_id, tag)
+    if not names:
+        return False
     from qdrant_client.models import (
         Filter, FieldCondition, MatchValue, FilterSelector,
     )
     flt = Filter(must=[
         FieldCondition(key="namespace", match=MatchValue(value=namespace)),
     ])
-    try:
-        client.delete(
-            collection_name=name, points_selector=FilterSelector(filter=flt),
-        )
-    except Exception as e:
-        msg = str(e).lower()
-        if "not found" in msg or "404" in msg or "doesn't exist" in msg or "not exist" in msg:
-            logger.info("user vector store: delete_by_namespace on %s — no collection yet", name)
-            return False
-        _reset_client()
-        raise VectorStoreUnavailable(f"delete_by_namespace failed: {e}")
-    logger.info("user vector store: cleared namespace=%s from %s", namespace, name)
-    return True
+    cleared = False
+    for name in names:
+        try:
+            client.delete(
+                collection_name=name, points_selector=FilterSelector(filter=flt),
+            )
+        except Exception as e:
+            msg = str(e).lower()
+            if "not found" in msg or "404" in msg or "doesn't exist" in msg or "not exist" in msg:
+                logger.info("user vector store: delete_by_namespace on %s — no collection yet", name)
+                continue
+            _reset_client()
+            raise VectorStoreUnavailable(f"delete_by_namespace failed: {e}")
+        logger.info("user vector store: cleared namespace=%s from %s", namespace, name)
+        cleared = True
+    return cleared
 
 
 # =============================================================================

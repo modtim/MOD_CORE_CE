@@ -20,6 +20,13 @@ so the route AND the Stack Service Call node share it. Platform setting
 
 A stack always may call itself. The cross-tenant case never reaches here: the
 tenant pin (``get_owned_stack``) answers 404 first.
+
+API-GRAMMAR INC-2 (12-16): the raw tunnel is FROZEN while MOD migrates to
+declared operations. ``add_grant`` refuses every NEW grant (any caller kind,
+with or without path rules) with 403; existing grant rows keep working
+exactly as before (enforcement, listing, revocation via ``remove_grant``).
+One grep point: ``GRANTS_FROZEN`` below. When the migration completes the
+whole surface goes away with it.
 """
 from __future__ import annotations
 
@@ -38,6 +45,15 @@ logger = themed_logger(__name__, 'stacks')
 KINDS = ("app", "stack", "member_keys")
 SETTING_KEY = "stacks.call_grants_enforce"
 MODES = ("observe", "enforce")
+
+# API-GRAMMAR INC-2: the raw stack-call tunnel is frozen during the migration to
+# declared operations. No NEW grant rows may be created (the platform write path
+# ``add_grant`` refuses); every EXISTING grant keeps working unchanged. This is a
+# code policy, not a setting: there is deliberately no toggle to flip back.
+GRANTS_FROZEN = True
+_FROZEN_DETAIL = ("Stack-call grants are frozen while MOD migrates to declared "
+                  "operations: no new grants are accepted. Existing grants keep "
+                  "working, and revoking one still works.")
 
 
 def validate_mode(value: Any) -> None:
@@ -312,7 +328,14 @@ def has_grant(db: Session, stack, kind: str, caller_id: int) -> bool:
 def _how_to_grant(stack_id: int, kind: str, caller_id: int) -> str:
     who = ("any member key of this tenant" if kind == "member_keys"
            else f"{kind} {int(caller_id)}")
-    return (f"Add a grant for {who} with POST /v1/stacks/{int(stack_id)}/call-grants "
+    url = f"/v1/stacks/{int(stack_id)}/call-grants"
+    if GRANTS_FROZEN:
+        # API-GRAMMAR INC-2: never advise a write to the frozen surface.
+        return (f"Grants are FROZEN while MOD migrates to declared operations: "
+                f"no new grant for {who} can be added ({url} is closed to "
+                f"writes). Existing grants keep working; to let calls through "
+                f"for now, set stacks.call_grants_enforce to observe.")
+    return (f"Add a grant for {who} with POST {url} "
             f"(stack owner or admin), or turn the check off by setting "
             f"stacks.call_grants_enforce to observe.")
 
@@ -361,11 +384,19 @@ def check_call(db: Session, user: models.User, stack, request=None,
                 status_code=403,
                 detail=(f"{label} is not allowed to call {what} on stack "
                         f"{int(stack.id)}: its grant is limited to specific paths "
-                        f"and this one is not listed. Widen the grant by adding "
-                        f"this path to allowed_rules with PUT "
-                        f"/v1/stacks/{int(stack.id)}/call-grants (stack owner or "
-                        f"admin), or turn the check off by setting "
-                        f"stacks.call_grants_enforce to observe."))
+                        f"and this one is not listed. " + (
+                            "Grants are FROZEN while MOD migrates to declared "
+                            "operations: no path can be added to a grant's "
+                            f"allowed_rules (/v1/stacks/{int(stack.id)}/"
+                            "call-grants is closed to writes). To let calls "
+                            "through for now, set stacks.call_grants_enforce "
+                            "to observe."
+                            if GRANTS_FROZEN else
+                            f"Widen the grant by adding this path to "
+                            f"allowed_rules with PUT "
+                            f"/v1/stacks/{int(stack.id)}/call-grants (stack "
+                            f"owner or admin), or turn the check off by setting "
+                            f"stacks.call_grants_enforce to observe.")))
         logger.warning("STACK CALL WOULD BE REFUSED: %s -> stack %s: %s not in the "
                        "grant's allowed paths", label, int(stack.id), what)
         return
@@ -500,7 +531,15 @@ def add_grant(db: Session, stack, user: models.User, kind: str,
     ``validate_rules``): omitted = whole stack / leave an existing grant alone.
     On an EXISTING grant, ``replace=True`` (PUT) sets/replaces/clears its rules;
     without it (POST) differing rules are refused with 409 so a plain add never
-    silently narrows or widens a grant."""
+    silently narrows or widens a grant.
+
+    API-GRAMMAR INC-2: FROZEN — every call is refused with 403 while the raw
+    tunnel is frozen; no new grant row is ever written from here.
+    """
+    if GRANTS_FROZEN:
+        logger.warning("STACK CALL GRANT REFUSED (grants frozen): stack %s "
+                       "caller %s/%s", getattr(stack, "id", "?"), kind, caller_id)
+        raise HTTPException(status_code=403, detail=_FROZEN_DETAIL)
     rules_given = allowed_rules is not _UNSET
     rules = validate_rules(allowed_rules) if rules_given else None
     kind = (kind or "").strip().lower()

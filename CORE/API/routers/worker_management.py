@@ -1314,6 +1314,7 @@ async def list_workers(
     # worker — same logic the pause/update endpoints enforce, surfaced
     # up-front so the Dashboard can render disabled buttons with a tooltip
     # instead of popping a 409 after the click.
+    from utils.worker_releases import version_is_newer
     rows, enrol_status_map, current_server_version, pending_enrolments = worker_management_service.list_workers_view(
         db, discovered, _is_worker_active,
     )
@@ -1368,7 +1369,7 @@ async def list_workers(
             # restart. (Same guard is_update_available() already enforces.)
             update_available=bool(
                 worker.agent_version and current_server_version
-                and worker.agent_version != current_server_version
+                and version_is_newer(current_server_version, worker.agent_version)
             ),
             can_drain=can_drain,
             residency_zone=_residency.zone_from_specs(
@@ -4073,6 +4074,26 @@ async def worker_heartbeat(
         logger.info(f"New worker registered: {request.worker_name} ({'embedded/auto-licensed' if is_embedded else 'enrolled remote'})")
 
     db.commit()
+
+    # BUG-1213e — heal a stale `host_port_mappings` record from THIS beat's own
+    # per-project port report. A recovery redeploy whose compose-up failed (or
+    # the worker-side restart loop) can rotate a stack's docker-assigned host
+    # ports without a successful deploy result ever recording the new
+    # allocation, and the platform keeps dialing the dead port (observed 12-13:
+    # stack 35's manager moved 20002 -> 32768, every stack_call 502'd —
+    # Dorothy's "can't add repos"). The reconcile only fixes unambiguous
+    # 1:1 pairings and never raises; post-commit and best-effort, so a
+    # reconcile problem can never ride the heartbeat.
+    if request.host_bound_ports_by_project is not None:
+        try:
+            from services.stack_port_placement import reconcile_recorded_ports
+            reconcile_recorded_ports(
+                db, request.worker_name,
+                hardware_specs.get("host_bound_ports_by_project"))
+        except Exception:  # noqa: BLE001
+            db.rollback()
+            logger.warning("host-port reconcile failed for %s",
+                           request.worker_name, exc_info=True)
 
     # GSEC Q21.4 — bring the new worker's per-worker Vault AppRole up at
     # enrollment (mode != off). Runs AFTER the commit so the Vault calls

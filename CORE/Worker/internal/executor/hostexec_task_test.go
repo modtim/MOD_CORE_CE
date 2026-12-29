@@ -803,3 +803,52 @@ func TestHostExecOutputScanVerdictAbsent_BehaviourUnchanged(t *testing.T) {
 		t.Fatalf("expected 3 chunks + closing frame, got %d", len(log.frames))
 	}
 }
+
+
+// A runner error (run_as names a user the host does not have) must reach the
+// job's own output as a plain stderr message, not only the worker log
+// (12-08.WORKER-HOST-EXEC-OUTPUT-RETRIEVAL-500).
+func TestHostExecRunnerErrorIsVisibleInJobOutput(t *testing.T) {
+	e := newExecutor(true)
+	wireSeams("7")
+	origRunner := hostExecRunner
+	hostExecRunner = func(ctx context.Context, req HostExecRequest, emit func(HostExecFrame)) (int, error) {
+		return -1, errors.New(`hostexec: resolving RunAs "service": user: unknown user service`)
+	}
+	defer func() { hostExecRunner = origRunner }()
+	restoreContainer := withHostExecContainerized(false)
+	defer restoreContainer()
+	var log ingestLog
+	srv := newIngestServer(t, &log, 0)
+	stubHostExecHTTP(t)
+	e.apiURL = srv.URL
+	p := newPayload(45, "direct")
+	restorePayload := withPayload(p)
+	defer restorePayload()
+
+	task := hostExecTask(23, "host-exec", "host-exec-45")
+	_, err := e.handleHostExecTask(context.Background(), task, nil, time.Now(), Callbacks{})
+	if err == nil {
+		t.Fatal("a runner error must still fail the task")
+	}
+	log.mu.Lock()
+	defer log.mu.Unlock()
+	if len(log.frames) < 2 {
+		t.Fatalf("expected a stderr chunk + a final frame, got %d frames", len(log.frames))
+	}
+	first := log.frames[0]
+	if first.Stream != "stderr" {
+		t.Fatalf("first frame stream = %q, want stderr", first.Stream)
+	}
+	data, derr := base64.StdEncoding.DecodeString(first.DataB64)
+	if derr != nil {
+		t.Fatalf("decode: %v", derr)
+	}
+	if !strings.Contains(string(data), "could not run the command") || !strings.Contains(string(data), "run_as must be an existing user") {
+		t.Fatalf("stderr message not plain/helpful: %q", string(data))
+	}
+	last := log.frames[len(log.frames)-1]
+	if last.Final == nil || !*last.Final || last.ExitCode == nil || *last.ExitCode != -1 {
+		t.Fatalf("final frame must close the job with exit -1, got %+v", last)
+	}
+}

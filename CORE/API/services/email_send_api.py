@@ -197,6 +197,17 @@ def _tenant_content_attachment(
     return None
 
 
+def _over_limit(value: int, limit: int) -> bool:
+    """True when ``value`` exceeds a positive ``limit``.
+
+    A limit <= 0 is the CE "unlimited" sentinel (same convention as
+    ``_rate_limited``): without this guard ``value > 0`` is true for every
+    non-empty message, so CE would refuse every email (413 size, 422
+    recipients/attachments). No-op for finite limits.
+    """
+    return int(limit) > 0 and value > int(limit)
+
+
 def _rate_limited(tenant_id: int, limits: Dict[str, Any]) -> bool:
     """True when the tenant is over the per-minute OR per-hour cap.
 
@@ -349,7 +360,7 @@ def _smtp_env(db, tenant_id: int) -> Optional[Dict[str, str]]:
     cfg = email_sender._resolve_email_config(db, tenant_id)
     if not cfg or not cfg.get("smtp_host"):
         return None
-    return {
+    env = {
         "SMTP_HOST": cfg.get("smtp_host"),
         "SMTP_PORT": str(cfg.get("smtp_port", 587) or 587),
         "SMTP_USER": cfg.get("smtp_user") or "",
@@ -357,6 +368,14 @@ def _smtp_env(db, tenant_id: int) -> Optional[Dict[str, str]]:
         "SENDER_EMAIL": cfg.get("sender_email") or "",
         "SENDER_NAME": cfg.get("sender_name") or "MOD Platform",
     }
+    # Explicit encryption / self-signed opt-in (utils/smtp_security). Only
+    # emitted when set, mirroring utils.email_sender._build_base_env, so an
+    # unconfigured row keeps the legacy port-based fallback.
+    if cfg.get("smtp_security") in ("starttls", "ssl", "none"):
+        env["SMTP_SECURITY"] = cfg["smtp_security"]
+    if cfg.get("smtp_allow_selfsigned") is True:
+        env["SMTP_ALLOW_SELFSIGNED"] = "true"
+    return env
 
 
 def _build_message(env: Dict[str, str], *, subject: str,
@@ -408,18 +427,28 @@ def _build_message(env: Dict[str, str], *, subject: str,
 
 def _send_smtp(env: Dict[str, str], msg, all_addrs: List[str]) -> None:
     """The smtplib boundary — mocked at this level by tests. Raises on
-    failure (smtplib errors). Port 465 → SMTP_SSL, else SMTP + STARTTLS
-    (port 25 plain), mirroring utils.email_sender._send_email_smtp."""
+    failure (smtplib errors).
+
+    Transport encryption comes from the saved ``smtp_security`` setting via
+    ``utils.smtp_security.resolve_smtp_mode`` — the same rule as the
+    test-email path and ``utils.email_sender._send_email_smtp``:
+    explicit ``none`` = plain SMTP (no STARTTLS, e.g. a Mailpit relay on
+    1025), ``starttls`` = STARTTLS required, ``ssl`` = SMTP_SSL. Only
+    when the setting is absent does the legacy port rule apply
+    (465 → ssl, 25 → none, else starttls)."""
     import smtplib
-    import ssl
+
+    from utils.smtp_security import build_ssl_context, resolve_smtp_mode
 
     host = env["SMTP_HOST"]
     port = int(env.get("SMTP_PORT") or 587)
     user = env.get("SMTP_USER") or ""
     password = env.get("SMTP_PASSWORD") or ""
     sender = env["SENDER_EMAIL"]
-    if port == 465:
-        ctx = ssl.create_default_context()
+    mode = resolve_smtp_mode(port, env.get("SMTP_SECURITY"))
+    allow_selfsigned = str(env.get("SMTP_ALLOW_SELFSIGNED", "")).lower() == "true"
+    if mode == "ssl":
+        ctx = build_ssl_context(allow_selfsigned)
         with smtplib.SMTP_SSL(host, port, timeout=30, context=ctx) as smtp:
             if user:
                 smtp.login(user, password)
@@ -427,12 +456,39 @@ def _send_smtp(env: Dict[str, str], msg, all_addrs: List[str]) -> None:
     else:
         with smtplib.SMTP(host, port, timeout=30) as smtp:
             smtp.ehlo()
-            if port != 25:
-                smtp.starttls(context=ssl.create_default_context())
+            if mode == "starttls":
+                smtp.starttls(context=build_ssl_context(allow_selfsigned))
                 smtp.ehlo()
             if user:
                 smtp.login(user, password)
             smtp.send_message(msg, from_addr=sender, to_addrs=all_addrs)
+
+
+def _failure_reason(exc: Exception, env: Optional[Dict[str, str]]) -> str:
+    """Short, secret-free reason for a failed send (status-route visible).
+
+    Reuses ``utils.smtp_security.friendly_smtp_error`` (the test-email
+    path's scrubbing helper) when the SMTP env is known; falls back to a
+    password-scrubbed truncation. Never returns the raw exception text
+    unscrubbed when a password is in scope."""
+    if env:
+        try:
+            from utils.smtp_security import (
+                friendly_smtp_error,
+                resolve_smtp_mode,
+            )
+            port = int(env.get("SMTP_PORT") or 587)
+            return friendly_smtp_error(
+                exc, env.get("SMTP_HOST"), port,
+                resolve_smtp_mode(port, env.get("SMTP_SECURITY")),
+                secrets=[env.get("SMTP_PASSWORD") or ""],
+            )[:500]
+        except Exception:  # noqa: BLE001 — reason text must never raise
+            pass
+    text = str(exc)[:500]
+    if env and env.get("SMTP_PASSWORD"):
+        text = text.replace(env["SMTP_PASSWORD"], "***")
+    return text or "SMTP send failed"
 
 
 def _worker(message_id: int, payload: Dict[str, Any],
@@ -488,22 +544,48 @@ def _worker(message_id: int, payload: Dict[str, Any],
             row.status = "sent"
             row.sent_at = datetime.now(timezone.utc)
         except Exception as e:  # noqa: BLE001
+            # A failed send must never stay 'queued': mark it failed with a
+            # short, secret-free reason, and make sure the marking commits
+            # even if the audit write or the first commit fails.
+            reason = _failure_reason(e, env)
             row.status = "failed"
-            row.error = str(e)[:2000]
-            db.add(models.AuditEvent(
-                tenant_id=row.tenant_id,
-                user_id=row.sender_user_id,
-                event_name=models.AuditAction.EMAIL_SEND_FAILED.value,
-                details={
-                    "email_message_id": row.id,
-                    "recipients": len(list(row.to or []) + list(row.cc or [])
-                                    + list(row.bcc or [])),
-                    "size_bytes": row.size_bytes,
-                    "error": str(e)[:500],
-                },
-            ))
+            row.error = reason
+            try:
+                db.add(models.AuditEvent(
+                    tenant_id=row.tenant_id,
+                    user_id=row.sender_user_id,
+                    event_name=models.AuditAction.EMAIL_SEND_FAILED.value,
+                    details={
+                        "email_message_id": row.id,
+                        "recipients": len(list(row.to or []) + list(row.cc or [])
+                                        + list(row.bcc or [])),
+                        "size_bytes": row.size_bytes,
+                        "error": reason,
+                    },
+                ))
+            except Exception:  # noqa: BLE001 — audit must not lose the failure mark
+                logger.warning("email_send_api: failure audit write failed "
+                               "for id=%d", message_id, exc_info=True)
             logger.warning("email_send_api: send failed id=%d: %s",
                            message_id, e)
+            try:
+                db.commit()
+            except Exception:  # noqa: BLE001 — one retry, row only
+                logger.warning("email_send_api: failure commit failed "
+                               "for id=%d; retrying row only",
+                               message_id, exc_info=True)
+                try:
+                    db.rollback()
+                    fresh = db.query(models.EmailMessage).filter(
+                        models.EmailMessage.id == message_id).first()
+                    if fresh is not None:
+                        fresh.status = "failed"
+                        fresh.error = reason
+                        db.commit()
+                except Exception:  # noqa: BLE001
+                    logger.warning("email_send_api: failure retry failed "
+                                   "for id=%d", message_id, exc_info=True)
+            return
         db.commit()
     finally:
         if own:
@@ -559,14 +641,14 @@ def prepare_send(db, *, tenant_id: int, user_id: Optional[int],
     limits = limit_bundle(db, tenant_id)
 
     total_recipients = len(to_addrs) + len(cc_addrs) + len(bcc_addrs)
-    if total_recipients > limits["max_recipients"]:
+    if _over_limit(total_recipients, limits["max_recipients"]):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"Too many recipients ({total_recipients}); the platform "
                    f"limit is {limits['max_recipients']} per message.",
         )
 
-    if len(attachments) > limits["max_attachments"]:
+    if _over_limit(len(attachments), limits["max_attachments"]):
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=f"Too many attachments ({len(attachments)}); the platform "
@@ -622,7 +704,7 @@ def prepare_send(db, *, tenant_id: int, user_id: Optional[int],
             "_b64": base64.b64encode(raw).decode("ascii"),
         })
 
-    if size > limits["max_total_size_bytes"]:
+    if _over_limit(size, limits["max_total_size_bytes"]):
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
             detail=f"Message too large ({size} bytes); the platform limit is "

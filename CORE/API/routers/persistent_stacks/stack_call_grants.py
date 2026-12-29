@@ -14,6 +14,11 @@ FIX-REVIEW-HOSTPORT-GRANTS-113 (finding 10): managing grants is a human
 decision, so `_grants._grant_manager_refusal` runs on the writes — the router
 gate admits a stack-pinned deploy key and the funnel resolves App keys /
 service accounts to a User, none of which may decide who can call a stack.
+
+API-GRAMMAR INC-2 (12-16): POST/PUT are FROZEN — the service refuses every
+new grant with 403 (no new raw-tunnel path grants during the migration to
+declared operations). GET (list) and DELETE (revoke) keep working, and every
+existing grant keeps enforcing exactly as before.
 """
 from __future__ import annotations
 

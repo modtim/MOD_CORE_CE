@@ -3,6 +3,8 @@
 #   scripts/install.sh [--lan | --no-lan] [--host NAME_OR_IP] [--bind ADDR]
 #                      [--keycloak-port N] [--yes] [--no-start] [--no-pull]
 #   scripts/install.sh --enable-builder   (only add `builder` to COMPOSE_PROFILES in .env, then exit)
+#   scripts/install.sh --check-install-dir   (only check that this folder is permanent, not /tmp; exit 0 ok / 2 temporary)
+#   scripts/install.sh --copy-to-permanent   (if this folder is under /tmp, copy it to $MOD_INSTALL_PERM_DIR or ~/mod-ce and continue from there)
 # LAN-reachable is the default: with no flag install.sh detects this computer's
 # network address and opens CE to it (bind 0.0.0.0, one printed notice); --no-lan
 # keeps it on this computer only. Explicit choices always win; no address = localhost
@@ -34,16 +36,64 @@ add_builder_profile() {
   if cmp -s "$tmp" "$ENV_FILE"; then rm -f "$tmp"; echo "install.sh: node builder already in COMPOSE_PROFILES ($ENV_FILE): nothing to change"
   else chmod 600 "$tmp"; mv "$tmp" "$ENV_FILE"; echo "install.sh: added builder to COMPOSE_PROFILES in $ENV_FILE"; fi
 }
+# FIX-INSTALL-FROM-TMP-GUARD-1210 (12-10.INSTALL-FROM-TMP-GUARD): found by the real reboot test.
+# The containers read their config and scripts from THIS folder (bind mounts), and the
+# operating system empties /tmp, /var/tmp and /run when the computer restarts. An install
+# run from a temporary folder therefore comes back with half its containers dead after the
+# first reboot. So: when this install would START containers, refuse (exit 2) if this folder
+# is under a temporary location, say exactly what to do, and offer --copy-to-permanent (copy
+# to a permanent folder and carry on from there). With --no-start nothing runs from here, so
+# it only warns. MOD_ALLOW_TMP_INSTALL=1 overrides for a short throw-away test (warns).
+# --check-install-dir only runs the strict check and exits (0 ok, 2 temporary).
+tmp_install_guard() { # $1 = the install folder, $2 = strict|warn; returns 0 ok / 1 temporary and not allowed
+  local real
+  real="$(cd "$1" 2>/dev/null && pwd -P)" || real="$1"
+  case "$real" in
+    /tmp|/tmp/*|/var/tmp|/var/tmp/*|/run|/run/*|/dev/shm|/dev/shm/*|/private/tmp|/private/tmp/*|/private/var/tmp|/private/var/tmp/*|/private/var/folders/*) ;;
+    *) return 0 ;;
+  esac
+  if [ "${MOD_ALLOW_TMP_INSTALL:-}" = 1 ]; then
+    echo "install.sh: WARNING: installing from a temporary folder ($real) because MOD_ALLOW_TMP_INSTALL=1. After the next restart this install will NOT come back (the folder is emptied)." >&2
+    return 0
+  fi
+  if [ "${2:-strict}" = warn ]; then
+    echo "install.sh: note: this folder is in a temporary location ($real) and --no-start was given, so nothing runs from it yet. Before you start MOD, move it somewhere permanent (or use --copy-to-permanent): /tmp, /var/tmp and /run are emptied at restart." >&2
+    return 0
+  fi
+  echo "install.sh: this install folder is in a temporary location: $real" >&2
+  echo "install.sh: the computer empties /tmp, /var/tmp and /run when it restarts, and MOD's containers read their config from this folder, so MOD would stop working after the first restart." >&2
+  echo "install.sh: run the installer from a permanent folder. Easiest: re-run with --copy-to-permanent (copies this folder to \${MOD_INSTALL_PERM_DIR:-\$HOME/mod-ce} and continues from there), or copy it yourself: mkdir -p \"\$HOME/mod-ce\" && cp -a \"$real/.\" \"\$HOME/mod-ce/\" && cd \"\$HOME/mod-ce\" && bash scripts/install.sh" >&2
+  echo "install.sh: (for a short throw-away test only: MOD_ALLOW_TMP_INSTALL=1 bash scripts/install.sh ...)" >&2
+  return 1
+}
+copy_to_permanent_and_rerun() { # copy this folder to a permanent one and continue from there
+  local perm="${MOD_INSTALL_PERM_DIR:-${HOME:-}/mod-ce}" a
+  [ -n "${MOD_INSTALL_PERM_DIR:-}${HOME:-}" ] || { echo "install.sh: HOME is not set: set MOD_INSTALL_PERM_DIR=/some/permanent/folder" >&2; exit 2; }
+  if [ -e "$perm" ] && [ -n "$(ls -A "$perm" 2>/dev/null)" ] && [ "$(cd "$perm" && pwd -P)" != "$(cd "$OVERLAY" && pwd -P)" ]; then
+    echo "install.sh: $perm already exists and is not empty: choose another folder (MOD_INSTALL_PERM_DIR=/some/folder) or copy by hand" >&2; exit 2; fi
+  mkdir -p "$perm" && cp -a "$OVERLAY/." "$perm/" || { echo "install.sh: could not copy to $perm" >&2; exit 1; }
+  echo "install.sh: copied this folder to $perm; continuing the install from there"
+  set --; for a in ${ORIG_ARGS[@]+"${ORIG_ARGS[@]}"}; do [ "$a" = --copy-to-permanent ] || set -- "$@" "$a"; done
+  exec bash "$perm/scripts/install.sh" "$@"
+}
+ORIG_ARGS=("$@"); copy_perm=0; check_dir=0
 mode=""; host=""; bind=""; kport=""; yes=0; start=1; pull=1; enable_builder=0; public_url=""
 while [ $# -gt 0 ]; do case "$1" in
   --enable-builder) enable_builder=1 ;;
+  --copy-to-permanent) copy_perm=1 ;; --check-install-dir) check_dir=1 ;;
   --lan) mode=lan ;; --no-lan) mode=local ;; --yes|-y) yes=1 ;; --no-start) start=0 ;; --no-pull) pull=0 ;;
   --host) host="${2:?--host needs a name or IP}"; mode=lan; shift ;;
   --bind) bind="${2:?--bind needs an address}"; shift ;;
   --keycloak-port) kport="${2:?--keycloak-port needs a number}"; shift ;;
   --public-url) public_url="${2:?--public-url needs a URL (e.g. https://mod.example.com)}"; shift ;;
-  -h|--help) sed -n 2,8p "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+  -h|--help) sed -n 2,10p "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
   *) echo "install.sh: unknown option $1 (try --help)" >&2; exit 2 ;; esac; shift; done
+guard_mode=strict; { [ "$start" = 0 ] && [ "$check_dir" = 0 ]; } && guard_mode=warn
+if ! tmp_install_guard "$OVERLAY" "$guard_mode"; then
+  [ "$copy_perm" = 1 ] && copy_to_permanent_and_rerun
+  exit 2
+fi
+[ "$check_dir" = 1 ] && { echo "install.sh: install folder OK: $OVERLAY"; exit 0; }
 [ "$enable_builder" = 1 ] && { add_builder_profile; exit $?; }
 
 detect_ip() { # first non-loopback, non-docker IPv4 of the default route, else ""
@@ -111,7 +161,10 @@ stale_scan() {
   echo "install.sh: WARN: this computer looks like it already had a MOD install that is not running now. Nothing was changed; this is only a heads-up." >&2
   [ -z "$stopped" ] || echo "install.sh: WARN: stopped MOD containers from an earlier install: $stopped" >&2
   [ -z "$found" ] || echo "install.sh: WARN: encrypted storage from an earlier install:$found" >&2
-  echo "install.sh: WARN: your choices. (a) To CONTINUE that install, keep going: this install reuses the storage together with its key at /var/lib/mod/gocryptfs-pass (never delete the key: the data cannot be read without it). (b) For a CLEAN start, move the old pieces ASIDE, never delete them: docker rm the stopped containers named above, and move the storage folders and /var/lib/mod/gocryptfs-pass aside TOGETHER (for example: sudo mv <folder> <folder>.old-\$(date +%F)), then run scripts/install.sh again." >&2
+  # 12-08.FRESH-INSTALL-NODE-DEFS-SEED-DELAY: the `docker rm` step is only named when stopped containers were found.
+  local rm_step=""
+  [ -z "$stopped" ] || rm_step="docker rm the stopped containers named above, and "
+  echo "install.sh: WARN: your choices. (a) To CONTINUE that install, keep going: this install reuses the storage together with its key at /var/lib/mod/gocryptfs-pass (never delete the key: the data cannot be read without it). (b) For a CLEAN start, move the old pieces ASIDE, never delete them: ${rm_step}move the storage folders and /var/lib/mod/gocryptfs-pass aside TOGETHER (for example: sudo mv <folder> <folder>.old-\$(date +%F)), then run scripts/install.sh again." >&2
   return 0
 }
 stale_scan || true
@@ -322,33 +375,50 @@ fi
 #     just skips it and prints the exact commands). Never interactive sudo: only euid 0
 #     or `sudo -n true`; otherwise the one-line command is printed and install CONTINUES
 #     (this never fails an install; the recover-after-reboot unit still fixes a reboot).
-if command -v systemctl >/dev/null 2>&1 && [ -f ./scripts/mod-ce-encstore.service ] && [ -f ./scripts/docker.service.d-90-encstore.conf ]; then
-  # the unit's ExecStart names the checkout root that holds scripts/ (OVERLAY is that
-  # root: install.sh runs from it and checks ./scripts/first-run-sidecar.sh the same way).
-  ce_root="$OVERLAY"
-  enc_install_cmd="sudo install -m 644 $OVERLAY/scripts/mod-ce-encstore.service /etc/systemd/system/ && sudo install -m 644 $OVERLAY/scripts/docker.service.d-90-encstore.conf /etc/systemd/system/docker.service.d/90-encstore.conf && sudo systemctl daemon-reload && sudo systemctl enable mod-ce-encstore.service"
-  enc_unit_tmp="$(mktemp 2>/dev/null || echo /dev/null)"
-  if [ "$enc_unit_tmp" != /dev/null ] && sed "s|/CHANGE_ME/scripts/|$ce_root/scripts/|" ./scripts/mod-ce-encstore.service > "$enc_unit_tmp" 2>/dev/null; then
-    if [ "$(id -u)" = 0 ]; then
-      install -m 644 "$enc_unit_tmp" /etc/systemd/system/mod-ce-encstore.service 2>/dev/null || true
-      mkdir -p /etc/systemd/system/docker.service.d 2>/dev/null || true
-      install -m 644 ./scripts/docker.service.d-90-encstore.conf /etc/systemd/system/docker.service.d/90-encstore.conf 2>/dev/null || true
-      systemctl daemon-reload 2>/dev/null || true
-      systemctl enable mod-ce-encstore.service 2>/dev/null || true
-      echo "install.sh: encrypted-store boot unit installed (mod-ce-encstore.service runs BEFORE Docker, so a reboot restores the key copy before the stores are re-created)."
-    elif sudo -n true >/dev/null 2>&1; then
-      sudo install -m 644 "$enc_unit_tmp" /etc/systemd/system/mod-ce-encstore.service 2>/dev/null || true
-      sudo mkdir -p /etc/systemd/system/docker.service.d 2>/dev/null || true
-      sudo install -m 644 ./scripts/docker.service.d-90-encstore.conf /etc/systemd/system/docker.service.d/90-encstore.conf 2>/dev/null || true
-      sudo systemctl daemon-reload 2>/dev/null || true
-      sudo systemctl enable mod-ce-encstore.service 2>/dev/null || true
-      echo "install.sh: encrypted-store boot unit installed (mod-ce-encstore.service runs BEFORE Docker, so a reboot restores the key copy before the stores are re-created)."
-    else
-      echo "install.sh: the encrypted-store boot unit was NOT installed (this user cannot run sudo without a prompt). To make a reboot bring the encrypted stores back on its own, run exactly:"
-      echo "  $enc_install_cmd"
-    fi
+if command -v systemctl >/dev/null 2>&1 && [ -f ./scripts/mod-ce-encstore.service ] && [ -f ./scripts/docker.service.d-90-encstore.conf ] && [ -f ./scripts/mod-ce-encstore-restore.sh ]; then
+  # 12-09 DURABILITY FIX: the unit calls a FIXED path (/usr/local/sbin/mod-ce-encstore-restore): the
+  # self-contained restore script is COPIED there, so the unit never depends on this checkout. It used to
+  # name the checkout root ($OVERLAY via a sed on /CHANGE_ME/): an install run from a temporary extract that
+  # was later deleted left a unit that failed at boot (exit 127) and, with Requires=, stopped Docker from
+  # starting at all. The docker drop-in now uses Wants= and the script always exits 0.
+  enc_install_cmd="sudo install -m 755 $OVERLAY/scripts/mod-ce-encstore-restore.sh /usr/local/sbin/mod-ce-encstore-restore && sudo install -m 644 $OVERLAY/scripts/mod-ce-encstore.service /etc/systemd/system/ && sudo mkdir -p /etc/systemd/system/docker.service.d && sudo install -m 644 $OVERLAY/scripts/docker.service.d-90-encstore.conf /etc/systemd/system/docker.service.d/90-encstore.conf && sudo systemctl daemon-reload && sudo systemctl enable mod-ce-encstore.service"
+  enc_priv=""
+  if [ "$(id -u)" = 0 ]; then enc_priv="root"; elif sudo -n true >/dev/null 2>&1; then enc_priv="sudo"; fi
+  if [ -n "$enc_priv" ]; then
+    enc_run() { if [ "$enc_priv" = sudo ]; then sudo "$@"; else "$@"; fi; }
+    enc_run install -d -m 755 /usr/local/sbin 2>/dev/null || true
+    enc_run install -m 755 ./scripts/mod-ce-encstore-restore.sh /usr/local/sbin/mod-ce-encstore-restore 2>/dev/null || true
+    enc_run install -m 644 ./scripts/mod-ce-encstore.service /etc/systemd/system/mod-ce-encstore.service 2>/dev/null || true
+    enc_run mkdir -p /etc/systemd/system/docker.service.d 2>/dev/null || true
+    enc_run install -m 644 ./scripts/docker.service.d-90-encstore.conf /etc/systemd/system/docker.service.d/90-encstore.conf 2>/dev/null || true
+    enc_run systemctl daemon-reload 2>/dev/null || true
+    enc_run systemctl enable mod-ce-encstore.service 2>/dev/null || true
+    echo "install.sh: encrypted-store boot unit installed (mod-ce-encstore.service runs BEFORE Docker from the fixed path /usr/local/sbin/mod-ce-encstore-restore, so a reboot restores the key copy before the stores are re-created, and a failed restore can never stop Docker)."
+  else
+    echo "install.sh: the encrypted-store boot unit was NOT installed (this user cannot run sudo without a prompt). To make a reboot bring the encrypted stores back on its own, run exactly:"
+    echo "  $enc_install_cmd"
   fi
-  [ -f "$enc_unit_tmp" ] && rm -f "$enc_unit_tmp"
+fi
+# 5a1. DUR.5 mod-doctor: the boot-time self-check. Copied to the FIXED path /usr/local/sbin/mod-doctor (never the checkout) and run by
+#      mod-doctor.service AFTER docker.service. It repairs the safe failure classes a reboot causes (the encrypted-store key copy,
+#      stores Exited 127, root-owned stack secret dirs) and reports the rest as one journal line each; it always exits 0 and nothing
+#      requires it, so it can never block boot. Needs root or passwordless sudo; otherwise the exact commands are printed.
+if command -v systemctl >/dev/null 2>&1 && [ -f ./scripts/mod-doctor.sh ] && [ -f ./scripts/mod-doctor.service ]; then
+  doc_install_cmd="sudo install -m 755 $OVERLAY/scripts/mod-doctor.sh /usr/local/sbin/mod-doctor && sudo install -m 644 $OVERLAY/scripts/mod-doctor.service /etc/systemd/system/ && sudo systemctl daemon-reload && sudo systemctl enable mod-doctor.service"
+  doc_priv=""
+  if [ "$(id -u)" = 0 ]; then doc_priv="root"; elif sudo -n true >/dev/null 2>&1; then doc_priv="sudo"; fi
+  if [ -n "$doc_priv" ]; then
+    doc_run() { if [ "$doc_priv" = sudo ]; then sudo "$@"; else "$@"; fi; }
+    doc_run install -d -m 755 /usr/local/sbin 2>/dev/null || true
+    doc_run install -m 755 ./scripts/mod-doctor.sh /usr/local/sbin/mod-doctor 2>/dev/null || true
+    doc_run install -m 644 ./scripts/mod-doctor.service /etc/systemd/system/mod-doctor.service 2>/dev/null || true
+    doc_run systemctl daemon-reload 2>/dev/null || true
+    doc_run systemctl enable mod-doctor.service 2>/dev/null || true
+    echo "install.sh: boot self-check installed (mod-doctor.service runs AFTER Docker from /usr/local/sbin/mod-doctor; run 'sudo mod-doctor' any time: it repairs the safe reboot failure classes and reports the rest)."
+  else
+    echo "install.sh: the boot self-check (mod-doctor) was NOT installed (this user cannot run sudo without a prompt). To install it:"
+    echo "  $doc_install_cmd"
+  fi
 fi
 # 5a2. FIX-INSTALL-ENABLE-NODE-BUILDER-DEFAULT: the AppArmor profile the rootless
 #     BuildKit sidecar needs (the node builder). Run it only when it can run
@@ -652,6 +722,23 @@ node_builder_status() {
   fi
 }
 node_builder_status
+# 5b2. 12-08.FRESH-INSTALL-NODE-DEFS-SEED-DELAY: on a brand-new database the API answers /health about a
+#     minute BEFORE its node definitions finish seeding, so a smoke run right after install said
+#     "node definitions not found". `/health?ready=1` is 503 while seeding, 200 when done. Wait here
+#     (bounded, MOD_READY_WAIT_S, default 240 s) ONLY while the API itself says "still seeding" (HTTP 503);
+#     no answer / any other code never blocks, and the exit code never changes.
+ready_wait() {
+  local waited=0 max="${MOD_READY_WAIT_S:-240}" code=""
+  command -v curl >/dev/null 2>&1 || return 0
+  while :; do
+    code="$(curl -s -o /dev/null -m 5 -w '%{http_code}' "http://127.0.0.1:8000/health?ready=1" 2>/dev/null || true)"
+    [ "$code" = 503 ] || return 0
+    [ "$waited" -lt "$max" ] || { echo "install.sh: WARN: the API is still setting up its node definitions after ${max}s; it keeps going in the background (check: curl -s 'http://127.0.0.1:8000/health?ready=1')" >&2; return 0; }
+    [ "$waited" != 0 ] || echo "install.sh: waiting for the API to finish setting up its node definitions (about a minute on a new install) ..."
+    sleep 3; waited=$((waited+3))
+  done
+}
+ready_wait || true
 echo "install.sh: waiting for the one-time Keycloak setup to finish ..."
 # 5c. FIX-INSTALL-KEYCLOAK-ADMIN-INIT-RERUN (Tim item 82): today's loop accepted
 #   the PREVIOUS run's `my_keycloak_admin_init` (still `exited 0` ON DISK) as

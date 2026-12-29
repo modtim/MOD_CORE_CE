@@ -328,7 +328,7 @@ def verify_chain(db, tenant_id: int, batch_size: int = 2000) -> Dict[str, Any]:
 
     A BREAK is a row whose own HMAC does not match its stored fields (tampered
     content). A previous_hash mismatch on an otherwise valid row is a LINK
-    ANOMALY, not a break — the same honest posture as audit.verify_audit_chain:
+    ANOMALY, not a break — the same honest posture as the audit chain check:
     concurrent writers can interleave chain pointers, so pointers are reported,
     never used to cry wolf. Rows with an empty integrity_hash (written before
     the chain key existed) are counted unverifiable. Verification NEVER

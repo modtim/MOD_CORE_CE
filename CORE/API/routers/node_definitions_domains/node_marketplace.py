@@ -14,6 +14,7 @@ from ._shared import *  # noqa: F401,F403  (helpers, models, imports, constants)
 # Gate 2b: data access -> crud/node_marketplace.py, policy -> the service.
 # The handlers below are thin: auth + translate the service's domain errors.
 from services._base import ServiceError
+import services.node_definitions_node_wizard_service as _wizard_service
 from services.node_marketplace_service import node_marketplace_service
 
 #: Domain error `code` -> HTTP status. The service is HTTP-agnostic (raises
@@ -58,7 +59,26 @@ def get_external_build_status(
             detail=exc.message,
         )
 
+@external_router.get("/builds/runs/{workflow_run_id}")
+def get_external_build_run_status(
+    workflow_run_id: int,
+    db: Session = Depends(get_db),
+    user: models.User = Depends(require_node_authoring_key),
+):
+    """Build poll for a node build that runs as a build-task workflow run (the
+    Community Dockerfile route returns `workflow_run_id`, not a task id). Same
+    tenant scoping and 404-for-foreign-runs rule as the wizard's progress poll."""
+    try:
+        return _wizard_service.get_build_run_progress(
+            db, workflow_run_id=workflow_run_id, current_user=user)
+    except ServiceError as exc:
+        raise HTTPException(
+            status_code=_STATUS_FOR_CODE.get(exc.code, status.HTTP_400_BAD_REQUEST),
+            detail=exc.message,
+        )
+
 __all__ = [
+    'get_external_build_run_status',
     'get_external_node_contract',
     'get_external_build_status',
 ]

@@ -97,6 +97,31 @@ def _get_qdrant_client():
         return None
 
 
+_COLLECTION_WARNING_EMITTED = False
+
+
+def _collection_create_failed(context: str, e: Exception) -> bool:
+    """Report a node_definitions_index creation failure, WARNING once.
+
+    On a fresh install Qdrant (DNS / container start) is routinely not up
+    when the first indexing attempt runs, and every retry used to WARNING
+    (23x in the first 5 minutes of a clean-room boot). The first failure is
+    still surfaced at WARNING; repeats are DEBUG -- the feature degrades
+    (search returns nothing) rather than failing, and the first line names
+    the cause.
+    """
+    global _COLLECTION_WARNING_EMITTED
+    suffix = f" ({context})" if context else ""
+    if _COLLECTION_WARNING_EMITTED:
+        logger.debug("could not create %s collection%s: %s",
+                     QDRANT_COLLECTION, suffix, e)
+    else:
+        _COLLECTION_WARNING_EMITTED = True
+        logger.warning("could not create %s collection%s: %s",
+                       QDRANT_COLLECTION, suffix, e)
+    return False
+
+
 def _ensure_collection(client) -> bool:
     """Create the collection on first use. Returns True if usable.
 
@@ -122,9 +147,7 @@ def _ensure_collection(client) -> bool:
             )
             return True
         except Exception as e:  # noqa: BLE001
-            logger.warning("could not create %s (no qdrant_client.models): %s",
-                            QDRANT_COLLECTION, e)
-            return False
+            return _collection_create_failed("no qdrant_client.models", e)
     try:
         client.create_collection(
             collection_name=QDRANT_COLLECTION,
@@ -132,8 +155,7 @@ def _ensure_collection(client) -> bool:
         )
         return True
     except Exception as e:  # noqa: BLE001
-        logger.warning("could not create %s collection: %s", QDRANT_COLLECTION, e)
-        return False
+        return _collection_create_failed("", e)
 
 
 def _node_text(nd) -> str:

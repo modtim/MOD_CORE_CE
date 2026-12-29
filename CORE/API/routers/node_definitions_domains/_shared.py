@@ -3205,6 +3205,23 @@ def _enqueue_container_task(
     went silent. Pass max_attempts=1 explicitly for billing-sensitive
     or expensive one-shots that should never auto-retry.
     """
+    # Community ships no `imagebuilder` image (only build-task / containerizer, run by
+    # the build DAG). Refuse here, once, instead of queueing a task whose image pull
+    # is denied and retried (clean-room REPORT-4 D2). Paid is unchanged.
+    if (image or "").lower().startswith("imagebuilder"):
+        from utils.paid_import import is_ce_edition as _is_ce
+        if _is_ce():
+            raise HTTPException(
+                status_code=409,
+                detail={
+                    "code": "image_builder_not_in_edition",
+                    "message": "This build route needs the ImageBuilder image, which Community "
+                               "Edition does not ship. Build the node with the Node Wizard or "
+                               "POST /v1/node-authoring/nodes (source=dockerfile), which use the "
+                               "node-builder images.",
+                },
+            )
+
     import os
     import uuid
     from models import ApiTaskQueue, ApiTaskStatus

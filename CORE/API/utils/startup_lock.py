@@ -35,6 +35,7 @@ past the window either.
 import logging
 import os
 import socket
+import time
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +144,92 @@ def startup_lock_key(name: str) -> str:
     restart always starts with a fresh, unheld key regardless of the previous
     boot's TTL."""
     return f"{KEY_PREFIX}{_boot_token()}:{name}"
+
+
+# --- seed-group READINESS (12-08.FRESH-INSTALL-NODE-DEFS-SEED-DELAY) -------------------
+# Root cause of "node definitions not found" in the first minute of a fresh install: the seed-group
+# tasks above are single-flighted PER TASK, so different workers win different tasks and the others
+# skip them and finish startup at once. Those workers answer GET /health (a pure liveness probe)
+# while the winners are still writing node definitions (about a minute on a new database).
+# Readiness is therefore a CLUSTER-wide fact kept in Redis next to the per-boot locks (so it is
+# also per boot): every worker declares which seed tasks this build has (`seed_expected`), every
+# winner records a finished task (`seed_done`, success OR failure), and `GET /health?ready=1`
+# is ready only when every expected task is done. Same fail-open posture as the locks: no Redis
+# (tests, a degraded deploy) means "ready"; a winner that dies mid-task can never wedge readiness
+# longer than SEED_READY_MAX_WAIT_S.
+SEED_READY_MAX_WAIT_S = int(os.getenv("MOD_SEED_READY_MAX_WAIT_S", "300"))
+_PROCESS_START = time.time()
+
+
+def _seed_key(part: str) -> str:
+    return f"{KEY_PREFIX}{_boot_token()}:seed_{part}"
+
+
+def _redis_client():
+    import redis as _redis
+    return _redis.Redis.from_url(os.getenv("REDIS_URL", DEFAULT_REDIS_URL))
+
+
+def declare_seed_tasks(names, client=None) -> None:
+    """Every worker calls this once before its startup list runs, with the seed-group task names
+    that list contains (identical in all workers, so SADD is idempotent). The first caller also
+    stamps `seed_started`. Never raises."""
+    names = sorted(n for n in names if n in SEED_GROUP_SINGLE_FLIGHT_TASKS)
+    if not names:
+        return
+    try:
+        c = client if client is not None else _redis_client()
+        c.sadd(_seed_key("expected"), *names)
+        c.expire(_seed_key("expected"), DEFAULT_EX_S)
+        c.set(_seed_key("started"), str(int(time.time())), nx=True, ex=DEFAULT_EX_S)
+    except Exception as e:  # noqa: BLE001 - readiness bookkeeping must never break startup
+        logger.warning("seed readiness: could not declare tasks (%s)", e)
+
+
+def mark_seed_task_done(name, client=None) -> None:
+    """The worker that WON seed task `name` calls this when it finishes (success or failure)."""
+    if name not in SEED_GROUP_SINGLE_FLIGHT_TASKS:
+        return
+    try:
+        c = client if client is not None else _redis_client()
+        c.sadd(_seed_key("done"), name)
+        c.expire(_seed_key("done"), DEFAULT_EX_S)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("seed readiness: could not mark %s done (%s)", name, e)
+
+
+def _text(v):
+    return v.decode() if isinstance(v, (bytes, bytearray)) else str(v)
+
+
+def seed_readiness(now=None, client=None) -> dict:
+    """{'ready': bool, 'phase': 'ready'|'seeding'|'starting'|'unknown'|'seed-timeout'|'timeout', ...}.
+
+    ready=False only while a Redis that ANSWERED says some expected seed task is not finished (or
+    nobody has declared the tasks yet on this boot), and only until SEED_READY_MAX_WAIT_S. Never raises."""
+    now = time.time() if now is None else now
+    try:
+        c = client if client is not None else _redis_client()
+        started = c.get(_seed_key("started"))
+        expected = {_text(x) for x in c.smembers(_seed_key("expected"))}
+        done = {_text(x) for x in c.smembers(_seed_key("done"))}
+    except Exception:  # noqa: BLE001 - fail open
+        return {"ready": True, "phase": "unknown", "detail": "readiness store unavailable"}
+    if started is None or not expected:
+        up = now - _PROCESS_START
+        if up > SEED_READY_MAX_WAIT_S:
+            return {"ready": True, "phase": "timeout", "uptime_s": int(up)}
+        return {"ready": False, "phase": "starting", "uptime_s": int(up)}
+    if expected <= done:
+        return {"ready": True, "phase": "ready"}
+    try:
+        age = int(now - int(_text(started)))
+    except ValueError:
+        age = 0
+    left = len(expected - done)
+    if age > SEED_READY_MAX_WAIT_S:
+        return {"ready": True, "phase": "seed-timeout", "waited_s": age, "tasks_left": left}
+    return {"ready": False, "phase": "seeding", "waited_s": age, "tasks_left": left}
 
 
 def startup_single_flight(name, ex=DEFAULT_EX_S) -> bool:

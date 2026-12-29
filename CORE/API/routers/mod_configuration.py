@@ -195,7 +195,7 @@ def _document(request: Request, db: Session) -> dict:
     base = _configured_base(db) or _request_origin(request)
     doc = {
         "product": "MOD",
-        "version": os.getenv("PRODUCT_VERSION", "1.1.4"),
+        "version": os.getenv("PRODUCT_VERSION", "1.1.5"),
         "api_base": base,
         "llm_base": f"{base}/v1/llm" if base else "",
         "stack_call_base_template": (

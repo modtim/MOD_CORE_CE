@@ -526,3 +526,83 @@ func portStringFor(spec string, svc string, target int) string {
 	}
 	return ""
 }
+
+// A licensed room with egress enforcement moves a service's `ports` onto an
+// `ingress-<name>` forwarder sidecar (the API does it before the worker sees the
+// spec). The host side must land on THAT forwarder's ports entry: before the fix
+// the worker found no entry on the app service, took the "defensive add" branch
+// (a publish on an isolated container, which Docker ignores) and left the
+// forwarder publishing a random ephemeral port, so the API dialled the allocated
+// port and nothing answered (first deploy only).
+const forwarderHostPortSpec = `
+services:
+  web:
+    image: nginx
+  ingress-web:
+    image: ghcr.io/modtim/stack-ingress-forwarder:1.0.0
+    command: ["8080:8080:web:8080"]
+    ports:
+      - "8080/tcp"
+    depends_on:
+      web:
+        condition: service_started
+x-mod:
+  host_ports:
+    - {service: web, target: 8080, host: any, protocol: tcp}
+`
+
+func TestRenderStackHostPorts_ForwarderPublisherGetsTheAllocatedHostPort(t *testing.T) {
+	spec, allocs, err := renderStackHostPorts(forwarderHostPortSpec, "modstack9g0", 20000, 29999, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(allocs) != 1 || allocs[0].Service != "web" || allocs[0].Target != 8080 {
+		t.Fatalf("want one allocation for web:8080, got %+v", allocs)
+	}
+	want := "0.0.0.0:" + itoa(allocs[0].Host) + ":8080/tcp"
+	if got := portStringFor(spec, "ingress-web", 8080); got != want {
+		t.Fatalf("forwarder publish = %q, want %q (the API dials the allocated port)", got, want)
+	}
+	if got := portStringFor(spec, "web", 8080); got != "" {
+		t.Fatalf("the isolated app service must not carry a host publish: %q", got)
+	}
+}
+
+func TestRenderStackHostPorts_ForwarderPublisherIsStableOnRedeploy(t *testing.T) {
+	spec1, allocs1, err := renderStackHostPorts(forwarderHostPortSpec, "modstack9g0", 20000, 29999, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("first render: %v", err)
+	}
+	spec2, allocs2, err := renderStackHostPorts(spec1, "modstack9g0", 20000, 29999, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("second render: %v", err)
+	}
+	if len(allocs2) != 0 {
+		t.Fatalf("redeploy must not re-allocate: %+v", allocs2)
+	}
+	if got, want := portStringFor(spec2, "ingress-web", 8080), "0.0.0.0:"+itoa(allocs1[0].Host)+":8080/tcp"; got != want {
+		t.Fatalf("forwarder publish drifted across a redeploy: %q, want %q", got, want)
+	}
+}
+
+func TestRenderStackHostPorts_NoForwarderKeepsPublishingOnTheService(t *testing.T) {
+	// Unlicensed / observe rooms: no forwarder in the spec, so behaviour is
+	// exactly what it was: the entry on the app service is rewritten in place.
+	plain := `
+services:
+  web:
+    image: nginx
+    ports:
+      - "8080/tcp"
+x-mod:
+  host_ports:
+    - {service: web, target: 8080, host: any, protocol: tcp}
+`
+	spec, allocs, err := renderStackHostPorts(plain, "modstack9g0", 20000, 29999, nil, nil, nil)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if got, want := portStringFor(spec, "web", 8080), "0.0.0.0:"+itoa(allocs[0].Host)+":8080/tcp"; got != want {
+		t.Fatalf("web publish = %q, want %q", got, want)
+	}
+}

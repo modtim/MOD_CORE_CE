@@ -40,7 +40,7 @@
  */
 export const PRODUCT_NAMES = {
   'mod-core': {codename: 'OZ (Orchestration Zone)', label: 'OZ - Orchestration Zone', subtitle: 'The whole system: every zone in one place'},
-  'plane': {codename: 'Dorothy', label: 'Dorothy - Voice', subtitle: 'Talk to MOD, hands free'},
+  'plane': {codename: 'Dorothy', label: 'Dorothy - Chat', subtitle: 'Talk to MOD, hands free'},
   'workflow-builder': {codename: 'Toto', label: 'Toto - Workflows', subtitle: 'Build and run node graphs'},
   'wizards': {codename: 'Wizards', label: 'Wizards - Node Wizard', subtitle: 'Describe it, get a working node'},
   'converter': {codename: 'Woodsman', label: 'Woodsman - Converter', subtitle: 'Convert code and hardware'},
@@ -56,6 +56,8 @@ export const PRODUCT_NAMES = {
   'vector_store': {codename: 'Cyclone', label: 'Cyclone - RAG', subtitle: 'Feed documents to your assistant'},
   'deploy': {codename: 'Silver', label: 'Silver - Deploy', subtitle: 'Ship MOD to a host'},
   'stacks': {codename: 'Emeralds', label: 'Emeralds - Stacks', subtitle: 'Run models on your hardware'},
+  'apps': {codename: 'The House', label: 'The House - Apps', subtitle: "Your app's whole footprint, in one named bundle"},
+  'suites': {codename: 'Patchwork', label: 'Patchwork - Suites', subtitle: "Your app's pieces, stitched into named groups"},
   'workers': {codename: 'Quadlings', label: 'Quadlings - Workers', subtitle: 'Run jobs on your machines'},
   'agents': {codename: 'Scarecrow', label: 'Scarecrow - Agents', subtitle: 'Autonomous helpers on your tasks'},
   'managers': {codename: 'Ozma', label: 'Ozma - Managers', subtitle: 'Manage zones and loans'},
@@ -115,6 +117,7 @@ export const PRODUCT_NAMES = {
   // (Permissions) is PROPOSED, not confirmed. Key = '<page>-tab-<tab>'.
   'settings-tab-integrations': {codename: 'Gearworks', label: 'Gearworks - Integrations', subtitle: 'Connect email, mobile and outside services'},
   'settings-tab-secrets': {codename: 'Gearworks', label: 'Gearworks - Secrets', subtitle: 'Store passwords and tokens safely'},
+  'settings-tab-code-repos': {codename: 'Gearworks', label: 'Gearworks - Code Repos', subtitle: 'Git repositories your pipelines can use'},
   'settings-tab-permission-settings': {codename: 'Gearworks', label: 'Gearworks - Permission Settings', subtitle: 'Set the default sharing rules'},
   'settings-tab-api-keys': {codename: 'Gearworks', label: 'Gearworks - API Keys', subtitle: 'Create keys for programs to use'},
   'settings-tab-ai-configuration': {codename: 'Gearworks', label: 'Gearworks - AI Configuration', subtitle: 'Choose how the AI assistant works'},

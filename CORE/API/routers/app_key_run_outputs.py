@@ -49,6 +49,11 @@ from services.app_key_scope import (
     app_key_row_of_request as _app_key_row_of_request,
     cog_owned_by_key as _cog_owned_by_key,
     output_owned_by_key as _output_owned_by_key,
+    user_key_row_of_request as _user_key_row_of_request,
+    user_key_run_access_enabled as _user_key_run_access_enabled,
+    user_key_scope_allows as _uk_scope_allows,
+    user_key_output_owned as _user_key_output_owned,
+    user_key_cog_owned as _user_key_cog_owned,
 )
 
 logger = logging.getLogger(__name__)
@@ -158,8 +163,15 @@ async def get_content_by_hash_for_app(
         object_path = sp
 
     api_key = _app_key_row_of_request(db, request)
-    if api_key is None or not _output_owned_by_key(
-            db, api_key, current_user.tenant_id, object_path):
+    if api_key is not None:
+        _owned = _output_owned_by_key(db, api_key, current_user.tenant_id, object_path)
+    else:
+        # 12-09 (RTL.7c): a plain USER key reads the outputs of runs it (or its user) started.
+        _uk = _user_key_row_of_request(db, request)
+        _owned = (_uk is not None and _user_key_run_access_enabled(db)
+                  and _uk_scope_allows(_uk, "COG", "view")
+                  and _user_key_output_owned(db, _uk, current_user.tenant_id, object_path))
+    if not _owned:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail="Content not found")
 
@@ -219,20 +231,27 @@ async def download_asset_for_app(
                             detail="File not found")
     api_key = _app_key_row_of_request(db, request)
     if api_key is None:
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail="File not found")
-    # r5-lock-ok: the App row is read once to re-check allowed_folder_ids from the row, same read app_key_scope makes
-    app = (db.query(models.App)
-           .filter(models.App.id == api_key.app_id).first())
-    folders = _as_id_list(getattr(app, "allowed_folder_ids", None)) \
-        if app is not None else []
-    if not _cog_in_allowed_folders(db, cog_id, folders,
-                                   current_user.tenant_id):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail="File not found")
-    if not _cog_owned_by_key(db, api_key, current_user.tenant_id, cog_id):
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
-                            detail="File not found")
+        # 12-09 (RTL.7c): a plain USER key reads the assets that are outputs of runs it (or its
+        # user) started (no App folder list to check: the run ownership is the whole rule).
+        _uk = _user_key_row_of_request(db, request)
+        if not (_uk is not None and _user_key_run_access_enabled(db)
+                and _uk_scope_allows(_uk, "COG", "view")
+                and _user_key_cog_owned(db, _uk, current_user.tenant_id, cog_id)):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                                detail="File not found")
+    else:
+        # r5-lock-ok: the App row is read once to re-check allowed_folder_ids from the row, same read app_key_scope makes
+        app = (db.query(models.App)
+               .filter(models.App.id == api_key.app_id).first())
+        folders = _as_id_list(getattr(app, "allowed_folder_ids", None)) \
+            if app is not None else []
+        if not _cog_in_allowed_folders(db, cog_id, folders,
+                                       current_user.tenant_id):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                                detail="File not found")
+        if not _cog_owned_by_key(db, api_key, current_user.tenant_id, cog_id):
+            raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
+                                detail="File not found")
 
     client = MinioClient(tenant_id=current_user.tenant_id)
     result = download_file(

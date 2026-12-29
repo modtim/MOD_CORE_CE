@@ -30,6 +30,8 @@ import logging
 import os
 import re
 import socket
+import threading
+import time
 from typing import Dict, List, Optional, Tuple
 
 import httpx
@@ -466,6 +468,61 @@ def _target_service_unhealthy(stack: Optional[models.PersistentStack],
     return str(service) in [str(b) for b in bad]
 
 
+# ---------------------------------------------------------------------------
+# BUG.B60 (front-502) — mesh-dial upstream marker + MagicDNS resolver default
+# ---------------------------------------------------------------------------
+
+# Tailscale MagicDNS resolver address, built from an INT on purpose: the
+# open-core build's scrub rewrites every dotted 100.64/10 literal (the CGNAT
+# rule in open-core/manifest.yaml) into 203.0.113.x at extraction time, so a
+# dotted default would ship BROKEN in the CE tree. Int form is scrub-inert
+# and semantically identical — the same trick _BLOCKED_NETS uses for the
+# RFC1918 networks above. Per-install override: MOD_MAGICDNS_RESOLVER env
+# (compose passes it through on api/api-background; the stack-ingress caddy
+# entrypoint already uses the same knob name, caddy-entrypoint.sh:238).
+_MAGICDNS_RESOLVER_DEFAULT = str(ipaddress.IPv4Address(0x64646464))  # 203.0.113.100
+
+# Re-resolve / fail-fast knobs — the SAME defaults as the stack-ingress caddy
+# bridge (caddy-entrypoint.sh:240-243), so a mesh site behaves identically on
+# both edges: re-resolve every 10s, fail the dial in 5s, bound the try in 15s.
+_MESH_DIAL_REFRESH = "10s"
+_MESH_DIAL_TIMEOUT = "5s"
+_MESH_DIAL_TRY_DURATION = "15s"
+
+
+class _MeshUpstream(str):
+    """A resolved upstream whose host is an ADVERTISED tailnet MagicDNS name.
+
+    str-compatible BY DESIGN — `resolve_upstream` has TWO consumers and the
+    marker must not disturb either:
+      * the API's httpx dial (`stack_call_shared._upstream_base`) sees a plain
+        string: equality, `base_url=`, JSONB audit payloads all behave
+        identically (a str subclass serialises as its string value);
+      * every golden render test that passes a literal string keeps the legacy
+        static render BYTE-IDENTICAL — only this marker switches the render.
+
+    BUG.B60 (front-502, owner route H 12-18): caddy-front sits on the docker
+    bridge and CANNOT resolve tailnet names through docker DNS, so the old
+    static `reverse_proxy http://t<tid>-<id>-<svc>:<port>` target 502s
+    ("no such host"). `_proxy_directive` renders the marker as the PROVEN mesh
+    bridge (caddy-entrypoint.sh:292-301, mod-connect-service-mesh §4.3): a
+    `dynamic a` upstream that re-resolves the name through the tailnet MagicDNS
+    resolver every refresh — "re-resolved rather than pinned" (the
+    stack-public-ingress spec), so a migrated stack's new address is picked up
+    with no proxy edit. Whether the resolver is REACHABLE from the bridge
+    container is the manager's host-mode overlay route (owner decision 12-18,
+    route H); without it the name simply does not resolve and requests get a
+    bounded 502 — never a hang, never a config rejection."""
+
+    __slots__ = ("name", "port")
+
+    def __new__(cls, name: str, port: int):
+        self = super().__new__(cls, f"http://{name}:{port}")
+        self.name = name
+        self.port = port
+        return self
+
+
 def _resolve_service_upstream(stack: Optional[models.PersistentStack],
                               service: Optional[str],
                               port: Optional[int]) -> Optional[str]:
@@ -514,7 +571,15 @@ def _resolve_service_upstream(stack: Optional[models.PersistentStack],
         return f"http://{_worker_host(stack)}:{host_port}"
     name = _magicdns_name(stack, service)
     if name:
-        return f"http://{name}:{port}"
+        # BUG.B60 (front-502): the marker IS the same string
+        # ``http://<name>:<port>`` — the httpx consumer
+        # (stack_call_shared._upstream_base) and every equality-based audit
+        # compare it identically — but ``_proxy_directive`` switches the
+        # caddy-front render to the re-resolving ``dynamic a`` bridge: a
+        # static target dials through docker DNS, and caddy-front (docker
+        # bridge) cannot resolve tailnet names AT ALL (the live 502:
+        # "lookup t2-49-app on 127.0.0.11:53: no such host").
+        return _MeshUpstream(name, port)
     return None  # nothing published and nothing advertised ⇒ 503 block
 
 
@@ -644,7 +709,35 @@ def _proxy_directive(up: str, indent: str) -> str:
     """The ``reverse_proxy`` for one route, with the two header_up lines.
 
     ``indent`` is the directive level (\\t\\t at the route-block level,
-    \\t\\t\\t inside a ``handle`` matcher)."""
+    \\t\\t\\t inside a ``handle`` matcher).
+
+    BUG.B60 (front-502): a ``_MeshUpstream`` (the advertised-MagicDNS
+    fallback) renders as the PROVEN mesh bridge instead of a static target —
+    the exact shape of the stack-ingress entrypoint (caddy-entrypoint.sh:292-301,
+    mod-connect-service-mesh §4.3), validated on the front image itself
+    (caddy v2.11.9, ``caddy validate`` clean): ``dynamic a`` re-resolves the
+    name through the tailnet MagicDNS resolver every refresh, so a migrated
+    stack needs NO proxy edit ("re-resolved rather than pinned", the
+    stack-public-ingress spec). The refresh/dial/try defaults MATCH the
+    entrypoint's (10s/5s/15s) so a mesh site behaves identically on both
+    edges. A plain string keeps the legacy static render byte-identically
+    (the golden rule — every existing render test passes literals)."""
+    if isinstance(up, _MeshUpstream):
+        resolver = (os.getenv("MOD_MAGICDNS_RESOLVER") or "").strip()
+        if not resolver:
+            resolver = _MAGICDNS_RESOLVER_DEFAULT
+        return (f"{indent}reverse_proxy {{\n"
+                f"{indent}\tdynamic a {{\n"
+                f"{indent}\t\tname {up.name}\n"
+                f"{indent}\t\tport {up.port}\n"
+                f"{indent}\t\tresolvers {resolver}\n"
+                f"{indent}\t\trefresh {_MESH_DIAL_REFRESH}\n"
+                f"{indent}\t\tdial_timeout {_MESH_DIAL_TIMEOUT}\n"
+                f"{indent}\t}}\n"
+                f"{indent}\tlb_try_duration {_MESH_DIAL_TRY_DURATION}\n"
+                f"{indent}\theader_up Host {{host}}\n"
+                f"{indent}\theader_up X-Forwarded-Proto https\n"
+                f"{indent}}}\n")
     return (f"{indent}reverse_proxy {up} {{\n"
             f"{indent}\theader_up Host {{host}}\n"
             f"{indent}\theader_up X-Forwarded-Proto https\n"
@@ -1181,6 +1274,41 @@ def app_forward_auth_config(app: models.App) -> Optional[dict]:
 _last_applied_upstreams: Optional[Dict[int, Optional[str]]] = None
 RETARGET_SWEEP_SECONDS = 60
 
+# 12-08.EDGE-SETTING-CHANGE-NOT-APPLIED-AUTOMATICALLY: the sweep only compared
+# UPSTREAMS, so a changed edge setting waited for the
+# hourly full reconcile (dev proof 12-08: not applied within 100 s). The inputs
+# of the rendered Caddyfile that come from SETTINGS are fingerprinted here, the
+# fingerprint of the last SUCCESSFUL push is remembered, and the sweep treats a
+# different fingerprint as drift exactly like a moved upstream.
+_last_applied_edge_fp: Optional[str] = None
+
+
+def _edge_fp_from(plain_http: bool, efp_cfg) -> str:
+    import json
+    return json.dumps({"plain_http": bool(plain_http), "efp": efp_cfg},
+                      sort_keys=True, default=str)
+
+
+def _current_edge_fp(db) -> str:
+    """Fingerprint of the settings that feed the rendered app sites, read on
+    the caller's session (same reads reconcile() does)."""
+    plain_http = edge_plain_http(db=db)
+    efp_cfg = None
+    return _edge_fp_from(plain_http, efp_cfg)
+
+
+def sweep_needs_reconcile(prev_upstreams, current_upstreams, prev_edge_fp, current_edge_fp) -> str:
+    """Why the retarget sweep must run a full reconcile, or '' when it need not.
+    Nothing applied yet by this process -> reconcile; a moved upstream -> 'upstreams';
+    a changed settings fingerprint -> 'edge settings'."""
+    if prev_upstreams is None or prev_edge_fp is None:
+        return "first run"
+    if current_upstreams != prev_upstreams:
+        return "upstreams"
+    if current_edge_fp != prev_edge_fp:
+        return "edge settings"
+    return ""
+
 
 def _note_applied_upstreams(db, upstreams: Dict[int, Optional[str]]) -> None:
     """Record what was just pushed and audit every route whose upstream moved
@@ -1208,6 +1336,39 @@ def _note_applied_upstreams(db, upstreams: Dict[int, Optional[str]]) -> None:
             pass
 
 
+def front_missing_hostnames(hostnames, uds: Optional[str] = None) -> Optional[List[str]]:
+    """Which of ``hostnames`` the RUNNING caddy-front does not serve right now.
+
+    12-09.APP-ROUTES-LOST-ON-FRONT-RESTART: app routes are pushed to the front's
+    admin API and live only in the running front's memory, so a front restart
+    (a reboot, a recreate, a crash) boots with the BASE Caddyfile and every app
+    address answers 502 until the next hourly reconcile. The retarget sweep only
+    compared DB-derived upstreams with what THIS process last pushed, so a lost
+    front was invisible to it. This reads the front's live config
+    (``GET /config/`` over the admin socket) and returns the hostnames that do
+    not appear as an exact JSON string in it.
+
+    Returns ``None`` when the front cannot be asked (socket missing, transport
+    error, HTTP error): "unknown" is NOT drift, so a front that is down or a CE
+    install without an edge never triggers a reconcile loop. Returns ``[]`` when
+    everything expected is served. Never raises; DB-free."""
+    wanted = [h for h in (hostnames or []) if h]
+    if not wanted:
+        return []
+    sock = uds or admin_socket()
+    try:
+        transport = httpx.HTTPTransport(uds=sock)
+        with httpx.Client(timeout=ADMIN_TIMEOUT_SECONDS, transport=transport) as client:
+            r = client.get(f"http://{CADDY_ADMIN_HOST_HEADER}/config/",
+                           headers={"Host": CADDY_ADMIN_HOST_HEADER})
+    except Exception:  # noqa: BLE001 — unknown, never an error
+        return None
+    if r.status_code >= 400:
+        return None
+    text = r.text.lower()
+    return [h for h in wanted if f'"{h.lower()}"' not in text]
+
+
 def retarget_sweep(db) -> dict:
     """Cheap drift check: re-resolve every upstream from the DB and run a full
     reconcile only when it differs from the last successfully pushed map (or
@@ -1218,11 +1379,24 @@ def retarget_sweep(db) -> dict:
             return {"checked": False, "skipped": "disabled"}
         rows = _active_apps_with_targets(db)
         current = {i: u for (i, _h, u, _f) in rows}
+        current_fp = _current_edge_fp(db)
         db.commit()
-        if _last_applied_upstreams is not None and current == _last_applied_upstreams:
+        why = sweep_needs_reconcile(_last_applied_upstreams, current,
+                                    _last_applied_edge_fp, current_fp)
+        if not why:
+            # Nothing moved in the DB, but the front itself may have restarted and
+            # forgotten every route (12-09): ask it what it serves right now.
+            lost = front_missing_hostnames([h for (_i, h, _u, _f) in rows])
+            if lost:
+                logger.warning("app-route sweep: the front no longer serves %d "
+                               "app host(s) -> reconcile", len(lost))
+                why = "front lost routes"
+        if not why:
             return {"checked": True, "drift": False}
+        if why == "edge settings":
+            logger.info("app-route sweep: edge settings changed -> reconcile")
         res = reconcile(db)
-        return {"checked": True, "drift": True, **res}
+        return {"checked": True, "drift": True, "why": why, **res}
     except Exception as e:  # noqa: BLE001
         logger.warning("app-route retarget sweep failed: %s", e)
         try:
@@ -1254,6 +1428,7 @@ def reconcile(db) -> dict:
     # PLAIN-HTTP-APP-SITE: snapshot the opt-in switch on the same session
     # before the transaction closes (same pattern as the fa configs).
     plain_http = edge_plain_http(db=db)
+    _efp_cfg = None  # defined for CE too (the paid block below is stripped there)
     db.commit()  # end the load transaction before the admin call
 
     views = [_AppView(i, h, None) for (i, h, _u, _f) in rows]
@@ -1287,6 +1462,8 @@ def reconcile(db) -> dict:
         applied = True
         apply_config(full)
         _note_applied_upstreams(db, upstreams)
+        global _last_applied_edge_fp
+        _last_applied_edge_fp = _edge_fp_from(plain_http, _efp_cfg)
     except HTTPException as e:
         # A rejected config keeps the running one live — log, don't crash the
         # loop. The next pass retries.
@@ -1328,30 +1505,24 @@ def start_reconcile_job() -> None:
                      "app-route reconcile job not registered here")
         return
 
-    def _tick() -> None:
-        from database import SessionLocal
-        db = SessionLocal()
-        try:
-            res = reconcile(db)
-            _sweep_external_targets(db)
-            logger.info("app-route reconcile: %s", res)
-        except Exception as e:  # noqa: BLE001
-            logger.exception("app-route reconcile tick failed: %s", e)
-        finally:
-            db.close()
-
-    def _retarget_tick() -> None:
-        from database import SessionLocal
-        db = SessionLocal()
-        try:
-            retarget_sweep(db)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("app-route retarget tick failed: %s", e)
-        finally:
-            db.close()
+    global _sweep_job_registered_here
+    if not edge_mount_present():
+        # 12-10 (batch 4 room finding): the scheduler leader election is Redis-wide,
+        # so with the API split the leader can be the BACKGROUND container, which by
+        # design has NO /run/caddy-admin mount (the unauthenticated admin socket is
+        # shared with the web API and the front ONLY). Registered here, both jobs
+        # would fail closed ("base Caddyfile missing") every tick and the settings /
+        # lost-route sweep would never run. A process that does have the mount runs
+        # them instead (start_edge_sweep_thread, below).
+        _sweep_job_registered_here = False
+        logger.info("app-route jobs not registered on this scheduler leader: no %s "
+                    "mount here; a web API process with the mount runs the sweep",
+                    os.path.dirname(admin_socket()))
+        return
+    _sweep_job_registered_here = True
 
     _scheduler.add_job(
-        _retarget_tick,
+        _retarget_job,
         IntervalTrigger(seconds=RETARGET_SWEEP_SECONDS),
         id="app_route_retarget_sweep",
         name="App route retarget sweep (APP-ROUTE-RETARGET-113)",
@@ -1360,12 +1531,154 @@ def start_reconcile_job() -> None:
         coalesce=True,
     )
     _scheduler.add_job(
-        _tick,
+        _hourly_job,
         IntervalTrigger(hours=1),
         id="app_route_reconcile",
         name="App hostname route reconcile (GX.A2)",
         replace_existing=True,
     )
+
+
+# --- who runs the sweep -------------------------------------------------------
+# The retarget sweep (60 s) and the hourly reconcile need the caddy-front admin
+# socket mount, which only the web API container has. Both ticks claim a short
+# Redis lease before running so exactly one process in the platform runs them at
+# a time, whether that is the APScheduler leader (single container) or a plain
+# daemon thread in an API process (split topology).
+APP_ROUTE_SWEEP_LEADER_KEY = "mod:app_route_sweep:leader"
+APP_ROUTE_SWEEP_LEADER_TTL_S = 3 * RETARGET_SWEEP_SECONDS
+_sweep_job_registered_here = False
+_sweep_thread: Optional[threading.Thread] = None
+
+
+def edge_mount_present(uds: Optional[str] = None) -> bool:
+    """True when this process can reach the front's admin mount (its directory
+    exists). The background API role has no such directory."""
+    try:
+        return os.path.isdir(os.path.dirname(uds or admin_socket()))
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _process_ident() -> str:
+    return f"{socket.gethostname()}:{os.getpid()}"
+
+
+def claim_sweep_lease(r, ident: Optional[str] = None,
+                      ttl: int = APP_ROUTE_SWEEP_LEADER_TTL_S) -> Optional[bool]:
+    """Acquire or renew the app-route sweep lease on a Redis-like client.
+
+    True: this process holds it. False: another live process holds it.
+    None: Redis could not be asked (the caller decides: the APScheduler tick
+    runs anyway, as before; the daemon thread does not)."""
+    ident = ident or _process_ident()
+    try:
+        if r.set(APP_ROUTE_SWEEP_LEADER_KEY, ident, nx=True, ex=ttl):
+            return True
+        cur = r.get(APP_ROUTE_SWEEP_LEADER_KEY)
+        if isinstance(cur, (bytes, bytearray)):
+            cur = cur.decode("utf-8", "replace")
+        if cur == ident:
+            r.expire(APP_ROUTE_SWEEP_LEADER_KEY, ttl)
+            return True
+        return False
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _redis_client():
+    import redis
+    return redis.from_url(os.getenv("REDIS_URL", "redis://redis:6379/0"))
+
+
+def _hourly_tick(lease=None) -> None:
+    from database import SessionLocal
+    if lease is not None and lease() is False:
+        return
+    db = SessionLocal()
+    try:
+        res = reconcile(db)
+        _sweep_external_targets(db)
+        logger.info("app-route reconcile: %s", res)
+    except Exception as e:  # noqa: BLE001
+        logger.exception("app-route reconcile tick failed: %s", e)
+    finally:
+        db.close()
+
+
+def _retarget_tick(lease=None) -> None:
+    from database import SessionLocal
+    if lease is not None and lease() is False:
+        return
+    db = SessionLocal()
+    try:
+        retarget_sweep(db)
+    except Exception as e:  # noqa: BLE001
+        logger.warning("app-route retarget tick failed: %s", e)
+    finally:
+        db.close()
+
+
+def _lease_from_redis():
+    """A zero-arg callable answering claim_sweep_lease against the platform Redis."""
+    def _lease():
+        try:
+            return claim_sweep_lease(_redis_client())
+        except Exception:  # noqa: BLE001
+            return None
+    return _lease
+
+
+def _retarget_job() -> None:
+    """APScheduler entry: the 60 s sweep, under the shared lease."""
+    _retarget_tick(_lease_from_redis())
+
+
+def _hourly_job() -> None:
+    """APScheduler entry: the hourly full reconcile, under the shared lease."""
+    _hourly_tick(_lease_from_redis())
+
+
+def edge_sweep_loop(stop: "threading.Event", lease, interval: float = float(RETARGET_SWEEP_SECONDS),
+                    hourly_s: float = 3600.0, retarget=None, full=None,
+                    clock=time.monotonic) -> None:
+    """The daemon-thread form of the two jobs, for a process that has the front's
+    admin mount but is not the APScheduler leader. Runs only while it holds the
+    lease (``lease()`` is True; None = Redis unreachable = do nothing): a retarget
+    sweep every ``interval`` s and a full reconcile every ``hourly_s`` s."""
+    retarget = retarget or _retarget_tick
+    full = full or _hourly_tick
+    last_full = clock()
+    while not stop.is_set():
+        try:
+            if lease() is True:
+                now = clock()
+                if now - last_full >= hourly_s:
+                    last_full = now
+                    full()
+                else:
+                    retarget()
+        except Exception as e:  # noqa: BLE001
+            logger.warning("app-route edge sweep loop error: %s", e)
+        stop.wait(interval)
+
+
+def start_edge_sweep_thread() -> bool:
+    """Start the sweep thread in THIS process when (a) the APScheduler jobs were not
+    registered here and (b) this process has the front's admin mount. Called from
+    startup right after start_reconcile_job(). Idempotent."""
+    global _sweep_thread
+    if _sweep_job_registered_here or not edge_mount_present():
+        return False
+    if _sweep_thread is not None and _sweep_thread.is_alive():
+        return False
+    t = threading.Thread(target=edge_sweep_loop,
+                         args=(threading.Event(), _lease_from_redis()),
+                         daemon=True, name="app-route-edge-sweep")
+    t.start()
+    _sweep_thread = t
+    logger.info("app-route edge sweep thread started (lease %s)", APP_ROUTE_SWEEP_LEADER_KEY)
+    return True
 
 
 def trigger_reconcile_async() -> None:

@@ -2,7 +2,7 @@
 
 Everything behind the three-step start on the front page (usually 10-20 minutes on a first run, longer on a slow connection): what to check first, the full install, choosing images and resetting Keycloak. [Back to the README](../README.md).
 
-This guide is current for MOD Core CE 1.1.4 (released 2026-12-07).
+This guide is current for MOD Core CE 1.1.5 (cut 2026-12-29).
 
 ## Prerequisites
 
@@ -220,6 +220,10 @@ docker compose pull              # fetch the CE images + upstream images
 grep -q '^COMPOSE_PROFILES=' .env || printf 'COMPOSE_PROFILES=builder\n' >> .env   # node builder on by default (install.sh does the same)
 sudo bash scripts/install-buildkit-apparmor.sh   # node builder: AppArmor profile (safe to repeat; a no-op on hosts without AppArmor)
 sudo bash scripts/first-run-sidecar.sh   # encrypted stores: creates the host cipher dirs + the 0600 passphrase file; skipping this makes Docker create an empty directory where the passphrase file must be
+# Operator step (required): back up /var/lib/mod/gocryptfs-pass NOW, off-box
+# and separately access-controlled. It is NOT in any backup set, and the
+# versitygw ciphertext cannot be read without the original file — losing it
+# loses the object store. Never delete or regenerate it while ciphertext data exists.
 docker compose up -d
 ```
 
@@ -373,8 +377,9 @@ node build needs `build-task` + `containerizer` plus the `base-*` base image the
 generated Dockerfile builds `FROM`. Those are published under the same
 `CE_IMAGE_REGISTRY` namespace but are **not** compose services, so `docker
 compose pull` never fetches them — the free node pack images are **pulled** from
-the same namespace: `docker pull ghcr.io/modtim/build-task:latest` and
-`docker pull ghcr.io/modtim/containerizer:latest`, then whatever `base-*` image
+the same namespace, under the same tag as the rest of your install (the `CE_IMAGE_TAG`
+value in your compose file or `.env`): `docker pull ghcr.io/modtim/build-task:<tag>` and
+`docker pull ghcr.io/modtim/containerizer:<tag>`, then whatever `base-*` image
 the generated Dockerfile builds `FROM`. The `dev-build` override covers the nine
 compose services only, not the node pack. You can still `docker build` a node
 image one at a time under the ref the worker asks for, and the worker then uses

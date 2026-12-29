@@ -383,6 +383,71 @@ func parseHostPortsYAML(spec string) ([]hostPortEntry, error) {
 	return out, nil
 }
 
+// ingressForwarderPrefix is the platform forwarder sidecar's service-name
+// prefix (stack_egress_enforcement._INGRESS_PREFIX on the API side).
+const ingressForwarderPrefix = "ingress-"
+
+// portsHasEntry reports whether a `ports:` sequence lists an entry for the
+// (target, protocol) pair, in short or long form, with or without a host side.
+func portsHasEntry(portsNode *yaml.Node, target int, protocol string) bool {
+	if portsNode == nil || portsNode.Kind != yaml.SequenceNode {
+		return false
+	}
+	for _, node := range portsNode.Content {
+		switch node.Kind {
+		case yaml.ScalarNode:
+			eTarget, eProto, _, ok := scalarPortFields(strings.TrimSpace(node.Value))
+			if ok && eTarget == target && eProto == protocol {
+				return true
+			}
+		case yaml.MappingNode:
+			tNode := mapGet(node, "target")
+			if tNode == nil {
+				continue
+			}
+			if t, _ := strconv.Atoi(strings.TrimSpace(tNode.Value)); t != target {
+				continue
+			}
+			p := "tcp"
+			if pNode := mapGet(node, "protocol"); pNode != nil {
+				p = strings.ToLower(strings.TrimSpace(pNode.Value))
+			}
+			if p == protocol {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// forwarderPublisher returns the service whose `ports` entry carries the
+// publish for `service`:`target`/`protocol`. That is the service itself, unless
+// it has no such entry and a platform ingress forwarder (`ingress-<service>`,
+// or `ingress-<service>-N` when the name was taken) holds it, which is how the
+// API renders a licensed room with egress enforcement on. Stacks without a
+// forwarder (unlicensed, observe posture) resolve to the service unchanged.
+func forwarderPublisher(services *yaml.Node, service string, target int, protocol string) string {
+	if svc := mapGet(services, service); svc != nil && svc.Kind == yaml.MappingNode &&
+		portsHasEntry(mapGet(svc, "ports"), target, protocol) {
+		return service
+	}
+	base := ingressForwarderPrefix + service
+	for i := 0; i+1 < len(services.Content); i += 2 {
+		name := services.Content[i].Value
+		if name != base && !strings.HasPrefix(name, base+"-") {
+			continue
+		}
+		fwd := services.Content[i+1]
+		if fwd.Kind != yaml.MappingNode {
+			continue
+		}
+		if portsHasEntry(mapGet(fwd, "ports"), target, protocol) {
+			return name
+		}
+	}
+	return service
+}
+
 // rewritePortsEntry rewrites one service's ports entry so (target, protocol)
 // publishes on host. Returns (changed, found):
 //
@@ -763,6 +828,14 @@ func renderStackHostPorts(spec, project string, lo, hi int,
 		// side. A carrier that already lists the container port gets that
 		// entry rewritten in place — never a second, duplicate publish.
 		if services != nil && services.Kind == yaml.MappingNode {
+			// Under egress enforcement the API has already moved the service's
+			// `ports` onto its `ingress-<service>` forwarder sidecar (the app
+			// itself sits on an isolated net where Docker ignores a publish).
+			// The host side then belongs on THAT entry; rewriting nothing on the
+			// app service and "defensively" adding a publish there left the
+			// forwarder on a random ephemeral port while the API dialled the
+			// allocated one (a first deploy answered 502).
+			publisher = forwarderPublisher(services, publisher, e.Target, e.Protocol)
 			if svc := mapGet(services, publisher); svc != nil && svc.Kind == yaml.MappingNode {
 				ports := mapGet(svc, "ports")
 				full := publishForm(e, host)

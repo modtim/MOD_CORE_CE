@@ -352,6 +352,7 @@ func loadEnv(cfg *Config) {
 	if v := os.Getenv("MOD_TOKEN_SERVER_BIND"); v != "" {
 		cfg.TokenServerBind = v
 	}
+
 }
 
 func parseBool(v string) bool {

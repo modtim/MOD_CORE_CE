@@ -44,6 +44,9 @@ class DispatchResult:
     mode: str            # "image" | "git" | "dockerfile" | "script"
     image_name: str
     repo_docs_extract_id: Optional[int] = None
+    # 12-10.WIZARD-SCRIPT-OUTPUT-TYPE-DEFAULT: set only when the submitter declared no output_type and the
+    # script's own writes decided it; the endpoint copies it onto the BuildSpec so the strict gate agrees.
+    inferred_output_type: Optional[str] = None
 
 
 def _slug(text: str) -> str:
@@ -81,6 +84,7 @@ def dispatch_extraction(
     node_name = (request.get("node_name") or "").strip()
     input_type = request.get("input_type") or "image"
     output_type = request.get("output_type") or "image"
+    output_type_declared = bool(request.get("output_type"))
     container_env = request.get("container_env")
     wrap_base_image = (request.get("wrap_base_image") or "").strip() or None
     source_repo_url = (request.get("source_repo_url") or "").strip() or None
@@ -167,7 +171,12 @@ def dispatch_extraction(
 
     # ---- Script mode -----------------------------------------------
     if inline_source_body:
-        from .extractors.script import extract_script_plan
+        from .extractors.script import extract_script_plan, infer_script_output_type
+        inferred_output_type = None
+        if not output_type_declared:
+            inferred_output_type = infer_script_output_type(inline_source_body)
+            if inferred_output_type:
+                output_type = inferred_output_type
         plan = extract_script_plan(
             script_body=inline_source_body,
             node_name=node_name,
@@ -177,9 +186,12 @@ def dispatch_extraction(
             container_env=container_env,
             system_packages=request.get("system_packages"),
         )
+        if inferred_output_type and "output_type" not in plan.weak_fields:
+            plan.weak_fields.append("output_type")  # inferred, not declared: repair/UI may look here first
         return DispatchResult(
             plan=plan, mode="script",
             image_name=derived_image_name,
+            inferred_output_type=inferred_output_type,
         )
 
     # ---- Image mode ------------------------------------------------

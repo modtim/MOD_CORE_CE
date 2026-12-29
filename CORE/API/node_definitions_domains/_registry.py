@@ -104,7 +104,8 @@ DOMAIN_REGISTRARS: tuple[tuple[str, str], ...] = (
 # Paid-optional domain modules (GT.D4b posture)
 # ---------------------------------------------------------------------------
 # open-core/manifest.yaml denies these domain modules from the CE carve
-# (he_seal.py, manifest:1975), but they stay listed in DOMAIN_REGISTRARS so
+# (he_seal.py, manifest:1975; qr_barcode.py, manifest:3039 — owner pull-out),
+# but they stay listed in DOMAIN_REGISTRARS so
 # the paid tree keeps seeding them and the CE node-seed keeplist stays
 # honest. In a CE image the module is simply absent: register_all_domain_nodes
 # resolves it through utils.paid_import.optional_paid and skips it, and the
@@ -112,7 +113,9 @@ DOMAIN_REGISTRARS: tuple[tuple[str, str], ...] = (
 # legitimately absent in this edition" instead of an orphan registration.
 # Strictness is unchanged for every other module: a name NOT listed here with
 # no file on disk is still an orphan, and a present module still registers.
-PAID_OPTIONAL_DOMAIN_MODULES: frozenset[str] = frozenset({"he_seal", "stack_lifecycle"})
+PAID_OPTIONAL_DOMAIN_MODULES: frozenset[str] = frozenset(
+    {"he_seal", "stack_lifecycle", "qr_barcode"}
+)
 
 # ---------------------------------------------------------------------------
 # Public API

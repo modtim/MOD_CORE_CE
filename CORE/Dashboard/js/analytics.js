@@ -19,6 +19,7 @@ import { initializePlatformBackupsPanel } from './platform-backups.js';
 import { dataLabelChip } from './data-label-chip.js';
 import { renderBurstAccountsSection } from './burst-accounts.js';
 import { initializeAppsPage } from './apps.js';
+import { initializeSuitesPage } from './suites.js';
 import { setActiveTab } from './tab-state.js';
 
 let currentUser = null;
@@ -42,6 +43,8 @@ let _wizardQueueModule = null;
 // 0b.2 redo (R37.4 part 2) — Apps panel loads once per page navigation
 // (same load-once discipline as security-hub.js / marketplace.js).
 let _appsPanelLoaded = false;
+// 12-17.APP-SUITES P3 — Suites panel: same load-once discipline as Apps.
+let _suitesPanelLoaded = false;
 
 // Use backend API proxy instead of direct API calls to avoid CORS issues
 
@@ -52,6 +55,8 @@ export async function initializeAnalyticsPage(initialTab = null) {
     // 0b.2 redo (R37.4 part 2) — navigateToPage re-mounts this page's markup
     // (innerHTML wipe), so the Apps panel is empty again; allow one reload.
     _appsPanelLoaded = false;
+    // 12-17.APP-SUITES P3 — same for the Suites panel.
+    _suitesPanelLoaded = false;
 
     // Check user role first
     await checkUserRole();
@@ -107,7 +112,7 @@ export async function initializeAnalyticsPage(initialTab = null) {
 
     const wanted = resolvedTab;
 
-    if (wanted && ['system', 'capture', 'settings', 'workers', 'burst-accounts', 'managers', 'topology', 'email', 'stacks', 'apps', 'model-cache', 'change-gate'].includes(wanted)) {
+    if (wanted && ['system', 'capture', 'settings', 'workers', 'burst-accounts', 'managers', 'topology', 'email', 'stacks', 'apps', 'suites', 'model-cache', 'change-gate'].includes(wanted)) {
         // Platform-admin-only sub-tabs. Deep-linking one as a non-admin
         // falls back to System Health rather than opening a tab whose
         // endpoints will 403 — the reason tenant users were hitting the
@@ -131,10 +136,12 @@ export async function initializeAnalyticsPage(initialTab = null) {
             || (_ceEditionAn && (wanted === 'topology' || wanted === 'managers'))) {
             console.log(`User without ${wanted} access, switching to system tab`);
             switchToTab('system');
-        } else if (wanted === 'apps' && !isSuperAdmin) {
+        } else if ((wanted === 'apps' || wanted === 'suites') && !isSuperAdmin) {
             // 0b.2 redo (R37.4 part 2) — Apps keeps the exact gate the old
             // apps-nav-link used in ui.js (tenant root only, parent_user_id IS
             // NULL), so a non-root deep link falls back to System Health.
+            // 12-17.APP-SUITES P3 (owner Tim 12-18) — Suites sits right of
+            // Apps on the System page and gets the same tenant-root gate.
             console.log('User without apps access, switching to system tab');
             switchToTab('system');
         } else if (tenantAdminOnly.includes(wanted) && !(currentUser?.is_platform_admin || isSuperAdmin)) {
@@ -261,6 +268,24 @@ function switchToTab(tabName, settingsChild = null) {
                     return initializeAppsPage();
                 })
                 .catch(() => { /* js/apps.js already fails soft in-page */ });
+        }
+    } else if (panelId === 'main-panel-suites') {
+        // 12-17.APP-SUITES P3 (owner Tim 12-18) — Suites: same load-once
+        // pattern as Apps above, panel fetched verbatim from pages/suites.html
+        // and wired by js/suites.js. NO edition gate — suites ship to CE and
+        // paid alike (owner decision; the /v1/suites router is api_allow in
+        // the CE manifest). The tenant-root gate lives in checkUserRole + the
+        // deep-link fallback above.
+        if (!_suitesPanelLoaded) {
+            _suitesPanelLoaded = true;
+            document.getElementById('main-tab-suites')?.classList.remove('hidden');
+            const suitesPanel = document.getElementById('main-panel-suites');
+            fetch('/pages/suites.html').then((res) => res.ok ? res.text() : null)
+                .then((html) => {
+                    if (html && suitesPanel) suitesPanel.innerHTML = html;
+                    initializeSuitesPage();
+                })
+                .catch(() => { /* js/suites.js fails soft in-page */ });
         }
     } else if (panelId === 'main-panel-managers') {
         loadManagersPanel();
@@ -1331,6 +1356,14 @@ async function checkUserRole() {
         // with ce first launch, it will come later" -> CE hides the tab too.
         if (isSuperAdmin) {
             document.getElementById('main-tab-apps')?.classList.remove('hidden');
+        }
+        // 12-17.APP-SUITES P3 (owner Tim 12-18) — Suites is a main tab on the
+        // System page immediately after Apps (before Settings). Same
+        // tenant-root gate as Apps; NO CE gate — suites ship to CE and paid
+        // alike (owner decision: no paid-only rows; the /v1/suites router is
+        // api_allow in the CE manifest).
+        if (isSuperAdmin) {
+            document.getElementById('main-tab-suites')?.classList.remove('hidden');
         }
         // GF.C4 — Model Cache (manager-side cache ops), platform-admin only;
         // every endpoint is server-gated too. Now a Settings sub-tab.

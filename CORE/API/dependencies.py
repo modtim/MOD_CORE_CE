@@ -2302,16 +2302,23 @@ def require_user_or_build_token(
         authorization: Optional[str] = Header(None),
         x_api_key: Optional[str] = Header(None),
         db: Session = Depends(get_db),
+        request: Request = None,
 ) -> BuildAuthContext:
     """Auth for endpoints SHARED between normal users and the build-task (i.e.
     register, POST /node_definitions/). Tries the build-task token first, then
     the master key, then falls back to ordinary bearer/api-key user auth so
-    user-driven calls behave exactly as before (via="user")."""
+    user-driven calls behave exactly as before (via="user"). ``request`` is
+    forwarded to the bearer/api-key funnel: route-scoped auth (stack-identity
+    allowlists via resolve_identity_claims / check_app_scope) needs the
+    (method, path), so a manual caller MUST pass it — omitting it ran the
+    funnel with request=None and denied every route-scoped credential
+    (e.g. routers/vector_store.require_vector_tenant, 2026-12-25)."""
     ctx = _try_build_token(x_api_key, db) or _try_master_key(x_api_key, db)
     if ctx is not None:
         return ctx
     # Normal user path — reuse the existing flexible auth.
-    user = require_bearer_or_api_key(authorization=authorization, x_api_key=x_api_key, db=db)
+    user = require_bearer_or_api_key(authorization=authorization, x_api_key=x_api_key,
+                                     db=db, request=request)
     return BuildAuthContext(user=user, via="user")
 
 

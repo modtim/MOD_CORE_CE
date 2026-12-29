@@ -70,6 +70,18 @@ _request_tenant_id: "contextvars.ContextVar[Optional[int]]" = (
 _request_model_key: "contextvars.ContextVar[Optional[str]]" = (
     contextvars.ContextVar("model_endpoint_auth_key", default=None))
 
+#: 12-19.MESH-CLOUD-ANCHOR-MOD-RUN — the mesh-relay hop the NEXT backend call
+#: must ride, or None to dial the backend directly. A model served by a REMOTE
+#: worker the API cannot reach (a cloud-only box behind the headwind anchor) is
+#: unreachable over the same-site LAN fallback the resolver hands back; the relay
+#: (services.mesh_relay) dials it over the tailnet instead. Set by the chat entry
+#: point and read by the `_http_post` seam, exactly like the two above: the seam's
+#: signature is a TEST CONTRACT (`(url, json, stream)`), so the hop cannot become
+#: a new parameter. Carries `(relay_base_url, claim_headers)`; context-local, so
+#: concurrent calls never share a hop. The claim signature is never logged.
+_request_relay: "contextvars.ContextVar[Optional[Tuple[str, dict]]]" = (
+    contextvars.ContextVar("llm_model_relay_hop", default=None))
+
 
 def get_tenant(db: Session, tenant_id: int) -> Optional[models.Tenant]:
     """The tenant row (used for the entitlement check). Routers stay free of
@@ -251,6 +263,20 @@ def _alias_rewrite(db: Session, tenant_id: int, body: dict):
     return model_aliases.rewrite_body(db, tenant_id, body)
 
 
+def _ordered_stacks(stacks, tenant_id: int, model: str):
+    """GAP-ROUTE-PIN-SAME-NAME (paid, optional): with two stacks serving one
+    model name, the role-pinned running stack comes first. CE / no paid module
+    = the list unchanged."""
+    from utils.paid_import import optional_paid
+    mod = optional_paid("services.capacity_routing")
+    if mod is None:
+        return stacks
+    try:
+        return mod.order_stacks(list(stacks), tenant_id, model)
+    except Exception:  # noqa: BLE001 - ordering must never fail a call
+        return stacks
+
+
 def _resolve_model(db: Session, tenant_id: int,
                    model: str) -> Tuple[Optional[str], str, List[str]]:
     """Resolve `model` to (base_url, model_name) for the tenant.
@@ -264,7 +290,7 @@ def _resolve_model(db: Session, tenant_id: int,
     # Persistent Stacks CRUD is CE (GT.D5) — no PAID seam here.
     stacks = list_stacks_by_tenant(db, tenant_id)
     available = [m["id"] for m in list_models(db, tenant_id)]
-    for st in stacks:
+    for st in _ordered_stacks(stacks, tenant_id, model):
         served = _stack_served_models(st)
         if model not in served:
             continue
@@ -349,12 +375,76 @@ def _record_conversation(db: Session, *, tenant_id: int,
     """
     from services import conversation_recording as _cr
     _conv_recorded.set(True)
+    _extras_record(db, tenant_id=tenant_id, api_key_id=api_key_id, app_id=app_id,
+                   model=model, endpoint=endpoint, stream=stream, status=status,
+                   usage=usage, latency_ms=latency_ms)
     return _cr.record_call(
         db, tenant_id=tenant_id, user_id=user_id, app_id=app_id,
         api_key_id=api_key_id, request_id=request_id, model=model,
         stack_id=_stack_id_for(db, tenant_id, model),
         endpoint=endpoint, stream=stream, body=body, response=response,
         usage=usage, latency_ms=latency_ms, status=status, error=error)
+
+
+def _extras_mod():
+    """Paid per-call extras (services.llm_call_extras); None on CE / when absent."""
+    from utils.paid_import import optional_paid
+    return optional_paid("services.llm_call_extras")
+
+
+def _extras_record(db, **kw) -> None:
+    """One extras row per finished call (tokens incl. cached, hints, TTFT, status).
+    Paid only; best effort; never raises."""
+    try:
+        ex = _extras_mod()
+        if ex is not None:
+            ex.record(db, **kw)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _extras_backend_start() -> None:
+    try:
+        ex = _extras_mod()
+        if ex is not None:
+            ex.mark_backend_start()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _extras_capture():
+    try:
+        ex = _extras_mod()
+        return ex.capture() if ex is not None else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _extras_restore(c) -> None:
+    try:
+        ex = _extras_mod()
+        if ex is not None and c is not None:
+            ex.restore(c)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _extras_first_byte() -> None:
+    try:
+        ex = _extras_mod()
+        if ex is not None:
+            ex.mark_first_byte()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _extras_status(code) -> None:
+    try:
+        ex = _extras_mod()
+        if ex is not None:
+            ex.set_http_status(code)
+    except Exception:  # noqa: BLE001
+        pass
 
 
 # True once ANY conversation row has been attempted for the current call, so a
@@ -505,6 +595,13 @@ def _http_post(url: str, body: dict, stream: bool = False):
     the test contract (tests patch it with a fixed `(url, json, stream)`
     fake), so the tenant travels in the per-request context var set by the
     entry points below rather than as a new parameter.
+
+    12-19.MESH-CLOUD-ANCHOR-MOD-RUN — when the request carries a relay hop
+    (`_request_relay`, set by the chat entry point for a model served by a
+    cloud-only remote worker), the URL is rewritten to the relay and the signed
+    claim rides as headers; the relay dials the worker's tailnet address. The
+    relay host is a single-label internal name, so it stays on the direct
+    client below (never the SSRF guard) — the same posture `stack_call` uses.
     """
     from utils import egress_policy, safe_http
     # BUILD-MODEL-ENDPOINT-AUTH-113 — a stack that opted in (`x-mod.model_auth`)
@@ -517,6 +614,17 @@ def _http_post(url: str, body: dict, stream: bool = False):
     # below, which record bytes/provider only.
     _key = _request_model_key.get()
     _hdr = {"Authorization": f"Bearer {_key}"} if _key else None
+    # 12-19.MESH-CLOUD-ANCHOR-MOD-RUN — ride the mesh relay when this request
+    # carries a hop. Rewrite to the relay base, keep the backend's path (the
+    # claim was signed over that exact path, and the relay re-checks it against
+    # the request it receives), and merge the claim headers UNDER any bearer key
+    # so a model that also opted into `x-mod.model_auth` still authenticates.
+    _relay = _request_relay.get()
+    if _relay:
+        _relay_base, _claim = _relay
+        from urllib.parse import urlparse
+        url = _relay_base + (urlparse(url).path or "/")
+        _hdr = {**_claim, **(_hdr or {})}
     if egress_policy.url_is_external(url):
         return safe_http.post(url, json=body, stream=stream,
                               tenant_id=_request_tenant_id.get(),
@@ -529,6 +637,28 @@ def _http_post(url: str, body: dict, stream: bool = False):
                              stream=stream, headers=_hdr)
     return requests.post(url, json=body, timeout=_BACKEND_TIMEOUT_S,
                          stream=stream)
+
+
+def _marked_post(url: str, body: dict, stream: bool = False):
+    """`_http_post` plus the paid per-call extras marks (backend dial start and the
+    backend's HTTP status). A no-op wrapper on CE. Looks `_http_post` up at call
+    time so the test seam that patches it keeps working. It marks the ACTUAL dial,
+    so time spent queued in the chat-first scheduler counts as pre-backend time."""
+    _extras_backend_start()
+    resp = _http_post(url, body, stream)
+    _extras_status(getattr(resp, "status_code", None))
+    return resp
+
+
+def _gated_post(sched, db: Session, tenant_id: int, model: str, url: str,
+                body: dict, stream: bool = False):
+    """The chat call, through the optional paid scheduler. `sched` is None on CE
+    and whenever chat-first mode is off: then this is `_http_post` unchanged
+    (looked up at call time, so tests that patch the seam still work)."""
+    if sched is None:
+        return _marked_post(url, body, stream)
+    return sched.post(_marked_post, url, body, stream, db=db,
+                      tenant_id=tenant_id, model=model)
 
 
 # ---------------------------------------------------------------------------
@@ -666,7 +796,7 @@ def _serving_stack(db: Session, tenant_id: int, model: str):
     so the wake targets exactly the row the resolver would have used — and
     only the caller's tenant (S1: tenant isolation)."""
     from crud.persistent_stacks_domain import list_stacks_by_tenant
-    for st in list_stacks_by_tenant(db, tenant_id):
+    for st in _ordered_stacks(list_stacks_by_tenant(db, tenant_id), tenant_id, model):
         if model in _stack_served_models(st):
             return st
     return None
@@ -710,6 +840,65 @@ def _model_auth_or_503(db: Session, tenant_id: int, model: str) -> Optional[str]
             detail=_down_detail(model, None),
             headers=_wake_headers(db, tenant_id, "60"))
     return key
+
+
+def _model_service_for(stack, model: str) -> Optional[str]:
+    """The compose service that serves `model` in this stack, or None.
+
+    12-19.MESH-CLOUD-ANCHOR-MOD-RUN — the relay hop needs the SERVICE (and its
+    declared host port) the model is served by, which `build_claim` signs. Same
+    per-service precedence `stack_model_endpoint.served_models` uses, so the
+    relay dials the SAME service the resolver routed at. A stack whose model
+    lives under no named service yields None and the caller keeps its direct
+    dial."""
+    from services import stack_model_endpoint as sme
+    for svc, spec in ((stack.compose_spec or {}).get("services") or {}).items():
+        if sme.served_model_for_service(spec) == model:
+            return svc
+    return None
+
+
+def _relay_hop(db: Session, tenant_id: int, model: str, path: str):
+    """The mesh-relay hop for `model`, or None to dial the backend directly.
+
+    12-19.MESH-CLOUD-ANCHOR-MOD-RUN — mirrors `stack_call_shared._relay_for`: the
+    target/port come ONLY from DB rows (the tenant-pinned stack + the hosting
+    worker's tailnet address), HMAC-signed per call, so the relay can only dial
+    what this row declared. Returns `(relay_base_url, claim_headers)` or None.
+
+    Gated to CLOUD-enrolled workers on purpose. A worker that reports a cloud
+    tailnet IP is a remote box reached via the headwind anchor — exactly the
+    1.x-group case the same-site LAN fallback cannot reach. Site-tailnet workers
+    that share the manager's LAN keep today's direct path, so turning the relay
+    on never reroutes a model that already works. None everywhere else (relay
+    off, embedded worker, no cloud IP, no declared port, no secret) leaves the
+    call exactly as it was."""
+    try:
+        from services import mesh_relay, app_routing
+    except ImportError:  # CE tree without the relay module
+        return None
+    try:
+        if not mesh_relay.relay_configured(db=db):
+            return None
+        st = _serving_stack(db, tenant_id, model)
+        if st is None or app_routing.is_embedded_worker(st):
+            return None
+        # Cloud gate: only a worker that reports a CLOUD tailnet address rides
+        # the relay for a model call (the remote/1.x case the LAN fallback misses).
+        if not mesh_relay.worker_cloud_ip(st, db):
+            return None
+        svc = _model_service_for(st, model)
+        if not svc:
+            return None
+        claim = mesh_relay.build_claim(st, svc, None, "POST", path, db=db)
+        if not claim:
+            return None
+        return (mesh_relay.relay_base_url(),
+                mesh_relay.claim_headers(claim, "POST", path))
+    except Exception as e:  # noqa: BLE001 — a relay lookup failure must never
+        # break the call: fall back to the direct dial (today's behaviour).
+        logger.debug("tenant_llm_api: relay hop unavailable for %s: %s", model, e)
+        return None
 
 
 def _wake_headers(db: Session, tenant_id: int, retry_after: str) -> Dict[str, str]:
@@ -853,19 +1042,28 @@ def _wake_or_503_base(db: Session, *, tenant_id: int,
 def _reset_request_context(key_token, tenant_token) -> None:
     """F-2: reset BOTH request-scoped context vars even on an early exit
     (404/422/503 before the old `.set()` line). Use the token returned by
-    `.set()`, exactly like `pin_run_task_tenant` does for the tenant pin."""
+    `.set()`, exactly like `pin_run_task_tenant` does for the tenant pin.
+
+    12-19.MESH-CLOUD-ANCHOR-MOD-RUN — the relay hop is a plain per-request value
+    (None at request start), so it is cleared with a bare `.set(None)` here — the
+    same no-token posture `_conv_recorded` uses — rather than a third token every
+    wrapper would have to thread through. Every caller of this helper (chat,
+    stream, embeddings, rerank) therefore starts each request hop-free."""
     try:
         if key_token is not None:
             _request_model_key.reset(key_token)
     finally:
-        if tenant_token is not None:
-            _request_tenant_id.reset(tenant_token)
+        try:
+            if tenant_token is not None:
+                _request_tenant_id.reset(tenant_token)
+        finally:
+            _request_relay.set(None)
 
 
 def chat_completion(db: Session, *, tenant_id: int, user_id: Optional[int],
                     app_id: Optional[int], tenant, body: dict,
                     api_key_id: Optional[int] = None,
-                    request_id: Optional[str] = None) -> dict:
+                    request_id: Optional[str] = None, sched=None) -> dict:
     """Non-streaming chat completion (CE). Returns the backend's OpenAI
     response dict (choices + usage). Unknown model -> 404 (lists available);
     known-but-down model -> 503 (names the model).
@@ -879,7 +1077,8 @@ def chat_completion(db: Session, *, tenant_id: int, user_id: Optional[int],
     try:
         return _chat_completion_inner(db, tenant_id=tenant_id, user_id=user_id,
                                       app_id=app_id, tenant=tenant, body=body,
-                                      api_key_id=api_key_id, request_id=request_id)
+                                      api_key_id=api_key_id, request_id=request_id,
+                                      sched=sched)
     except HTTPException as _e:
         _record_rejected(db, tenant_id=tenant_id, user_id=user_id,
                          app_id=app_id, api_key_id=api_key_id,
@@ -915,7 +1114,7 @@ def _json_or_record(db: Session, resp, *, tenant_id: int,
 def _chat_completion_inner(db: Session, *, tenant_id: int, user_id: Optional[int],
                            app_id: Optional[int], tenant, body: dict,
                            api_key_id: Optional[int] = None,
-                           request_id: Optional[str] = None) -> dict:
+                           request_id: Optional[str] = None, sched=None) -> dict:
     """Non-streaming chat, inner body (see the public wrapper above)."""
     model = body.get("model")
     if not model:
@@ -941,11 +1140,21 @@ def _chat_completion_inner(db: Session, *, tenant_id: int, user_id: Optional[int
     # (never dial the model port unauthenticated) when the stack promised a key
     # but it cannot be read.
     _request_model_key.set(_model_auth_or_503(db, tenant_id, model))
+    # 12-19.MESH-CLOUD-ANCHOR-MOD-RUN — a model served by a cloud-only remote
+    # worker is unreachable over the LAN fallback the resolver handed back; ride
+    # the mesh relay instead. None for every other model (relay off, site/LAN
+    # worker, no claim) leaves the call exactly as it was. The path signed here
+    # is the SAME path `_backend_url` appends below — what the relay re-checks
+    # against the request it receives — so a mismatch can never silently dial.
+    _request_relay.set(_relay_hop(db, tenant_id, model, "/v1/chat/completions"))
     limits = _precheck(db, tenant_id=tenant_id, tenant=tenant, body=body)
     start = time.monotonic()
     try:
-        resp = _http_post(_backend_url(base_url), body)
+        resp = _gated_post(sched, db, tenant_id, model,
+                           _backend_url(base_url), body)
     except Exception as e:  # noqa: BLE001
+        if sched is not None and isinstance(e, HTTPException):
+            raise  # the scheduler's 503 (model_busy / model_preempted), answered as is
         if limits.get("metered"):
             _record_usage(db, tenant_id=tenant_id, user_id=user_id,
                           app_id=app_id, model=model, usage=None,
@@ -1061,7 +1270,7 @@ def _json_proxy_inner(db: Session, *, tenant_id: int, user_id: Optional[int],
     endpoint = "rerank" if list_response else "embeddings"
     start = time.monotonic()
     try:
-        resp = _http_post(_backend_url(base_url, path), body)
+        resp = _marked_post(_backend_url(base_url, path), body)
     except Exception as e:  # noqa: BLE001
         if limits.get("metered"):
             _record_usage(db, tenant_id=tenant_id, user_id=user_id,
@@ -1197,7 +1406,7 @@ def rerank(db: Session, *, tenant_id: int, user_id: Optional[int],
 def chat_completion_stream(db: Session, *, tenant_id: int, user_id: Optional[int],
                            app_id: Optional[int], tenant, body: dict,
                            api_key_id: Optional[int] = None,
-                           request_id: Optional[str] = None):
+                           request_id: Optional[str] = None, sched=None):
     """F-2 wrapper: reset both context vars on every exit (including an early
     404/503 before the inner `.set()` line) before any byte is yielded."""
     _key_token = _request_model_key.set(None)
@@ -1207,7 +1416,7 @@ def chat_completion_stream(db: Session, *, tenant_id: int, user_id: Optional[int
         return _chat_completion_stream_inner(
             db, tenant_id=tenant_id, user_id=user_id, app_id=app_id,
             tenant=tenant, body=body, api_key_id=api_key_id,
-            request_id=request_id)
+            request_id=request_id, sched=sched)
     except HTTPException as _e:
         _record_rejected(db, tenant_id=tenant_id, user_id=user_id,
                          app_id=app_id, api_key_id=api_key_id,
@@ -1222,7 +1431,7 @@ def _chat_completion_stream_inner(db: Session, *, tenant_id: int,
                                   user_id: Optional[int],
                                   app_id: Optional[int], tenant, body: dict,
                                   api_key_id: Optional[int] = None,
-                                  request_id: Optional[str] = None):
+                                  request_id: Optional[str] = None, sched=None):
     """Streaming chat completion (CE) — SSE passthrough. Yields the backend's
     raw `text/event-stream` chunks. `stream: true` is forced onto the body.
     Metering (PAID) records a row on stream end with whatever `usage` the
@@ -1263,8 +1472,11 @@ def _chat_completion_stream_inner(db: Session, *, tenant_id: int,
     body["stream"] = True
     start = time.monotonic()
     try:
-        resp = _http_post(_backend_url(base_url), body, stream=True)
+        resp = _gated_post(sched, db, tenant_id, model,
+                           _backend_url(base_url), body, True)
     except Exception as e:  # noqa: BLE001
+        if sched is not None and isinstance(e, HTTPException):
+            raise  # the scheduler's 503 (model_busy / model_preempted), answered as is
         if limits.get("metered"):
             _record_usage(db, tenant_id=tenant_id, user_id=user_id,
                           app_id=app_id, model=model, usage=None,
@@ -1360,12 +1572,18 @@ def _chat_completion_stream_inner(db: Session, *, tenant_id: int,
             if ch.get("finish_reason"):
                 _finish_reason[0] = ch["finish_reason"]
 
+    _xc = _extras_capture()   # paid extras context: the generator runs in another context
+
     def _gen():
+        _extras_restore(_xc)
         usage: Dict[str, Any] = {}
         st = "success"
         try:
             for chunk in resp.iter_content(chunk_size=None):
                 if chunk:
+                    if not _stream_bytes[0]:
+                        _extras_restore(_xc)   # each next() may run in a fresh context copy
+                        _extras_first_byte()   # paid: time to first token
                     _stream_bytes[0] += len(chunk)
                     # Best-effort: pull `usage` from any chunk that carries it,
                     # and (BUILD-LLM-CHAT-RECORDING-113) accumulate the delta
@@ -1401,6 +1619,7 @@ def _chat_completion_stream_inner(db: Session, *, tenant_id: int,
             st = "failed"
             raise
         finally:
+            _extras_restore(_xc)   # the finalizing next() runs in its own context copy
             resp.close()
             # Flush any buffered tail so a final line without a trailing newline
             # is still parsed before the record is written.

@@ -35,7 +35,8 @@ import time
 from typing import Optional
 
 import httpx
-from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request, WebSocket
+from starlette.concurrency import run_in_threadpool
 from fastapi.responses import StreamingResponse
 from sqlalchemy.orm import Session
 from starlette.background import BackgroundTask
@@ -290,25 +291,67 @@ async def stack_call(
 
 # BUILD-WS-STACKCALL-W1 — the WS upgrade route (reuses resolution/authz of the
 # shared core; no new network edge, same OBO token path).
-@router.websocket("/{stack_id}/services/{service}/ws/{path:path}")
+#
+# 12-08 FIX (found by the b2 L3b integration test): this route used to live on `router`
+# with `Depends(require_bearer_or_api_key)`, and `router` is mounted in main.py behind the
+# router-level `_tenant_lifecycle_gate`. Both dependency chains need an HTTP `Request`
+# (they pull in the OAuth2 bearer scheme), which a WebSocket scope does not have, so EVERY
+# upgrade failed with HTTP 500 (`OAuth2AuthorizationCodeBearer.__call__() missing 1
+# required positional argument: request`). The unit tests mocked the dependency, so it
+# was never seen. The route now lives on its OWN router (`ws_router`, mounted in main.py
+# WITHOUT the router-level gate) and does the same two checks itself, the way the TCP
+# tunnel does: the principal through `require_bearer_or_api_key` called with an HTTP
+# Request view of the websocket scope, and the tenant-lifecycle rule (a WS carries writes,
+# so the `writable` rule: a read_only or suspended tenant is refused; a platform admin is
+# not gated). Auth failure closes 4401, a locked tenant 4423; every other close code
+# (cross-tenant 4404, deny 4403 ...) is unchanged and comes from services.stack_call_ws.
+ws_router = APIRouter(prefix="/stacks", tags=["Stack Call"])
+
+WS_CLOSE_UNAUTHENTICATED = 4401
+WS_CLOSE_LOCKED = 4423
+
+
+async def _ws_authenticate(websocket: WebSocket, db: Session) -> models.User:
+    """The verified principal for this WebSocket, or an HTTPException."""
+    websocket.scope.setdefault("state", {})
+    view = Request({**websocket.scope, "type": "http", "method": "GET"})
+    return await run_in_threadpool(
+        require_bearer_or_api_key,
+        authorization=websocket.headers.get("authorization"),
+        x_api_key=websocket.headers.get("x-api-key"),
+        request=view, db=db)
+
+
+@ws_router.websocket("/{stack_id}/services/{service}/ws/{path:path}")
 async def stack_call_ws(
     websocket: WebSocket,
     stack_id: int,
     service: str,
     path: str,
     db: Session = Depends(get_db),
-    current_user: models.User = Depends(require_bearer_or_api_key),
 ):
     """Bridge a browser/client socket to a stack service through MOD.
 
-    Auth: the same `require_bearer_or_api_key` as the HTTP route.
+    Auth: the same `require_bearer_or_api_key` as the HTTP route, resolved here (a
+    dependency that needs an HTTP Request cannot be solved on a WebSocket route).
     Cross-tenant stack -> 4404 before any upstream dial.
 
     W2 FIX: the session and the authenticated principal are resolved HERE and
-    passed through. W1 declared them only on `services.stack_call_ws.open_stack_ws`
-    (a plain call, not a route), so FastAPI never resolved them and the helper
-    received the `Depends(...)` sentinel instead of a Session / User.
+    passed through to `services.stack_call_ws.open_stack_ws` (a plain helper, not a
+    route, so FastAPI never resolves Depends there).
     """
+    try:
+        current_user = await _ws_authenticate(websocket, db)
+    except HTTPException:
+        await websocket.close(code=WS_CLOSE_UNAUTHENTICATED)
+        return
+    if not getattr(current_user, "is_platform_admin", False):
+        from utils import tenant_lifecycle as _tl
+        try:
+            _tl._require_writable_for(db, current_user)
+        except HTTPException:
+            await websocket.close(code=WS_CLOSE_LOCKED)
+            return
     await _wss.open_stack_ws(
         websocket, stack_id=stack_id, service=service, path=path,
         db=db, current_user=current_user)

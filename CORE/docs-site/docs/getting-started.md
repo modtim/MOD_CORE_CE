@@ -53,6 +53,14 @@ defaults to `http://<detected-host>:8000` on `--lan` or
 `http://localhost:8000` otherwise). Run `./scripts/install.sh --help` for the
 full list.
 
+Run the installer from a permanent folder, not `/tmp`, `/var/tmp` or `/run`: the
+containers read their configuration from the install folder, and the computer
+empties those locations when it restarts, so a stack installed from one would
+not come back after the first reboot. If the folder is temporary, `install.sh`
+stops before it changes anything and tells you. `--copy-to-permanent` copies the
+folder to `~/mod-ce` (or the folder in `MOD_INSTALL_PERM_DIR`) and carries on
+from there, and `--check-install-dir` only checks the folder and exits.
+
 When you open it to your network, anyone on that network can reach the sign-in
 pages and traffic is plain HTTP, so use it on a network you trust. The
 databases, Valkey, OpenBao and the mail catcher are never opened. If the

@@ -325,6 +325,18 @@ function _lastCleanupInner(lc) {
            `(${fails === 1 ? '1 failure' : `${fails} failures`})`;
 }
 
+// The fleet storage view lists OTHER tenants' content, so the API answers 403
+// lockbox_required until a lockbox grant is approved. Say that, not just "unable".
+function _fleetStorageErrorHtml(error) {
+    const d = error && error.detail;
+    if (error && error.status === 403 && d && typeof d === 'object' && d.code === 'lockbox_required') {
+        return '<span class="text-amber-700">Fleet storage lists other tenants\' content, so it needs an approved lockbox grant. '
+             + 'File a request under the platform lockbox requests, then reload this page.</span>';
+    }
+    const why = error && error.message ? ' ' + escapeHtml(String(error.message).slice(0, 160)) : '';
+    return '<span class="text-red-500">Unable to load fleet storage.' + why + '</span>';
+}
+
 async function loadFleetStorage() {
     const loadingEl = document.getElementById('fleet-storage-loading');
     const displayEl = document.getElementById('fleet-storage-display');
@@ -386,7 +398,7 @@ async function loadFleetStorage() {
     } catch (error) {
         console.error('Error loading fleet storage:', error);
         const mgrEl = document.getElementById('fleet-storage-manager');
-        if (mgrEl) mgrEl.innerHTML = '<span class="text-red-500">Unable to load fleet storage.</span>';
+        if (mgrEl) mgrEl.innerHTML = _fleetStorageErrorHtml(error);
     } finally {
         loadingEl.classList.add('hidden');
         displayEl.classList.remove('hidden');
@@ -962,6 +974,33 @@ function renderWorkerRow(worker) {
     `;
 }
 
+// True only when `latest` is strictly NEWER than `cur` (vX.Y.Z[-pre]). Numeric, so
+// v1.9.0 < v1.10.0, and a release is newer than its own prerelease. Strings that
+// are not semver cannot be ordered: treat any difference as newer (legacy behaviour).
+function _semverGreater(latest, cur) {
+    const re = /^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.\-]+))?(?:\+[0-9A-Za-z.\-]+)?$/;
+    const a = re.exec(String(latest || '').trim());
+    const b = re.exec(String(cur || '').trim());
+    if (!a || !b) return String(latest || '').trim() !== String(cur || '').trim();
+    for (let i = 1; i <= 3; i++) {
+        const d = parseInt(a[i], 10) - parseInt(b[i], 10);
+        if (d !== 0) return d > 0;
+    }
+    const pa = a[4], pb = b[4];
+    if (pa === undefined && pb === undefined) return false;
+    if (pa === undefined) return true;   // release > prerelease
+    if (pb === undefined) return false;
+    const xa = pa.split('.'), xb = pb.split('.');
+    for (let i = 0; i < Math.max(xa.length, xb.length); i++) {
+        if (xa[i] === undefined) return false;
+        if (xb[i] === undefined) return true;
+        const na = /^\d+$/.test(xa[i]), nb = /^\d+$/.test(xb[i]);
+        if (na && nb) { const d = parseInt(xa[i], 10) - parseInt(xb[i], 10); if (d !== 0) return d > 0; }
+        else if (xa[i] !== xb[i]) return xa[i] > xb[i];
+    }
+    return false;
+}
+
 // Compact inline version display so the operator sees the agent version
 // directly on the worker row. During an update cycle, swap the version text
 // for an animated spinner + "Updating..." so the operator knows something's
@@ -994,11 +1033,16 @@ function getVersionBadge(worker) {
     if (!cur) {
         return `<div class="mt-0.5 text-[11px] text-gray-400" title="Worker has not reported an agent version yet.">v —</div>`;
     }
-    if (latest && cur !== latest) {
+    if (latest && _semverGreater(latest, cur)) {
         return `<div class="mt-0.5 text-[11px] text-amber-700" title="Newer version ${escapeHtml(latest)} available${releaseContext}.${changelogHint} Use the Update button to roll out.">
             <span class="font-mono">${escapeHtml(cur)}</span>
             <span class="text-amber-500">→ ${escapeHtml(latest)}</span>
         </div>`;
+    }
+    if (latest && cur !== latest) {
+        // The worker is AHEAD of the published release (a fresh install of a newer
+        // build): never an update, so no arrow and no amber.
+        return `<div class="mt-0.5 text-[11px] text-gray-500 font-mono" title="This worker is newer than the latest published release (${escapeHtml(latest)})${releaseContext}; no update is offered.">${escapeHtml(cur)}</div>`;
     }
     return `<div class="mt-0.5 text-[11px] text-gray-500 font-mono" title="Worker is on the latest version${releaseContext}.">${escapeHtml(cur)}</div>`;
 }
@@ -1357,6 +1401,22 @@ function getStatusBadge(status, isOnline, hardwareSpecs) {
     </span>`;
 }
 
+// The worker flags a card whose telemetry reads 0 VRAM while the benchmark sized it
+// (a dead driver, or a card the telemetry cannot read, e.g. an Intel Arc on SYCL while a
+// model stack on it is serving fine). Placement then skips the card, but it is NOT proof
+// the GPU is out of service, so say what is known: the telemetry is unhealthy.
+function _gpuTelemetryBadge(hardwareSpecs, maxLen) {
+    if (!hardwareSpecs || !hardwareSpecs.gpu_telemetry_unhealthy) return '';
+    const reason = hardwareSpecs.gpu_telemetry_unhealthy_reason
+        ? _truncateForDisplay(String(hardwareSpecs.gpu_telemetry_unhealthy_reason), maxLen || 200)
+        : 'GPU telemetry reports no usable VRAM';
+    const tip = 'GPU telemetry unhealthy — ' + reason + '. New stacks are not placed on this card until its telemetry recovers; '
+        + 'a model already running on it may still be serving.';
+    return `<div class="mt-0.5">
+            <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-amber-100 text-amber-900 border border-amber-600" title="${escapeAttr(tip)}">⚠ GPU telemetry unhealthy</span>
+        </div>`;
+}
+
 // 1142 — heartbeat warnings (API 1141): the worker heartbeat now stores
 // hardware_specs.worker_warnings (list of strings; absent = keep previous,
 // [] = cleared) plus hardware_specs.gpu_telemetry_unhealthy (bool) and
@@ -1383,14 +1443,8 @@ function getHeartbeatWarningBadges(hardwareSpecs) {
         }
     }
 
-    if (hardwareSpecs.gpu_telemetry_unhealthy) {
-        const reason = hardwareSpecs.gpu_telemetry_unhealthy_reason
-            ? _truncateForDisplay(String(hardwareSpecs.gpu_telemetry_unhealthy_reason), MAX_LEN)
-            : 'GPU telemetry reports no usable VRAM';
-        out.push(`<div class="mt-0.5">
-            <span class="inline-flex items-center gap-1 px-1.5 py-0.5 rounded text-[10px] font-semibold bg-red-100 text-red-900 border border-red-600" title="${escapeAttr('GPU out of service — ' + reason)}">🚫 GPU out of service</span>
-        </div>`);
-    }
+    const _gpuBadge = _gpuTelemetryBadge(hardwareSpecs, MAX_LEN);
+    if (_gpuBadge) out.push(_gpuBadge);
 
     return out.join('\n');
 }
@@ -3334,34 +3388,20 @@ async function loadOverheadRecovery() {
     }
 
     try {
-        // clean-v2-api: overhead-recovery is now a field (overhead_recovery)
-        // on the merged /pricing/config document — no standalone fragment GET.
-        const resp = await fetch(`${apiUrl}/pricing/config`, {
+        // The MEASUREMENT (housekeeping vs billable cost) lives at the lazy
+        // GET /pricing/config/overhead-recovery. The merged /pricing/config document
+        // only carries the cheap configured setting (platform_overhead_percent), so
+        // reading the measured fields from it printed "undefinedh = $NaN".
+        const resp = await fetch(`${apiUrl}/pricing/config/overhead-recovery`, {
             headers: { 'Authorization': `Bearer ${token}` },
         });
         if (!resp.ok) {
             card.innerHTML = `<div class="text-xs text-red-600">Overhead recovery unavailable (${resp.status})</div>`;
             return;
         }
-        const m = (await resp.json()).overhead_recovery;
-        const req = m.required_overhead_percent;
-        const cfg = m.configured_overhead_percent;
-        const reqAttr = (req === null || req === undefined) ? 'null'
-            : (Number.isFinite(Number(req)) ? String(Number(req)) : '0');
-        const hk = (m.housekeeping_cost_cents / 100).toFixed(2);
-        const bill = (m.billable_cost_cents / 100).toFixed(2);
-
-        let verdict;
-        if (req === null || req === undefined) {
-            verdict = '<span class="text-muted-foreground">No billable work yet — nothing to recover against.</span>';
-        } else if (cfg < req) {
-            const shortfall = (((req - cfg) / 100) * m.billable_cost_cents / 100).toFixed(2);
-            verdict = `<span class="text-red-600 font-medium">Set to ${cfg}%, needs ${req}%.</span>
-                       <span class="text-xs text-muted-foreground">You are absorbing about $${shortfall} of your own costs.</span>`;
-        } else {
-            verdict = `<span class="text-green-700 font-medium">Set to ${cfg}%, needs ${req}%.</span>
-                       <span class="text-xs text-muted-foreground">Housekeeping is covered.</span>`;
-        }
+        const m = await resp.json();
+        const v = _overheadMeasuredView(m);
+        const reqAttr = v.reqAttr;  // validated number or 'null' (see _overheadMeasuredView)
 
         card.innerHTML = `
             <div class="font-semibold text-sm mb-1">Overhead recovery</div>
@@ -3369,16 +3409,46 @@ async function loadOverheadRecovery() {
                 Calibration, benchmarks and maintenance run on your hardware but belong to no
                 customer. This uplift recovers them inside the price of billable work, before margin.
             </div>
-            <div class="text-sm mb-1">${verdict}</div>
+            <div class="text-sm mb-1">${v.verdict}</div>
             <div class="text-xs text-muted-foreground">
-                Housekeeping ${m.housekeeping_hours}h = $${hk} &nbsp;·&nbsp;
-                Billable ${m.billable_hours}h = $${bill}
+                Housekeeping ${v.hkHours} = $${v.hk} &nbsp;·&nbsp;
+                Billable ${v.billHours} = $${v.bill}
                 <a href="#" onclick="setOverheadRecovery(${reqAttr});return false;"
                    class="ml-2 text-primary">Edit</a>
             </div>`;
     } catch (e) {
         card.innerHTML = `<div class="text-xs text-red-600">Overhead recovery failed to load: ${escapeHtml(e?.message || String(e))}</div>`;
     }
+}
+
+// Pure view-model for the overhead recovery card. Every number is validated, so a
+// missing or non-numeric field shows a dash and a plain sentence, never NaN/undefined.
+function _overheadMeasuredView(m) {
+    const num = (v) => (v !== null && v !== undefined && v !== '' && Number.isFinite(Number(v))) ? Number(v) : null;
+    const hkC = num(m && m.housekeeping_cost_cents), billC = num(m && m.billable_cost_cents);
+    const hkH = num(m && m.housekeeping_hours), billH = num(m && m.billable_hours);
+    const req = num(m && m.required_overhead_percent), cfg = num(m && m.configured_overhead_percent);
+    const hk = hkC === null ? '—' : (hkC / 100).toFixed(2);
+    const bill = billC === null ? '—' : (billC / 100).toFixed(2);
+    let verdict;
+    if (hkC === null && billC === null && req === null && cfg === null) {
+        verdict = '<span class="text-muted-foreground">Not measured yet — the overhead measurement returned no figures.</span>';
+    } else if (req === null) {
+        verdict = '<span class="text-muted-foreground">No billable work yet — nothing to recover against.</span>';
+    } else if (cfg !== null && cfg < req) {
+        const shortfall = billC === null ? null : (((req - cfg) / 100) * billC / 100).toFixed(2);
+        verdict = `<span class="text-red-600 font-medium">Set to ${cfg}%, needs ${req}%.</span>`
+            + (shortfall === null ? '' : ` <span class="text-xs text-muted-foreground">You are absorbing about $${shortfall} of your own costs.</span>`);
+    } else {
+        verdict = `<span class="text-green-700 font-medium">Set to ${cfg === null ? '?' : cfg}%, needs ${req}%.</span>`
+            + ' <span class="text-xs text-muted-foreground">Housekeeping is covered.</span>';
+    }
+    return {
+        hk, bill, verdict,
+        hkHours: hkH === null ? '—' : `${hkH}h`,
+        billHours: billH === null ? '—' : `${billH}h`,
+        reqAttr: req === null ? 'null' : String(req),
+    };
 }
 
 async function setOverheadRecovery(required) {

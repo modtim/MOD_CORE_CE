@@ -176,7 +176,7 @@ function renderUsageCards(data, creditsEnabled = false) {
                     </svg>
                 </div>
                 <p class="text-2xl font-bold text-gray-900">${seats_used}</p>
-                <p class="text-xs text-gray-600 mt-1">of ${seats_limit.toLocaleString()} seats used</p>
+                <p class="text-xs text-gray-600 mt-1">${seats_limit >= 1e12 ? 'seats in use' : 'of ' + seats_limit.toLocaleString() + ' seats used'}</p>
                 <div class="w-full bg-gray-200 rounded-full h-2 mt-2">
                     <div class="bg-${seatsColor}-500 h-2 rounded-full" style="width: ${seatsPercentage}%"></div>
                 </div>
@@ -191,7 +191,7 @@ function renderUsageCards(data, creditsEnabled = false) {
                     </svg>
                 </div>
                 <p class="text-2xl font-bold text-gray-900">${concurrent_processes_running}</p>
-                <p class="text-xs text-gray-600 mt-1">of ${concurrent_processes_limit.toLocaleString()} concurrent</p>
+                <p class="text-xs text-gray-600 mt-1">${concurrent_processes_limit >= 1e12 ? 'running now (no limit)' : 'of ' + concurrent_processes_limit.toLocaleString() + ' concurrent'}</p>
                 <div class="w-full bg-gray-200 rounded-full h-2 mt-2">
                     <div class="bg-${processesColor}-500 h-2 rounded-full" style="width: ${processesPercentage}%"></div>
                 </div>

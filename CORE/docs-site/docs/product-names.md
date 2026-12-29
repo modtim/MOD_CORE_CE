@@ -20,9 +20,11 @@ route, an environment variable or a worker image name.
 
 The whole system: every zone in one place.
 
-### Dorothy - Voice
+### Dorothy - Chat (preview)
 
 Talk to MOD, hands free.
+
+*Preview: new, changes often, and things will break. Do not rely on it for work you cannot redo.*
 
 ### Toto - Workflows
 
@@ -80,9 +82,11 @@ Run models on your hardware.
 
 Run jobs on your machines.
 
-### Scarecrow - Agents
+### Scarecrow - Agents (preview)
 
 Autonomous helpers on your tasks.
+
+*Preview: new, changes often, and things will break. Do not rely on it for work you cannot redo.*
 
 ### Ozma - Managers
 

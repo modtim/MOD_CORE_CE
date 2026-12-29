@@ -15,6 +15,7 @@ from .workflows import build_and_register_local  # cross-domain endpoint referen
 
 from services import node_defs_task_queue_service as _node_defs_task_queue_service
 from services import node_authoring_service as _node_authoring_service
+from services import node_definitions_node_wizard_service as _node_wizard_service
 from services._base import ServiceError as _ServiceError
 from utils.paid_import import is_ce_edition
 
@@ -567,6 +568,28 @@ def author_external_node(
             "use_sandbox_runtime": req.use_sandbox_runtime,
         },
     )
+    if is_ce_edition():
+        # Community ships no `imagebuilder` image (REPORT-4 D2: the task-queue route
+        # was accepted, then the worker's pull of imagebuilder:latest was denied).
+        # Build through the build-task DAG instead, the same path the Node Wizard
+        # uses with finished artifacts, on the images CE does ship. That path is
+        # workflow-run based, so the 202 carries workflow_run_id/build_spec_id
+        # (poll GET /v1/node-authoring/builds/runs/{workflow_run_id}); task_id is null.
+        try:
+            built = _node_wizard_service.build_and_register_node(
+                db, request=blr.model_dump(), current_user=user)
+        except _ServiceError as exc:
+            raise HTTPException(
+                status_code=_node_authoring_service.STATUS_BY_CODE.get(exc.code, 400),
+                detail=exc.details if exc.details is not None else exc.message)
+        response.status_code = status.HTTP_202_ACCEPTED
+        return schemas.ExternalNodeBuildAccepted(
+            task_id=None,
+            build_spec_id=getattr(built, "build_spec_id", None),
+            workflow_run_id=getattr(built, "workflow_run_id", None),
+            step="external-node-authoring",
+            status="pending",
+        )
     result = build_and_register_local(request=blr, current_user=user, db=db)
     response.status_code = status.HTTP_202_ACCEPTED
     return schemas.ExternalNodeBuildAccepted(

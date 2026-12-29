@@ -12,6 +12,11 @@ non-human principal:
     ``/run/secrets/mod_identity_token``) via the GX.S10 file-secret
     pipeline. The token value never appears in the compose text or any
     env var; env carries only ``MOD_API_URL`` + ``MOD_IDENTITY_TOKEN_FILE``.
+  * stack-public-api-url: the injected ``MOD_API_URL`` is MOD's PUBLIC API
+    origin (bare ``scheme://host[:port]``) whenever one resolves, so a stack
+    works from ANY machine, local or remote; an authored ``MOD_API_URL``
+    always wins, and with no public origin the internal URL
+    (``internal_api_url``) is injected as before.
   * Auth (dependencies.require_bearer_or_api_key) accepts
     ``Authorization: Bearer <token>`` and resolves it to the stack's — or
     its targeting App's — service account, then enforces a default-deny
@@ -38,6 +43,7 @@ import base64
 import logging
 import os
 from typing import Optional
+from urllib.parse import urlparse
 
 from datetime import datetime, timedelta, timezone
 
@@ -49,6 +55,8 @@ from utils.build_task_token import mint_stack_identity_token
 
 from product_names import themed_logger
 logger = themed_logger(__name__, 'stacks')
+
+_sis = None
 
 IDENTITY_SECRET_NAME = "mod_identity_token"
 IDENTITY_TARGET = "/run/secrets/mod_identity_token"
@@ -174,6 +182,7 @@ def resolve_stack_principal(db: Session, stack) -> models.User:
 # ---------------------------------------------------------------------------
 
 SETTING_API_TLS = "stacks.identity_api_tls"
+SETTING_PUBLIC_API_URL = "platform.public_api_url"
 IDENTITY_ENV_API_CA = "MOD_API_CA_FILE"
 IDENTITY_CA_NAME = "api-ca.pem"
 INTERNAL_API_TLS_URL = "https://api-tls:443"
@@ -211,13 +220,71 @@ def internal_api_url(db=None) -> str:
     11-30.INTERNAL-API-TLS (1.1.3): with ``stacks.identity_api_tls`` on AND a
     CA bundle present, the URL becomes the TLS terminator
     (``API_INTERNAL_TLS_URL``, default ``https://api-tls:443``). An explicit
-    ``API_INTERNAL_URL`` always wins (operator override)."""
+    ``API_INTERNAL_URL`` always wins (operator override).
+
+    stack-public-api-url: this INTERNAL url is what gets injected as
+    ``MOD_API_URL`` only when no public origin resolves
+    (``public_api_origin``) — a LAN-only install, co-located by definition."""
     explicit = os.getenv("API_INTERNAL_URL")
     if explicit:
         return explicit
     if _api_tls_enabled(db) and _internal_ca_pem() is not None:
         return os.getenv("API_INTERNAL_TLS_URL", INTERNAL_API_TLS_URL)
     return "http://api:80"
+
+
+def _bare_origin(raw) -> str:
+    """``scheme://host[:port]`` out of ``raw``, or "" when it is not an
+    http(s) URL with a host. Any path/query/fragment is dropped: consumers
+    append their own paths (the git broker appends ``/v1/...``, dorothy's
+    config appends ``/v1``), so a bare origin is the only correct shape.
+    Never raises — a malformed value simply resolves to nothing."""
+    raw = raw.strip() if isinstance(raw, str) else ""
+    if not raw:
+        return ""
+    try:
+        parsed = urlparse(raw)
+    except ValueError:
+        return ""
+    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+        return ""
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def public_api_origin(db=None) -> str:
+    """stack-public-api-url: MOD's PUBLIC API origin for persistent stacks —
+    the one address that works from ANY machine, local or remote.
+
+    Resolution order (first bare origin wins):
+      1. the ``platform.public_api_url`` setting (origin-only validated at
+         registration; its ``MOD_PUBLIC_API_URL`` env fallback rides the
+         setting read);
+      2. ``API_EXTERNAL_URL`` then ``API_URL`` env — the platform's
+         established public-address chain (cf. services/host_lockdown.py);
+      3. derived ``PROTOCOL://API_SUBDOMAIN.BASE_DOMAIN`` (same shape as
+         the manager-stack router's external-URL helper);
+      4. nothing resolvable -> "" and the caller falls back to the internal
+         url (``internal_api_url``), so a LAN-only install keeps working.
+
+    Never raises: an identity injection must never break a deploy."""
+    from services.platform_settings import get_setting
+    candidates = []
+    try:
+        candidates.append(str(get_setting(SETTING_PUBLIC_API_URL, db=db) or ""))
+    except Exception:  # a settings read must never break a deploy
+        pass
+    candidates.append(os.getenv("API_EXTERNAL_URL") or "")
+    candidates.append(os.getenv("API_URL") or "")
+    base = (os.getenv("BASE_DOMAIN") or "").strip()
+    if base:
+        sub = (os.getenv("API_SUBDOMAIN") or "api").strip()
+        proto = (os.getenv("PROTOCOL") or "https").strip()
+        candidates.append(f"{proto}://{sub}.{base}")
+    for raw in candidates:
+        origin = _bare_origin(raw)
+        if origin:
+            return origin
+    return ""
 
 
 def _iso8601_z(dt: datetime) -> str:
@@ -279,23 +346,37 @@ def mint_identity_secret(db: Session, stack, *, name: str = IDENTITY_SECRET_NAME
     }
 
 
-def _add_env_to_all_services(spec: dict, envmap: dict) -> None:
-    """Add env entries to EVERY service (list- and dict-shaped env)."""
+def _add_env_to_all_services(spec: dict, envmap: dict, only=None,
+                             skip_existing: frozenset = frozenset()) -> None:
+    """Add env entries to EVERY service (list- and dict-shaped env), or only the
+    named services when ``only`` is given (RTL.7b.1; None = every service).
+
+    ``skip_existing`` (stack-public-api-url): keys already present in a
+    service's environment are NOT overwritten — the stack author's value
+    wins. Every other key is always written, so the token file lands even
+    when the author set their own MOD_API_URL."""
     services = (spec or {}).get("services") or {}
-    for svc in services.values():
+    for name, svc in services.items():
         if not isinstance(svc, dict):
+            continue
+        if only is not None and name not in only:
             continue
         env = svc.get("environment")
         if isinstance(env, list):
-            env.extend(f"{k}={v}" for k, v in envmap.items())
+            present = {e.split("=", 1)[0] for e in env if isinstance(e, str)}
+            env.extend(f"{k}={v}" for k, v in envmap.items()
+                       if k not in skip_existing or k not in present)
         else:
             if not isinstance(env, dict):
                 env = {}
                 svc["environment"] = env
-            env.update(envmap)
+            for k, v in envmap.items():
+                if k in skip_existing and k in env:
+                    continue
+                env[k] = v
 
 
-def _add_volume_to_all_services(spec: dict, vol: str) -> None:
+def _add_volume_to_all_services(spec: dict, vol: str, only=None) -> None:
     """Append a volume string to EVERY service (30.6.8 c8-A1 dir-bind form).
 
     Same shape-tolerance as ``_add_env_to_all_services``: missing list ->
@@ -303,8 +384,10 @@ def _add_volume_to_all_services(spec: dict, vol: str) -> None:
     list so nothing is silently dropped; already-present volume not duplicated
     (so a double apply stays idempotent)."""
     services = (spec or {}).get("services") or {}
-    for svc in services.values():
+    for name, svc in services.items():
         if not isinstance(svc, dict):
+            continue
+        if only is not None and name not in only:
             continue
         vols = svc.get("volumes")
         if isinstance(vols, list):
@@ -329,6 +412,25 @@ def _worker_supports_secret_refresh(worker) -> bool:
     simply does not qualify."""
     specs = getattr(worker, "hardware_specs", None)
     return isinstance(specs, dict) and specs.get("secret_refresh") is True
+
+
+
+def resolve_last_placement_worker(db: Optional[Session], stack):
+    """The WorkerLicense row of the host the stack last ran on
+    (``stack.target_worker``), or None when it has no recorded placement or the
+    row cannot be read. Never raises: a restore/reconciler redeploy must not
+    fail because a worker row is unreadable."""
+    name = getattr(stack, "target_worker", None)
+    if db is None or not name:
+        return None
+    try:
+        return (db.query(models.WorkerLicense)
+                  .filter(models.WorkerLicense.worker_name == name)
+                  .first())
+    except Exception:
+        logger.warning("stack identity: last-placement worker lookup failed (stack=%s)",
+                       getattr(stack, "id", "?"))
+        return None
 
 
 def apply_stack_identity(db: Optional[Session], stack, bundle: dict, spec: dict,
@@ -366,14 +468,28 @@ def apply_stack_identity(db: Optional[Session], stack, bundle: dict, spec: dict,
     # proven to materialise file secrets, so skip rather than ship a mount
     # an older worker turns into a bind of "/mod_identity_token".
     if worker is None:
-        logger.info("stack identity: target worker unknown; skipping (stack=%s)",
-                    stack.id)
-        return False
+        # 12-09 reboot lesson (12-09.IDENTITY-TOKEN-LOST-ON-REBOOT): the boot
+        # RESTORE redeploy has no named target, and skipping here silently
+        # dropped the identity mount + env from every recreated container.
+        # The stack's last known placement (``target_worker`` = where it is
+        # running) is the host the restore lands on, so resolve it and apply
+        # the SAME capability gate to that worker. Only when the stack has no
+        # recorded placement (never deployed) do we still skip.
+        worker = resolve_last_placement_worker(db, stack)
+        if worker is None:
+            logger.info("stack identity: target worker unknown and no last "
+                        "placement; skipping (stack=%s)", stack.id)
+            return False
+        logger.info("stack identity: target unnamed; using the last placement "
+                    "(stack=%s worker=%s)", stack.id,
+                    getattr(worker, "worker_name", "?"))
     from routers.persistent_stacks._shared import _worker_supports_file_secrets
     if not _worker_supports_file_secrets(worker):
         logger.info("stack identity: worker lacks file secrets; skipping (stack=%s)",
                     stack.id)
         return False
+
+    only = None
 
     # ---------------------------------------------------------------------
     # 30.6.8 c8-A1 — two delivery forms, gated on the worker's capability.
@@ -402,22 +518,32 @@ def apply_stack_identity(db: Optional[Session], stack, bundle: dict, spec: dict,
                                  name=f"{IDENTITY_DIR_NAME}/{IDENTITY_SECRET_NAME}"))
         # NO bundle["mounts"] entry on purpose: render_worker_spec would emit a
         # top-level ``secrets:`` stanza, which the dir-bind worker does not want.
-        _add_volume_to_all_services(spec, IDENTITY_DIR_VOLUME)
+        _add_volume_to_all_services(spec, IDENTITY_DIR_VOLUME, only=only)
         api_url = internal_api_url(db)
-        envmap = {
-            IDENTITY_ENV_API_URL: api_url,
-            IDENTITY_ENV_FILE: IDENTITY_DIR_FILE,
-        }
-        if api_url.startswith("https://"):
-            # The CA certificate is public; it rides next to the token so the
-            # stack can verify the TLS hop (SSL_CERT_FILE-style clients).
+        # stack-public-api-url: hand the PUBLIC origin (works from any
+        # machine) when one resolves; the author's own MOD_API_URL, if any,
+        # still wins. No public origin -> today's internal URL.
+        origin = public_api_origin(db)
+        envmap = {IDENTITY_ENV_FILE: IDENTITY_DIR_FILE}
+        skip_existing = frozenset()
+        if origin:
+            envmap[IDENTITY_ENV_API_URL] = origin
+            skip_existing = frozenset({IDENTITY_ENV_API_URL})
+        else:
+            envmap[IDENTITY_ENV_API_URL] = api_url
+        if not origin and api_url.startswith("https://"):
+            # The internal TLS terminator's CA is an INTERNAL certificate the
+            # public trust store does not carry, so it rides next to the
+            # token (SSL_CERT_FILE-style clients). A public origin never gets
+            # it — a public certificate verifies system-wide.
             bundle["secret_files"].append({
                 "name": f"{IDENTITY_DIR_NAME}/{IDENTITY_CA_NAME}",
                 "content_b64": base64.b64encode(_internal_ca_pem()).decode("ascii"),
                 "mode": 0o444,
             })
             envmap[IDENTITY_ENV_API_CA] = f"{IDENTITY_DIR_TARGET}/{IDENTITY_CA_NAME}"
-        _add_env_to_all_services(spec, envmap)
+        _add_env_to_all_services(spec, envmap, only=only,
+                                 skip_existing=skip_existing)
         logger.info("stack identity: dir-bind form (stack=%s)", stack.id)
         return True
 
@@ -426,13 +552,18 @@ def apply_stack_identity(db: Optional[Session], stack, bundle: dict, spec: dict,
         "target": IDENTITY_TARGET,
         "mode": 0o400,
         "dir_env": "MOD_SECRETS_DIR",
-        "services": None,  # every service
+        "services": list(only) if only is not None else None,  # None = every service
     }
-    # Legacy single-file workers cannot carry the CA file: stay on http.
+    # stack-public-api-url: same public-origin rule as the dir-bind form.
+    # Legacy single-file workers cannot carry a CA file: with no public
+    # origin they stay on the internal URL (http, or the operator's explicit
+    # API_INTERNAL_URL) exactly as before.
+    origin = public_api_origin(db)
+    skip_existing = frozenset({IDENTITY_ENV_API_URL}) if origin else frozenset()
     _add_env_to_all_services(spec, {
-        IDENTITY_ENV_API_URL: os.getenv("API_INTERNAL_URL", "http://api:80"),
+        IDENTITY_ENV_API_URL: origin or os.getenv("API_INTERNAL_URL", "http://api:80"),
         IDENTITY_ENV_FILE: IDENTITY_TARGET,
-    })
+    }, only=only, skip_existing=skip_existing)
     logger.info("stack identity: legacy single-file form (stack=%s)", stack.id)
     return True
 
@@ -479,6 +610,52 @@ _STACK_RULES: tuple = tuple(
     _compile_rule(m, t, k) for (m, t, k) in _STACK_ALLOWLIST
 )
 
+# SC25 (1.1.5, design: results-1110/VECTOR-STORE-DESIGN-1210.md): a stack may use the
+# tenant's user vector store (the routes in routers/vector_store.py, mounted under
+# /v1/cyclone) with its identity token, e.g. Scarecrow's engine adapter. The routes
+# already derive the tenant from the credential (never the body), so the stack's
+# service user is confined to its own tenant collection. OFF by default: the routes
+# stay default-deny for stacks until STACK_IDENTITY_VECTOR_ROUTES is turned on.
+# The collection purge (DELETE /v1/cyclone/vector/collection) is deliberately
+# NOT listed. Paths are the effective ones: routers/vector_store.py declares
+# prefix="/vector" and main.py mounts it at "/v1/cyclone".
+_VECTOR_STACK_ALLOWLIST: tuple = (
+    ("POST", "/v1/cyclone/vector/upsert", "none"),
+    ("POST", "/v1/cyclone/vector/query", "none"),
+    ("DELETE", "/v1/cyclone/vector/namespace", "none"),
+)
+_VECTOR_STACK_RULES: tuple = tuple(
+    _compile_rule(m, t, k) for (m, t, k) in _VECTOR_STACK_ALLOWLIST
+)
+
+
+def _vector_routes_enabled() -> bool:
+    return os.getenv("STACK_IDENTITY_VECTOR_ROUTES", "").strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def _is_vector_stack_route(request) -> bool:
+    """True iff the vector flag is on and the request exactly matches one
+    of the three allowlisted vector routes (all ``"none"`` kind: route-only,
+    no resource widening). The collection purge is not allowlisted, so it
+    never matches. Tenant scoping is not decided here: ``resolve_identity_claims``
+    pins the stack/app to the token's tenant before consulting this, and the
+    vector handlers derive the tenant from the credential
+    (``require_vector_tenant``), never from the request body."""
+    if not _vector_routes_enabled():
+        return False
+    path = _request_path(request)
+    if path.endswith("/"):
+        path = path.rstrip("/") or "/"
+    method = _request_method(request)
+    return any(rule.method == method and rule.regex.match(path)
+               for rule in _VECTOR_STACK_RULES)
+
+
+_APPROVAL_STACK_ALLOWLIST = ()
+def _is_approval_stack_route(request):
+    return False
+
 
 # Allow-list: statuses in which a stack's own containers may legitimately call
 # workflow routes (startup hooks run while "deploying"). created/stopped/failed/
@@ -516,6 +693,13 @@ def check_stack_scope(db: Session, request, *, stack_id: int, app_id: Optional[i
 
     Raises HTTPException(403, "stack_scope_denied" / "app_key_scope_denied").
     """
+    # SC25: with STACK_IDENTITY_VECTOR_ROUTES on, the three allowlisted
+    # vector routes are admitted for stack identities directly -- including
+    # app-bound ones, which would otherwise return from the app-scope
+    # branch below before the vector allowlist is ever read. Everything
+    # else (purge included) falls through unchanged.
+    if _is_vector_stack_route(request):
+        return
     if app_id is not None:
         from services.app_key_scope import check_app_scope
         if api_key is None:
@@ -533,7 +717,7 @@ def check_stack_scope(db: Session, request, *, stack_id: int, app_id: Optional[i
     if path.endswith("/"):
         path = path.rstrip("/") or "/"
     method = _request_method(request)
-    for rule in _STACK_RULES:
+    for rule in _STACK_RULES + (_VECTOR_STACK_RULES if _vector_routes_enabled() else ()):
         if rule.method != method:
             continue
         m = rule.regex.match(path)
@@ -613,6 +797,13 @@ def resolve_identity_claims(db: Session, request, claims: dict) -> models.User:
             logger.info("stack identity rejected: app service user not live (app=%s)",
                         app_id)
             raise HTTPException(status_code=401, detail="Stack identity not valid.")
+        # SC25: the three flag-gated vector routes are admitted here, after
+        # the tenant/app/stack-binding/service-user checks above (all 401s
+        # retained) -- the app allowlist does not list them, so the
+        # check_app_scope call below would 403 them. Purge and every other
+        # route still go through the app allowlist.
+        if _is_vector_stack_route(request):
+            return user
         # scope = the app's allowlist, against the app's real key row
         from services.app_key_scope import check_app_scope
         api_key = None
@@ -768,7 +959,8 @@ def push_rotated_identity(db, stack, *, now=None) -> dict:
     return _result("pushed", None, expires_at)
 
 
-def _notify_rotation_failure(db, stack, *, dedupe_key=None) -> int:
+def _notify_rotation_failure(db, stack, *, dedupe_key=None,
+                             reason: str = "dispatch_failed") -> int:
     """One tenant-scoped Notification for a rotation that could not push.
 
     Recipient is the stack's own service user (same tenant as the stack — S1);
@@ -797,7 +989,7 @@ def _notify_rotation_failure(db, stack, *, dedupe_key=None) -> int:
         db.add(models.Notification(
             recipient_user_id=user.id,
             message=(f"Stack {stack.name}: identity token rotation could not push "
-                     f"(reason: dispatch_failed); redeploy required"),
+                     f"(reason: {reason}); redeploy required"),
             is_read=False,
             notification_type="stack_identity_redeploy",
             severity="warning",

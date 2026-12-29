@@ -176,6 +176,7 @@ func main() {
 
 	log := slog.New(slog.NewJSONHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
+
 	// Load config
 	cfg, err := config.Load(*configPath)
 	if err != nil {
@@ -750,7 +751,19 @@ func main() {
 				entry["down"] = o.Down
 				entry["down_services"] = o.DownServices
 			}
-			if executor.SecretRedeployWanted(o.Running, o.Total, executor.StackSecretsMissing(o.Project)) {
+			// BUG-1213 follow-up (host restart 12-13): container posture is
+			// deliberately NOT part of this test. The old rule also required
+			// running < total, on the theory that a fully-up stack needs
+			// nothing — but the identity dir is a DIRECTORY bind: docker
+			// recreates it empty at boot, every container stays healthy while
+			// the token file is gone, and the stack silently fails outbound
+			// MOD API calls with no visible symptom until a person notices
+			// (Dorothy stack 49, 12-13: "can't add repos", all containers
+			// healthy). A lost secret dir is a lost-secrets event on its own;
+			// the manager side guards the reaction (desired state, assigned
+			// worker, in-flight deploy, backoff), so one loss yields one
+			// recovery, not a loop.
+			if executor.StackSecretsMissing(o.Project) {
 				entry["secrets_missing"] = true
 			}
 			// LLM-gateway scrape (group R 27.5c): raw /workers + /metrics the
@@ -788,6 +801,7 @@ func main() {
 		defer cancel()
 		return exec.HostBoundPortsByProject(hbCtx)
 	})
+
 
 	// KEEP-WARM-1.1.3: idle keep-warm slot keys (tenant|digest|node) ride on
 	// every beat; placement uses them as a hint only (the pool re-checks the

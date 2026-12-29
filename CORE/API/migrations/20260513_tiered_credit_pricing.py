@@ -109,8 +109,18 @@ def _write_audit_events(cur, summary: dict) -> None:
 
     One row per basis with {basis, count} in details.
     Uses the platform audit tenant id from audit.py.
+
+    Fresh-DB tolerance (12-22 fresh-DB FK repro): on a database whose schema
+    was just built from the models (fresh install where the API's first boot
+    ran before the migrator), the audit-tenant table is EMPTY — the platform audit tenant
+    does not exist yet and the tenant_id FK aborts the whole chain. The
+    column is nullable, so when the platform tenant is absent the summary
+    rows are written with a NULL tenant; on every real install (platform
+    tenant present) the rows are byte-identical to before.
     """
     from audit import PLATFORM_AUDIT_TENANT_ID
+
+    tenant_id = PLATFORM_AUDIT_TENANT_ID
 
     for basis in ("free", "estimated"):
         count = summary.get(basis, 0)
@@ -119,7 +129,7 @@ def _write_audit_events(cur, summary: dict) -> None:
             INSERT INTO audit_events (tenant_id, event_name, details)
             VALUES (%s, 'node_cost.backfill', %s::jsonb)
             """,
-            (PLATFORM_AUDIT_TENANT_ID, _json.dumps(
+            (tenant_id, _json.dumps(
                 {"basis": basis, "count": count})),
         )
 

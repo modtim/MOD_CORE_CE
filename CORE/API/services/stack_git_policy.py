@@ -163,6 +163,14 @@ class GitRepoPolicy(BaseModel):
     # (a push carrying a commit with >=2 parents is ref_denied
     # merge_commit_not_allowed) unless a tenant admin opts in per repo.
     allow_merge_commits: StrictBool = False
+    # 12-21.REPO-ACCESS-GRANTS (design §1.3): the Code-Repos registry row this
+    # entry is LINKED to, or None for a hand-set entry ("unlinked"). Set by the
+    # grants bridge (the grants service's ensure_linked_entry) or by an
+    # admin PUT; validated against the tenant's LIVE registry rows at every
+    # policy write (validate_repo_links below) — a link to a missing/foreign/
+    # deleted repo refuses the write (invalid_repo_link). Stored as an INT
+    # here; the FK is enforced at write time, not by the JSONB.
+    repo_id: Optional[int] = None
 
     @field_validator("alias")
     def _alias_ok(v: str) -> str:
@@ -196,6 +204,18 @@ class GitRepoPolicy(BaseModel):
     def _author_glob_ok(v: Optional[str]) -> Optional[str]:
         if v is not None:
             return _check_author_email_pattern(v)
+        return v
+
+    @field_validator("repo_id")
+    def _repo_id_shape_ok(v: Optional[int]) -> Optional[int]:
+        # SHAPE only (positive int or None) — the live/same-tenant check needs
+        # the DB and runs at every policy WRITE (validate_repo_links). The
+        # stored-blob read path (policy_for_stack) must never fail on a link
+        # whose repo was deleted afterwards: that reads back as linked, and
+        # the enforcement points fail closed (grant_denied/repo_not_live).
+        if v is not None and (not isinstance(v, int) or isinstance(v, bool)
+                              or v <= 0):
+            raise ValueError("repo_id must be a positive integer or null")
         return v
 
 
@@ -289,3 +309,36 @@ def ref_allowed(repo: GitRepoPolicy, refname: str) -> tuple[bool, str]:
             return (True, "")
         return (False, "tag_not_allowed")
     return (False, "non_branch_ref")
+
+
+def validate_repo_links(db, stack, repos) -> None:
+    """12-21.REPO-ACCESS-GRANTS (design §1.3): every entry's OPTIONAL repo_id
+    must reference a LIVE registry row in the SAME tenant as the stack, else
+    the policy write is refused (ValueError -> the router maps it to 422
+    invalid_repo_link). Unlinked entries (repo_id None) pass untouched.
+    Called at every policy WRITE (the tenant-admin PUT and the grants bridge);
+    the read path never calls it (a deleted repo reads back linked and the
+    enforcement points fail closed).
+
+    CE-safe: models.GitRepo is PAID-ONLY (the repo registry), so in a CE
+    build there IS no registry and ANY repo_id is refused (fail closed) —
+    the field exists on the policy shape but can never point at a link."""
+    import models  # local import: services must not depend on routers/models
+                   # at import time in this module's load order
+    repo_model = getattr(models, "GitRepo", None)
+    for r in repos or []:
+        rid = getattr(r, "repo_id", None)
+        if rid is None:
+            continue
+        if repo_model is None:
+            raise ValueError(
+                f"invalid_repo_link: repo_id {rid} cannot be linked in this "
+                f"edition (the git-repos registry is not present)")
+        row = (db.query(repo_model)
+               .filter(repo_model.id == int(rid),
+                       repo_model.tenant_id == stack.tenant_id,
+                       repo_model.deleted_at.is_(None)).first())
+        if row is None:
+            raise ValueError(
+                f"invalid_repo_link: repo_id {rid} is not a live git repo of "
+                f"this tenant")

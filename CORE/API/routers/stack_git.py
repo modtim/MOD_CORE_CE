@@ -169,6 +169,10 @@ async def stack_git_token(
     deny_reason: Optional[str] = None
     upstream: Optional[str] = None
     source = creds.get("source") or {}
+    # 12-21.REPO-ACCESS-GRANTS (§4.1): the grant-ladder audit context
+    # (repo_id/grant_ids/scope on a denial, the legacy_ok unlinked flag on
+    # an allow) — None unless the ladder spoke.
+    grant_details: Optional[dict] = None
     try:
         if creds["denial"] == "source_not_allowed":
             # GIT-BROKER-SOURCE-NET-1128: enforce mode refused a non-stack
@@ -199,6 +203,21 @@ async def stack_git_token(
             outcome = f"denied:{code}"
             deny_reason = reason
             return _deny(status, code, reason)
+        # 12-21.REPO-ACCESS-GRANTS (§4.1): the grant ladder runs AFTER the
+        # policy decision — linked entries need the effective read/write,
+        # unlinked aliases follow the mode ladder (off: invisible; legacy_ok:
+        # proceed + audit flag; enforce: grant_denied/not_linked). ONE brain:
+        # services/stack_git_broker.grant_check.
+        repo_entry = _git_policy.repo_policy(stack, alias)
+        deny_code, deny_reason2, gextra, _geff = _git_broker.grant_check(
+            db, stack, repo_entry, want_write=(op == "push"))
+        if deny_code is not None:
+            outcome = f"denied:{deny_code}"
+            deny_reason = deny_reason2
+            grant_details = gextra
+            return _deny(403, deny_code, deny_reason2)
+        if gextra:
+            grant_details = gextra  # legacy_ok unlinked flag (allow row)
         try:
             token = mint_stack_git_token(
                 stack_id=int(stack.id), tenant_id=int(stack.tenant_id),
@@ -229,7 +248,8 @@ async def stack_git_token(
             alias=alias, upstream=upstream, op=op, result=outcome,
             deny_reason=deny_reason, user_id=None,
             remote_ip_class=source.get("cls"),
-            ip_prefix=_git_source.ip_prefix(source.get("ip")))
+            ip_prefix=_git_source.ip_prefix(source.get("ip")),
+            details_extra=grant_details)
         if not audited:
             # FAIL CLOSED: a refused audit write refuses the whole mint —
             # no token is returned (same rule as stack_obo._audit).
@@ -498,19 +518,24 @@ async def _git_advertisement(db, resp_up, client, *, audit_row, stack_id,
 
 
 def _git_deny_audited(db, *, stack_id, tenant_id, alias, upstream, op, jti,
-                      status, code, reason, www=False, source=None):
+                      status, code, reason, www=False, source=None,
+                      details_extra=None):
     """ONE stack_git_op row with result denied + deny_reason for a denial
     (C6: denials are audited too, and the audit is FAIL CLOSED — a failed
     write refuses 503 git_audit_unavailable and nothing is forwarded).
     ``source`` (the classifier's dict) supplies remote_ip_class + ip_prefix
-    on EVERY row (GIT-BROKER-SOURCE-NET-1128)."""
+    on EVERY row (GIT-BROKER-SOURCE-NET-1128). ``details_extra`` (12-21
+    REPO-ACCESS-GRANTS §4.5) carries the grant-ladder context — repo_id /
+    grant_ids / scope — on grant denials; ids only, never path contents
+    beyond the matched pattern or any credential."""
     src = source or {}
     ok = _git_broker._audit_git(
         db, event_name="stack_git_op", tenant_id=tenant_id,
         stack_id=stack_id, alias=alias, upstream=upstream, op=op,
         result="denied", deny_reason=reason or code, jti=jti,
         remote_ip_class=src.get("cls"),
-        ip_prefix=_git_source.ip_prefix(src.get("ip")))
+        ip_prefix=_git_source.ip_prefix(src.get("ip")),
+        details_extra=details_extra)
     if not ok:
         raise HTTPException(status_code=503, detail="git_audit_unavailable")
     return _git_deny(status, code, reason, www=www)
@@ -609,13 +634,25 @@ async def stack_git_info_refs(
                                      jti=jti, status=403,
                                      code="git_policy_denied",
                                      reason="op_not_allowed")
+    # 12-21.REPO-ACCESS-GRANTS (§4.2): the grant ladder on the read side —
+    # a linked entry needs the effective read/write for the token's op;
+    # unlinked aliases follow the mode ladder (off invisible / legacy_ok
+    # proceeds / enforce grant_denied not_linked). ONE brain: grant_check.
+    deny_code, deny_reason, gextra, _geff = _git_broker.grant_check(
+        db, stack, repo, want_write=(op == "push"))
+    if deny_code is not None:
+        return _git_deny_audited(db, source=creds.get("source"),
+                                 stack_id=stack_id, tenant_id=tenant_id,
+                                 alias=alias, upstream=repo.upstream, op=op,
+                                 jti=jti, status=403, code=deny_code,
+                                 reason=deny_reason, details_extra=gextra)
     if not _git_broker.consume_git_token_use(db, claims, "info_refs"):
         return _git_deny(401, GENERIC_401, www=True)  # replayed/expired: generic body
     if not _git_broker._git_rate_ok(db, stack_id):
         return _git_deny(429, "git_rate_limited")
     if not _git_broker.acquire_slot(db, stack_id):
         return _git_deny(429, "git_concurrency_limited")
-    secret = _git_broker.get_bot_credential(db, tenant_id, alias)
+    secret = _git_broker.get_bot_credential(db, tenant_id, alias, stack=stack)
     url = _git_broker.upstream_url(db, repo.upstream, "/info/refs")
     if url is None or secret is None:
         _git_broker.release_slot(stack_id)
@@ -746,13 +783,27 @@ async def stack_git_upload_pack(
                                  alias=alias, upstream=repo.upstream, op=op,
                                  jti=jti, status=403,
                                  code="git_policy_denied", reason="read_not_allowed")
+    # 12-21.REPO-ACCESS-GRANTS (§4.2): the grant ladder on the fetch side —
+    # same ONE brain as info/refs and receive-pack (grant_check). The
+    # upload-pack BODY is not decoded (git gzips it; forwarding UNCHANGED is
+    # the contract), so the per-want branch terms bind at the advertisement
+    # and at push time — the same honest posture the policy branch patterns
+    # have today (they bind gate_push/merge, not the advertisement either).
+    deny_code, deny_reason, gextra, _geff = _git_broker.grant_check(
+        db, stack, repo, want_write=(op == "push"))
+    if deny_code is not None:
+        return _git_deny_audited(db, source=creds.get("source"),
+                                 stack_id=stack_id, tenant_id=tenant_id,
+                                 alias=alias, upstream=repo.upstream, op=op,
+                                 jti=jti, status=403, code=deny_code,
+                                 reason=deny_reason, details_extra=gextra)
     if not _git_broker.consume_git_token_use(db, claims, "rpc"):
         return _git_deny(401, GENERIC_401, www=True)
     if not _git_broker._git_rate_ok(db, stack_id):
         return _git_deny(429, "git_rate_limited")
     if not _git_broker.acquire_slot(db, stack_id):
         return _git_deny(429, "git_concurrency_limited")
-    secret = _git_broker.get_bot_credential(db, tenant_id, alias)
+    secret = _git_broker.get_bot_credential(db, tenant_id, alias, stack=stack)
     url = _git_broker.upstream_url(db, repo.upstream, "/git-upload-pack")
     if url is None or secret is None:
         _git_broker.release_slot(stack_id)
@@ -805,10 +856,14 @@ GIT_RECEIVE_PACK_RESULT_TYPE = "application/x-git-receive-pack-result"
 
 async def _quarantine_denied(db, creds, *, stack_id, tenant_id, alias,
                              upstream, op, jti, parsed, refs, status, code,
-                             reason=None, verdict=None):
+                             reason=None, verdict=None, grant_detail=None):
     """The quarantine denial writes the audit row FIRST with the author-check
     evidence (deny_reason), fail closed, and forwards NOTHING. report-status
-    body when the client asked for it, else the C7 JSON code."""
+    body when the client asked for it, else the C7 JSON code.
+    12-21.REPO-ACCESS-GRANTS (§4.5): ``grant_detail``
+    ({repo_id, grant_ids, scope}) rides a GRANT-related refusal (the gate's
+    path_denied) into the audit details — grant IDS only, never path
+    contents, never a token."""
     src = creds.get("source") or {}
     # C11: the author-check evidence lives under details["quarantine"]; the
     # C7 result/deny_reason keys stay at the top of details.
@@ -817,6 +872,8 @@ async def _quarantine_denied(db, creds, *, stack_id, tenant_id, alias,
                               "tips": _git_quarantine._tips_of(
                                   parsed.commands)},
                "result": "denied", "deny_reason": reason or code}
+    if grant_detail:
+        details.update(grant_detail)
     ok = _git_broker._audit_git(
         db, event_name="stack_git_op", tenant_id=tenant_id,
         stack_id=stack_id, alias=alias, upstream=upstream, op=op,
@@ -880,14 +937,21 @@ def _git_denial_common(db, creds, *, stack_id, alias):
 def _git_policy_gate(db, stack, alias, *, want_write: bool,
                      op=None, jti=None, source=None):
     """Policy gate shared by the read and push routes: -> (Response|None,
-    repo). ``want_write`` adds the write flag check (write_not_allowed)."""
+    repo, eff). ``want_write`` adds the write flag check (write_not_allowed).
+
+    12-21.REPO-ACCESS-GRANTS (§4.2/§4.3): after the policy flags the grant
+    ladder runs (ONE brain: _git_broker.grant_check) — a denial is 403
+    grant_denied with the ladder context audited (§4.5); on success ``eff``
+    is the resolved EffectiveAccess (None when the ladder resolved nothing —
+    mode off / unlinked legacy / CE) and rides on to the branch (gate_push)
+    and path (quarantine frame) terms downstream."""
     if not _git_broker._git_conservative("stacks.git.enabled", False, db):
         # M-4: a settings-read failure is treated as DISABLED (fail closed)
         return (_git_deny_audited(db, source=source, stack_id=stack_id_of(stack),
                                   tenant_id=stack.tenant_id, alias=alias,
                                   upstream=None, op=op, jti=jti,
                                   status=403, code="git_disabled",
-                                  reason="git_disabled"), None)
+                                  reason="git_disabled"), None, None)
     repo = _git_policy.repo_policy(stack, alias)
     if repo is None:
         return (_git_deny_audited(
@@ -896,20 +960,31 @@ def _git_policy_gate(db, stack, alias, *, want_write: bool,
             code="git_policy_denied",
             reason=("alias_unknown"
                     if _git_policy.policy_for_stack(stack).enabled
-                    else "policy_disabled")), None)
+                    else "policy_disabled")), None, None)
     if not repo.read:
         return (_git_deny_audited(db, source=source, stack_id=stack_id_of(stack),
                                   tenant_id=stack.tenant_id, alias=alias,
                                   upstream=repo.upstream, op=op, jti=jti,
                                   status=403, code="git_policy_denied",
-                                  reason="read_not_allowed"), None)
+                                  reason="read_not_allowed"), None, None)
     if want_write and not repo.write:
         return (_git_deny_audited(db, source=source, stack_id=stack_id_of(stack),
                                   tenant_id=stack.tenant_id, alias=alias,
                                   upstream=repo.upstream, op=op, jti=jti,
                                   status=403, code="git_policy_denied",
-                                  reason="write_not_allowed"), None)
-    return (None, repo)
+                                  reason="write_not_allowed"), None, None)
+    # 12-21.REPO-ACCESS-GRANTS: the grant ladder (design §2/§4).
+    deny_code, deny_reason, gextra, eff = _git_broker.grant_check(
+        db, stack, repo, want_write=want_write)
+    if deny_code is not None:
+        return (_git_deny_audited(db, source=source,
+                                  stack_id=stack_id_of(stack),
+                                  tenant_id=stack.tenant_id, alias=alias,
+                                  upstream=repo.upstream, op=op, jti=jti,
+                                  status=403, code=deny_code,
+                                  reason=deny_reason,
+                                  details_extra=gextra), None, None)
+    return (None, repo, eff)
 
 
 def stack_id_of(stack) -> int:  # noqa: F821 - helper below used by gates above
@@ -949,8 +1024,8 @@ async def stack_git_receive_pack(
                                  alias=alias, upstream=None, op=op, jti=jti,
                                  status=403, code="git_policy_denied",
                                  reason="op_not_allowed")
-    gated, repo = _git_policy_gate(db, stack, alias, want_write=True,
-                                   op=op, jti=jti, source=creds.get("source"))
+    gated, repo, eff = _git_policy_gate(db, stack, alias, want_write=True,
+                                        op=op, jti=jti, source=creds.get("source"))
     if gated is not None:
         return gated
     if not _git_broker.consume_git_token_use(db, creds["claims"], "rpc"):
@@ -1004,17 +1079,28 @@ async def stack_git_receive_pack(
     # EVERYTHING already read is forwarded as-is (the pack may arrive in the
     # SAME chunk as the command section, so the bytes past the flush packet
     # live in buf, not in the remaining stream): buf + the rest, UNCHANGED.
-    ok, code, reason, refs = _git_broker.gate_push(repo, parsed, cap, declared)
+    # 12-21.REPO-ACCESS-GRANTS (§4.3): when the ladder resolved an eff, the
+    # GRANT branch terms join the per-command policy check inside gate_push.
+    ok, code, reason, refs = _git_broker.gate_push(repo, parsed, cap, declared,
+                                                   eff=eff)
     if not ok:
         # the WHOLE push is denied, nothing forwarded; the audit row (refs
         # with short oids) is written BEFORE the answer, fail closed. The
-        # slot/vault were never taken (the gate runs first).
+        # slot/vault were never taken (the gate runs first). Under grant
+        # enforcement (eff) the row ALSO carries the ladder context (§4.5:
+        # repo_id + grant ids + scope — the refs themselves say WHICH ref
+        # failed the policy or the grant branch terms).
+        gdetail = None
+        if eff is not None:
+            gdetail = {"repo_id": getattr(repo, "repo_id", None),
+                       "grant_ids": list(eff.grant_ids), "scope": "branch"}
         if not _git_broker._audit_git(
             db, event_name="stack_git_op", tenant_id=tenant_id,
             stack_id=stack_id, alias=alias, upstream=repo.upstream, op=op,
             result="denied", deny_reason=reason, jti=jti, refs=refs,
             remote_ip_class=(creds.get("source") or {}).get("cls"),
-            ip_prefix=_git_source.ip_prefix((creds.get("source") or {}).get("ip"))):
+            ip_prefix=_git_source.ip_prefix((creds.get("source") or {}).get("ip")),
+            details_extra=gdetail):
             raise HTTPException(status_code=503,
                                 detail="git_audit_unavailable")
         if ("report-status" in parsed.caps
@@ -1037,6 +1123,11 @@ async def stack_git_receive_pack(
     enforce = mode == "enforce"
     quarantine_details = None
     held_pack = None
+    # 12-21.REPO-ACCESS-GRANTS (§4.3/§6): the resolved WRITE grant's path
+    # terms ride to the gate ONLY when the ladder resolved an eff (mode≠off
+    # + linked entry). An OLD gate image 400s unknown frame keys, so in
+    # mode=off (or unlinked/CE) the frame stays byte-identical to today.
+    path_scope = _git_broker.path_scope_for(eff)
     if enforce and _git_quarantine.needs_check(parsed.commands):
         try:
             verdict, held_pack = await _git_broker.quarantine_gate(
@@ -1049,7 +1140,8 @@ async def stack_git_receive_pack(
                 max_repo_bytes=int(_setting("stacks.git.gate_max_repo_bytes", 536870912)),
                 upstream=repo.upstream, secret=None,
                 creds_source=creds.get("source"), tenant_id=tenant_id,
-                stack_id=stack_id, alias=alias, op=op, jti=jti)
+                stack_id=stack_id, alias=alias, op=op, jti=jti,
+                path_scope=path_scope)
         except _git_quarantine.QuarantineError as exc:
             code = exc.code
             status = 429 if code == "repo_busy" else (
@@ -1062,12 +1154,19 @@ async def stack_git_receive_pack(
                 parsed=parsed, refs=refs, status=status, code=detail,
                 reason=None)
         if not verdict.ok:
+            # 12-21.REPO-ACCESS-GRANTS (§4.5): the gate's path refusal
+            # carries the grant context (repo id, grant IDS, scope "path")
+            # into the audit row — ids only, never path contents.
+            gdetail = None
+            if eff is not None and verdict.reason == "path_denied":
+                gdetail = {"repo_id": getattr(repo, "repo_id", None),
+                           "grant_ids": list(eff.grant_ids), "scope": "path"}
             return await _quarantine_denied(
                 db, creds, stack_id=stack_id, tenant_id=tenant_id,
                 alias=alias, upstream=repo.upstream, op=op, jti=jti,
                 parsed=parsed, refs=refs, status=403 if verdict.code == "ref_denied"
                 else 400, code=verdict.code, reason=verdict.reason,
-                verdict=verdict)
+                verdict=verdict, grant_detail=gdetail)
         # C11: the author-check evidence lives under details["quarantine"],
         # tips as {ref, new_sha} objects (the merge endpoint reads this row).
         quarantine_details = {"quarantine": {
@@ -1081,7 +1180,7 @@ async def stack_git_receive_pack(
     # credential and the upstream URL (a denial never spends a vault read)
     if not _git_broker.acquire_slot(db, stack_id):
         return _git_deny(429, "git_concurrency_limited")
-    secret = _git_broker.get_bot_credential(db, tenant_id, alias)
+    secret = _git_broker.get_bot_credential(db, tenant_id, alias, stack=stack)
     url = _git_broker.upstream_url(db, repo.upstream, "/git-receive-pack")
     if url is None or secret is None:
         _git_broker.release_slot(stack_id)
@@ -1262,6 +1361,21 @@ async def stack_git_merge(
             raise HTTPException(status_code=503,
                                 detail="git_audit_unavailable")
         return _git_deny(403, audit_code, reason)
+    # 12-21.REPO-ACCESS-GRANTS (§4.4): a merge moves an ALREADY-CHECKED ref,
+    # so the only grant term is the effective WRITE on the linked repo —
+    # branch scope was enforced at push time (gate_push) and path scope at
+    # the gate (quarantine evidence this route demands). Unlinked aliases
+    # follow the mode ladder (legacy_ok proceeds / enforce not_linked).
+    deny_code, deny_reason, _gextra, _geff = _git_broker.grant_check(
+        db, stack, repo, want_write=True)
+    if deny_code is not None:
+        if not _merge_audit(db, stack_id=stack_id, tenant_id=tenant_id,
+                            alias=alias, upstream=repo.upstream,
+                            result="denied", deny_reason=deny_reason,
+                            source=creds.get("source")):
+            raise HTTPException(status_code=503,
+                                detail="git_audit_unavailable")
+        return _git_deny(403, deny_code, deny_reason)
     if not _git_merge._merge_rate_ok(db, stack_id):
         if not _merge_audit(db, stack_id=stack_id, tenant_id=tenant_id,
                             alias=alias, upstream=repo.upstream,
@@ -1270,7 +1384,7 @@ async def stack_git_merge(
             raise HTTPException(status_code=503,
                                 detail="git_audit_unavailable")
         return _git_deny(429, "git_rate_limited")
-    secret = _git_broker.get_bot_credential(db, tenant_id, alias)
+    secret = _git_broker.get_bot_credential(db, tenant_id, alias, stack=stack)
     api_base = _git_merge._api_base(db, repo.upstream)
     if secret is None or api_base is None:
         if not _merge_audit(db, stack_id=stack_id, tenant_id=tenant_id,

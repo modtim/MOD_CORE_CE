@@ -270,7 +270,8 @@ def stack_session_token(stack: models.PersistentStack, claims: dict) -> str:
 
 def mint_stack_assertion(*, stack, user, claims, groups, user_type,
                          ttl_seconds: int
-                         = app_forward_auth.ASSERTION_TTL_SECONDS) -> str:
+                         = app_forward_auth.ASSERTION_TTL_SECONDS,
+                         db=None) -> str:
     """Mint the signed X-Mod-Assertion for a STACK host (30.6.4 c4d).
 
     Same shared core as the app family (app_forward_auth._mint_assertion), but
@@ -280,7 +281,32 @@ def mint_stack_assertion(*, stack, user, claims, groups, user_type,
     AppAssertionError on an unusable sub / oversized token, RuntimeError from
     _private_key() when the manager keypair is unset — the caller logs stack
     id + error class only and replies without the header (S5, never the token).
+
+    Tenant invariant (12-25, same as mint_app_assertion): a MOD user
+    (``user`` not None) may only be minted as a person under a stack of
+    THEIR OWN tenant. No platform-admin exception: a platform admin browsing
+    another tenant's stack host gets no assertion. Refusal raises
+    AppAssertionError("tenant_mismatch") (fail closed) and, when ``db`` is
+    given, writes a STACK_ASSERTION_MINT_REFUSED audit row (never a token).
+    ``user=None`` (KC-only identity) carries no MOD tenant to compare.
     """
+    # NULL tenant_id is a MISMATCH, never "no tenant to compare" (12-25
+    # finding 3): a tenant-less user must not be mintable into any stack.
+    if user is not None and (getattr(user, "tenant_id", None) is None
+                             or int(user.tenant_id) != int(stack.tenant_id)):
+        if db is not None:
+            app_forward_auth._audit_mint_refusal_own_session(
+                event_name="STACK_ASSERTION_MINT_REFUSED",
+                tenant_id=stack.tenant_id,
+                user_id=getattr(user, "id", None),
+                details={"stack_id": int(stack.id),
+                         "user_id": getattr(user, "id", None),
+                         "user_tenant_id": getattr(user, "tenant_id", None),
+                         "stack_tenant_id": int(stack.tenant_id),
+                         "user_is_platform_admin": bool(
+                             getattr(user, "is_platform_admin", False)),
+                         "code": "tenant_mismatch"})
+        raise app_forward_auth.AppAssertionError("tenant_mismatch")
     return app_forward_auth._mint_assertion(
         aud=f"stack:{int(stack.id)}",
         subject_claims={"stack_id": int(stack.id)},

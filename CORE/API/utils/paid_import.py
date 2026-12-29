@@ -111,6 +111,94 @@ def _is_absent(exc: ImportError, module_name: str) -> bool:
     return bool(missing) and (module_name == missing or module_name.startswith(missing + "."))
 
 
+def missing_module_absent(exc: BaseException, module_name: str) -> bool:
+    """True iff `exc` is an ImportError AND `module_name` itself is not
+    findable in this install (the CE carve dropped the file).
+
+    `exc.name` cannot decide this for ``from <pkg> import <submodule>``:
+    CPython reports ``name='services'`` (the package), not the missing
+    submodule, so endswith()/``_is_absent`` checks on ``exc.name`` never
+    match and a correctly-degraded CE import fell through to a WARNING
+    (task_output_scan, REPORT-5 D11). Asking find_spec about the target
+    instead distinguishes "this edition does not ship the module" (DEBUG,
+    skip) from "the module ships but one of its own imports is broken"
+    (find_spec succeeds -> WARNING, a real bug). A poisoned
+    ``sys.modules[name] = None`` entry (the CE-view tests) counts absent.
+    """
+    if not isinstance(exc, ImportError):
+        return False
+    try:
+        return importlib.util.find_spec(module_name) is None
+    except (ImportError, ValueError, ModuleNotFoundError):
+        return True
+
+
+# ---------------------------------------------------------------------------
+# Absent-optional-module logging (CE noise, clean-room-1227 REPORT-6).
+#
+# A fresh CE install denylists ~100 paid/compliance router modules; importing
+# each one in a try/except and logging WARNING produced ~1590 WARNINGs in the
+# first five minutes (15 uvicorn workers x ~106). Absence is the *expected*
+# CE state, not a problem. The quiet path therefore logs DEBUG per absent
+# module and accumulates the names so `flush_optional_absent_summary` can emit
+# ONE INFO summary per process. A module that ships but fails to import keeps
+# its WARNING -- callers must gate on `missing_module_absent` (find_spec on
+# the target), never on exc.name.
+# ---------------------------------------------------------------------------
+import logging as _logging
+
+_optional_absent_modules: set = set()
+_optional_absent_summary_logged = False
+
+
+def note_optional_absent(module_name: str, *, log=None) -> None:
+    """Record an optional module absent in this edition (DEBUG, deduped).
+
+    Used for `optional_paid(...) is None` sites, where None already proves
+    absence (optional_paid re-raises any real import failure).
+    """
+    logger = log or _logging.getLogger(__name__)
+    if module_name in _optional_absent_modules:
+        logger.debug("optional module %s not in this edition (already noted)",
+                     module_name)
+        return
+    _optional_absent_modules.add(module_name)
+    logger.debug("optional module %s not in this edition", module_name)
+
+
+def log_optional_absent(exc: BaseException, module_name: str, *, log) -> bool:
+    """Quiet-absence gate for try/except import sites.
+
+    Returns True (and DEBUG-logs + records) iff `exc` is the absence of
+    `module_name` itself -- the CE carve dropped the file. Returns False for
+    a shipped module whose own imports failed, so the caller keeps its
+    WARNING: that is a real bug, not an edition difference.
+    """
+    if missing_module_absent(exc, module_name):
+        note_optional_absent(module_name, log=log)
+        return True
+    return False
+
+
+def flush_optional_absent_summary(log=None) -> None:
+    """Emit the single per-process INFO summary of absent optional modules."""
+    global _optional_absent_summary_logged
+    if not _optional_absent_modules or _optional_absent_summary_logged:
+        return
+    _optional_absent_summary_logged = True
+    logger = log or _logging.getLogger(__name__)
+    logger.info("%d optional routers/modules not in this edition: %s",
+                len(_optional_absent_modules),
+                ", ".join(sorted(_optional_absent_modules)))
+
+
+def reset_optional_absent_registry() -> None:
+    """Clear the absent-module registry (tests only)."""
+    global _optional_absent_summary_logged
+    _optional_absent_modules.clear()
+    _optional_absent_summary_logged = False
+
+
 def optional_paid(module_name: str) -> Optional[ModuleType]:
     try:
         return importlib.import_module(module_name)

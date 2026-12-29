@@ -631,6 +631,7 @@ func (e *Executor) FenceStacks(ctx context.Context) ([]string, error) {
 				"project", o.Project, "ha_class", o.HAClass)
 			continue
 		}
+		markStackStopped(o.Project) // a fence is a stop on purpose: the self-heal must leave it down
 		out, err := e.composeCmd(ctx, Callbacks{}, o.Project, "", nil, "stop")
 		if err != nil {
 			failures = append(failures, fmt.Sprintf("%s: %v (%s)", o.Project, err, tail(out)))
@@ -805,6 +806,12 @@ func (e *Executor) healExitedStackSidecars(ctx context.Context, containers []typ
 		}
 		project := strings.TrimSpace(c.Labels[composeProjectLabel])
 		if project == "" {
+			continue
+		}
+		if stackStopMarked(project) {
+			// An operator stop/teardown or a fence ordered this project down
+			// (12-08): never restart what a stop has stopped, even while
+			// `compose stop` is mid-way and the project still reads Running > 0.
 			continue
 		}
 		obs := byProject[project]

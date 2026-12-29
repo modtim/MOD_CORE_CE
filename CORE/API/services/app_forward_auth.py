@@ -1050,7 +1050,8 @@ class AppAssertionError(Exception):
 
 def _mint_assertion(*, aud: str, subject_claims: dict, tenant_id: int,
                     user, claims, groups, user_type,
-                    ttl_seconds: int = ASSERTION_TTL_SECONDS) -> str:
+                    ttl_seconds: int = ASSERTION_TTL_SECONDS,
+                    extra_claims: Optional[Dict] = None) -> str:
     """Shared RS256 mint for the X-Mod-Assertion families (30.6.4 c4a/c4d).
 
     `aud` is the caller's PIN (`app:<id>` / `stack:<id>`) and `subject_claims`
@@ -1060,6 +1061,13 @@ def _mint_assertion(*, aud: str, subject_claims: dict, tenant_id: int,
     byte-identical to c4a's. Raises AppAssertionError on an unusable sub or an
     oversized token; RuntimeError from _private_key() when the manager keypair
     is unset (the caller falls back, no header). Never logged (S5).
+
+    `extra_claims` (api-grammar INC-5) is merged AFTER the subject pins and
+    BEFORE tenant_id/iat/exp/jti — the person-proxy family carries
+    ``delegation_id`` / ``delegator_user_id`` / ``operation`` this way. None
+    (the default) keeps every existing caller byte-identical. An extra claim
+    may NEVER overwrite a pinned key (iss/typ/aud/sub/tenant_id/iat/exp/jti):
+    that is a programming error and fails loudly, not silently.
     """
     from jose import jwt
     from utils.build_task_token import _private_key, _public_key, _kid
@@ -1067,6 +1075,13 @@ def _mint_assertion(*, aud: str, subject_claims: dict, tenant_id: int,
     sub = claims.get("sub")
     if not isinstance(sub, str) or not sub:
         raise AppAssertionError("assertion_invalid")
+
+    _PINNED = {"iss", "typ", "aud", "sub", "mod_user_id",
+               "preferred_username", "email", "groups", "user_type",
+               "tenant_id", "iat", "exp", "jti", *subject_claims}
+    for _k in (extra_claims or {}):
+        if _k in _PINNED:
+            raise AppAssertionError("assertion_invalid")
 
     now = int(time.time())
     ttl = max(30, min(int(ttl_seconds), ASSERTION_TTL_SECONDS))
@@ -1088,6 +1103,8 @@ def _mint_assertion(*, aud: str, subject_claims: dict, tenant_id: int,
             "user_type": user_type,
             # kind pin: app_id for apps, stack_id for stacks.
             **{k: int(v) for k, v in subject_claims.items()},
+            # api-grammar INC-5: family extras (delegation_id, operation...).
+            **(dict(extra_claims) if extra_claims else {}),
             # S1: from the DB row, never from claims or headers.
             "tenant_id": int(tenant_id),
             "iat": now,
@@ -1103,19 +1120,77 @@ def _mint_assertion(*, aud: str, subject_claims: dict, tenant_id: int,
     return token
 
 
+def _audit_mint_refusal_own_session(*, event_name: str, tenant_id,
+                                    user_id, details: dict) -> None:
+    """Write a mint-refusal audit row on its OWN short-lived session.
+
+    Committing (or rolling back) the caller's request session mid-request
+    would commit/undo unrelated pending state (review 12-26 #10). This
+    helper opens a fresh ``database.SessionLocal()`` session, writes and
+    commits only the audit row, and closes it. Any failure is swallowed:
+    the audit must never mask the refusal itself.
+    """
+    try:
+        import database as _database
+        session = _database.SessionLocal()
+    except Exception:  # noqa: BLE001 — audit must never mask the refusal
+        return
+    try:
+        session.add(models.AuditEvent(
+            tenant_id=tenant_id, user_id=user_id, event_name=event_name,
+            details=details))
+        session.commit()
+    except Exception:  # noqa: BLE001 — audit must never mask the refusal
+        try:
+            session.rollback()
+        except Exception:
+            pass
+    finally:
+        try:
+            session.close()
+        except Exception:
+            pass
+
+
 def mint_app_assertion(*, app, user, claims, groups, user_type,
-                      ttl_seconds: int = ASSERTION_TTL_SECONDS) -> str:
+                      ttl_seconds: int = ASSERTION_TTL_SECONDS, db=None) -> str:
     """Mint the signed X-Mod-Assertion for an APP host (aud pinned app:<id>).
 
     Thin wrapper over _mint_assertion — claims, typ/iss/kid and the ttl clamp
     are unchanged from c4a (byte-identical output for apps).
+
+    Tenant invariant (12-25 app9 audit 4+7): a MOD user (``user`` not None) may
+    only be minted as a person under an App of THEIR OWN tenant. No platform-admin
+    exception: a platform admin browsing another tenant's App gets no assertion.
+    Refusal raises AppAssertionError("tenant_mismatch") (fail closed) and, when
+    ``db`` is given, writes an APP_ASSERTION_MINT_REFUSED audit row (never a token).
+    ``user=None`` (KC-only app_users identity) carries no MOD tenant to compare.
     """
+    # NULL tenant_id is a MISMATCH, never "no tenant to compare" (12-25
+    # finding 3): a tenant-less user must not be mintable into any App.
+    if user is not None and (getattr(user, "tenant_id", None) is None
+                             or int(user.tenant_id) != int(app.tenant_id)):
+        if db is not None:
+            _audit_mint_refusal_own_session(
+                event_name="APP_ASSERTION_MINT_REFUSED",
+                tenant_id=app.tenant_id, user_id=getattr(user, "id", None),
+                details={"app_id": int(app.id),
+                         "user_id": getattr(user, "id", None),
+                         "user_tenant_id": getattr(user, "tenant_id", None),
+                         "app_tenant_id": int(app.tenant_id),
+                         "user_is_platform_admin": bool(
+                             getattr(user, "is_platform_admin", False)),
+                         "code": "tenant_mismatch"})
+        raise AppAssertionError("tenant_mismatch")
     return _mint_assertion(
         aud=f"app:{int(app.id)}",
         subject_claims={"app_id": int(app.id)},
         tenant_id=app.tenant_id,
         user=user, claims=claims, groups=groups, user_type=user_type,
         ttl_seconds=ttl_seconds)
+
+
+
 
 
 _ASSERTION_REPLAY: Dict[str, int] = {}
@@ -1150,17 +1225,32 @@ def verify_stack_assertion(token, *, stack_id, tenant_id, db=None,
     requires the `stack_id` claim to match; an app assertion (aud=app:*) can
     never verify here and vice versa (S2). tenant_id comes from the stack's
     DB row, never from claims (S1). Same stable codes, same replay cache.
+
+    Defence in depth (12-25): when ``db`` is given and the assertion names a
+    MOD person (``mod_user_id``), that person must still exist and belong to
+    the stack's tenant — no platform-admin exception. This refuses a forged
+    or pre-fix token that pins the right tenant claim but names a person
+    from another tenant. ``mod_user_id`` absent (KC-only mint) skips the
+    lookup, as on the mint side.
     """
     try:
-        return _verify_assertion(token, aud=f"stack:{int(stack_id)}",
-                                 subject_claims={"stack_id": int(stack_id)},
-                                 tenant_id=tenant_id, db=db,
-                                 check_replay=check_replay)
+        claims = _verify_assertion(token, aud=f"stack:{int(stack_id)}",
+                                   subject_claims={"stack_id": int(stack_id)},
+                                   tenant_id=tenant_id, db=db,
+                                   check_replay=check_replay)
     except AppAssertionError:
         raise
     except Exception:
         # Any unexpected failure (bad types, keypair unset, ...) -> invalid.
         raise AppAssertionError("assertion_invalid")
+    if db is not None:
+        pid = claims.get("mod_user_id")
+        if isinstance(pid, int) and not isinstance(pid, bool):
+            person = db.query(models.User).filter(models.User.id == pid).first()
+            if person is None or getattr(person, "tenant_id", None) is None \
+                    or int(person.tenant_id) != int(tenant_id):
+                raise AppAssertionError("assertion_invalid")
+    return claims
 
 
 def _verify_app_assertion_inner(token, *, app_id, tenant_id, db=None,

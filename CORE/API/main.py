@@ -125,102 +125,123 @@ from routers import (
     admin_port_analytics,
 )
 
+# CE noise: absent optional routers are recorded quietly (DEBUG per router +
+# one INFO summary at the end of registration) instead of one WARNING each;
+# see utils/paid_import.log_optional_absent / note_optional_absent.
+from utils import paid_import as _paid_import
+
 # --- CE-guarded router imports ---
 try:
     from routers import service_accounts as _r_service_accounts
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _r_service_accounts = None
-    logger.warning("service_accounts router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.service_accounts", log=logger):
+        logger.warning("service_accounts router not available")
 
 try:
     from routers import hf_cache_relayout as _r_hf_cache_relayout
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _r_hf_cache_relayout = None
-    logger.warning("hf_cache_relayout router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.hf_cache_relayout", log=logger):
+        logger.warning("hf_cache_relayout router not available")
 
 try:
     from routers import node_lockdown_report as _r_node_lockdown_report
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _r_node_lockdown_report = None
-    logger.warning("node_lockdown_report router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.node_lockdown_report", log=logger):
+        logger.warning("node_lockdown_report router not available")
 
 try:
     from routers import node_lockdown_exceptions as _r_node_lockdown_exceptions
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _r_node_lockdown_exceptions = None
-    logger.warning("node_lockdown_exceptions router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.node_lockdown_exceptions", log=logger):
+        logger.warning("node_lockdown_exceptions router not available")
 
 try:
     from routers import worker_host_exec as _r_worker_host_exec
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _r_worker_host_exec = None
-    logger.warning("worker_host_exec router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.worker_host_exec", log=logger):
+        logger.warning("worker_host_exec router not available")
 
 try:
     from routers import worker_host_exec_access as _r_worker_host_exec_access
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _r_worker_host_exec_access = None
-    logger.warning("worker_host_exec_access router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.worker_host_exec_access", log=logger):
+        logger.warning("worker_host_exec_access router not available")
 
 try:
     from routers import worker_host_exec_output as _r_worker_host_exec_output
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _r_worker_host_exec_output = None
-    logger.warning("worker_host_exec_output router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.worker_host_exec_output", log=logger):
+        logger.warning("worker_host_exec_output router not available")
 
 try:
     from routers import host_exec_targets as _r_host_exec_targets
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _r_host_exec_targets = None
-    logger.warning("host_exec_targets router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.host_exec_targets", log=logger):
+        logger.warning("host_exec_targets router not available")
 
 try:
     from routers import platform_backups as _r_platform_backups
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _r_platform_backups = None
-    logger.warning("platform_backups router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.platform_backups", log=logger):
+        logger.warning("platform_backups router not available")
 
 try:
     from routers import staff_register as _r_staff_register
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _r_staff_register = None
-    logger.warning("staff_register router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.staff_register", log=logger):
+        logger.warning("staff_register router not available")
 
 try:
     from routers import ai_config as ai_config
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     ai_config = None
-    logger.warning("ai_config router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.ai_config", log=logger):
+        logger.warning("ai_config router not available")
 
 try:
     from routers import ai_transparency as _r_ai_transparency
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _r_ai_transparency = None
-    logger.warning("ai_transparency router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.ai_transparency", log=logger):
+        logger.warning("ai_transparency router not available")
 
 try:
     from routers import subprocessor_changes as _r_subprocessor_changes
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _r_subprocessor_changes = None
-    logger.warning("subprocessor_changes router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.subprocessor_changes", log=logger):
+        logger.warning("subprocessor_changes router not available")
 
 try:
     from routers import support_bundle as _r_support_bundle
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _r_support_bundle = None
-    logger.warning("support_bundle router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.support_bundle", log=logger):
+        logger.warning("support_bundle router not available")
 
 try:
     from routers import dsar_tracker as _r_dsar_tracker
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _r_dsar_tracker = None
-    logger.warning("dsar_tracker router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.dsar_tracker", log=logger):
+        logger.warning("dsar_tracker router not available")
 
 try:
     from routers import wizard_knowledge as _r_wizard_knowledge
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _r_wizard_knowledge = None
-    logger.warning("wizard_knowledge router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.wizard_knowledge", log=logger):
+        logger.warning("wizard_knowledge router not available")
 
 # 30.6.10 /v1/credit-rate — the router module is PAID (open-core
 # manifest paid-module deny: it imports utils/pricing.py, which
@@ -229,9 +250,10 @@ except (ImportError, ModuleNotFoundError):
 # seam) — an unconditional import crashes the CE image at boot.
 try:
     from routers import credit_rate as _r_credit_rate
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _r_credit_rate = None
-    logger.warning("credit_rate router not available (not in this edition)")
+    if not _paid_import.log_optional_absent(_e, "routers.billing_credit_rate", log=logger):
+        logger.warning("credit_rate router not available (not in this edition)")
 
 # GG.6b platform-admin grant/revoke of entitlements — PAID (open-core
 # manifest deny). The CE build strips it, so import it optionally and let the
@@ -334,6 +356,27 @@ from contextlib import asynccontextmanager
 _LIFESPAN_STARTED = False
 
 
+# scale-tiered-workloads D3: the subset of startup tasks that are background work (APScheduler jobs,
+# ONNX predictor, RAG/embedding ingest). Everything else — the idempotent DB/palette seeders, HMAC
+# audit, capability scan — is one-shot setup the web role still needs and is intentionally NOT gated.
+# Module level so the gate can be tested against the real task table (12-10: the app-route edge sweep
+# was wired INSIDE the gated job_scheduler task and never ran in a web process of a split deploy).
+_BACKGROUND_ONLY_TASKS = {
+    "seed_embedding_models",  # HuggingFace embedding-model ingest
+    "docs_rag_ingest",        # Qdrant RAG ingest
+    "overlap_scheduler",      # overlap/queue scheduler loop
+    "ml_baseline_seed",       # ML baseline seed (feeds onnx_model)
+    "onnx_model",             # ONNX scheduler predictor + hot-reload thread
+    "job_scheduler",          # APScheduler (services.scheduler)
+}
+
+
+def _startup_task_skipped(name: str, run_bg: bool) -> bool:
+    """True when startup task ``name`` must NOT run in a process whose
+    should_run_background_work() is ``run_bg`` (a web replica with a background sibling)."""
+    return name in _BACKGROUND_ONLY_TASKS and not run_bg
+
+
 @asynccontextmanager
 async def lifespan(app):
     """Run all startup tasks. Replaces deprecated on_event('startup')."""
@@ -380,18 +423,7 @@ async def lifespan(app):
     from utils.worker_sizing import should_run_background_work
     _run_bg = should_run_background_work()
 
-    # The subset of startup tasks that are background work (APScheduler jobs,
-    # ONNX predictor, RAG/embedding ingest). Everything else — the idempotent
-    # DB/palette seeders, HMAC audit, capability scan — is one-shot setup the
-    # web role still needs and is intentionally NOT gated here.
-    _BACKGROUND_ONLY_TASKS = {
-        "seed_embedding_models",  # HuggingFace embedding-model ingest
-        "docs_rag_ingest",        # Qdrant RAG ingest
-        "overlap_scheduler",      # overlap/queue scheduler loop
-        "ml_baseline_seed",       # ML baseline seed (feeds onnx_model)
-        "onnx_model",             # ONNX scheduler predictor + hot-reload thread
-        "job_scheduler",          # APScheduler (services.scheduler)
-    }
+    # (the background-only task set and its gate live at module level: _BACKGROUND_ONLY_TASKS)
 
     # B91 (startup-time) — the pure-DB seed group, single-flight across the
     # uvicorn worker pool (utils.startup_lock.startup_single_flight). `uvicorn
@@ -467,6 +499,10 @@ async def lifespan(app):
         # paid keeps its admin-authored feed and its original wording, never
         # seeded from here).
         ("seed_ce_changelog_114", _startup_seed_ce_changelog_114),
+        # CE-CHANGELOG-115-SEED — CE: same 1.1.5 What's New landing as 114
+        # (seed_ce_changelog_115.py embeds the 1.1.5 section and its CE
+        # preview notice). Idempotent, CE-only (is_ce_edition gate).
+        ("seed_ce_changelog_115", _startup_seed_ce_changelog_115),
         # V112-CE-RAG-NODES-1130 — CE: RAG Export has no CORE/Metadata definition
         # file, so the node scan can never create it; its paid seeder
         # (seed_export_pipeline_nodes.py) is CE-denied because it also seeds LoRA
@@ -517,6 +553,9 @@ async def lifespan(app):
         ("ml_baseline_seed", _startup_ml_baseline_seed),
         ("onnx_model", _startup_onnx_model),
         ("job_scheduler", _startup_job_scheduler),
+        # 12-10: NOT background-only: the web role (which has the front's admin mount) runs the
+        # app-route sweep thread + the boot reconcile; the background role has no mount and skips them.
+        ("app_route_edge_sweep", _startup_app_route_edge_sweep),
         # add-multi-region-mesh §3.2 — periodic per-manager gossip/sweep/failover
         # loop (per-MANAGER Redis lock; distinct managers gossip independently).
         ("mesh_gossip_loop", _startup_mesh_gossip_loop),
@@ -655,11 +694,15 @@ async def lifespan(app):
         # 1049c — per-environment release signing key self-provision.
         ("release_key_bootstrap", _startup_release_key_bootstrap),
     ]
+    # 12-08.FRESH-INSTALL-NODE-DEFS-SEED-DELAY: tell the cluster which seed tasks this build has, so
+    # GET /health?ready=1 can say "still seeding" until the winners of every one have finished.
+    from utils.startup_lock import declare_seed_tasks, mark_seed_task_done as _seed_task_done
+    declare_seed_tasks([n for n, _f in _startup_tasks])
     for name, func in _startup_tasks:
         # scale-tiered-workloads D3 — skip background-only loops when this
         # process does not run background work (i.e. a web replica with a
         # deployed background sibling). Default deploy runs them all.
-        if name in _BACKGROUND_ONLY_TASKS and not _run_bg:
+        if _startup_task_skipped(name, _run_bg):
             logger.info(
                 "Startup task '%s' skipped — background work runs on the "
                 "background role, not this web process", name)
@@ -676,6 +719,8 @@ async def lifespan(app):
             func()
         except Exception as e:
             logger.error(f"Startup task '{name}' failed: {e}")
+        if name in _SEED_GROUP_SINGLE_FLIGHT:
+            _seed_task_done(name)
 
     # --- queue_empty tenant cache ---------------------------------------
     try:
@@ -826,7 +871,7 @@ app = FastAPI(
     # pin test (test_helm_chart_version_matches_product.py) and the release
     # stamp read. No runtime file needed in the API image: the env default
     # keeps the container honest even when Dashboard/package.json is absent.
-    version=os.getenv("PRODUCT_VERSION", "1.1.4"),
+    version=os.getenv("PRODUCT_VERSION", "1.1.5"),
     # GSEC R-014: docs are gated by the `api.public_docs_enabled` platform
     # setting (default OFF). FastAPI's built-in docs_url/redoc_url/openapi_url
     # are disabled and re-created as explicit, setting- and admin-gated routes
@@ -1461,15 +1506,28 @@ def gated_redoc(request: Request):
     )
 
 
-@app.get("/health", status_code=200, include_in_schema=False)
-def health_check():
-    """A simple endpoint to confirm the API is running.
+def _health_ready():
+    """12-08.FRESH-INSTALL-NODE-DEFS-SEED-DELAY: the opt-in READINESS form of /health
+    (`GET /health?ready=1`, used by the installer and smoke scripts). 503 {"status":
+    "starting", "ready": false, "phase": "seeding"} until the seed group (node
+    definitions, templates, ...) has finished on a fresh install, then 200 {"status":
+    "ok", "ready": true, "phase": "ready"}. DB-free; cluster-wide via Redis (see
+    utils/startup_lock.py: seed_readiness); fails open when Redis is down."""
+    from fastapi.responses import JSONResponse
+    from utils.startup_lock import seed_readiness
+    r = seed_readiness()
+    body = {"status": "ok" if r["ready"] else "starting", **r}
+    return JSONResponse(status_code=200 if r["ready"] else 503, content=body)
 
-    EARLY.API-REPORTS-PRODUCT-VERSION (lane r9700, 11-25): the body stays the
-    literal {"status": "ok"} — the compose/docker healthcheck and the CE guard
-    test_ce_healthcheck_ungated_probe.py pin it. The product version moved to
-    the ungated, DB-free GET /v1/version below.
-    """
+
+@app.get("/health", status_code=200, include_in_schema=False)
+def health_check(ready: int = 0):
+    """Liveness probe; ?ready=1 is the seed-readiness form (_health_ready above).
+
+    The plain body stays the literal {"status": "ok"} (compose healthcheck, CE guard
+    test_ce_healthcheck_ungated_probe.py); the product version lives on /v1/version."""
+    if ready:
+        return _health_ready()
     return {"status": "ok"}
 
 
@@ -1483,7 +1541,7 @@ def product_version_route():
     PRODUCT_VERSION env the app version and the Dashboard stamp follow;
     default pinned to CORE/Dashboard/package.json "version" by test.
     """
-    return {"product_version": os.getenv("PRODUCT_VERSION", "1.1.4")}
+    return {"product_version": os.getenv("PRODUCT_VERSION", "1.1.5")}
 
 
 def _is_saas():
@@ -1993,6 +2051,11 @@ class LicenseEnforcementMiddleware(BaseHTTPMiddleware):
         # independent of whatever the LEGACY trial/server key (checked below)
         # is doing. This is a type check, not a date comparison; trial and
         # commercial licenses fall straight through to the existing behavior.
+        # Only the bypass CHECK is guarded. ``call_next`` must run OUTSIDE
+        # this try: wrapping it made a route exception look like a bypass
+        # failure, swallow it, and re-execute the handler below (12-27
+        # burst: double execution of non-idempotent writes).
+        _internal_bypass = False
         try:
             _license_verify = optional_paid("utils.license_verify")  # utils/license_verify.py is Paid (manifest deny)
             if _license_verify is None:
@@ -2001,10 +2064,14 @@ class LicenseEnforcementMiddleware(BaseHTTPMiddleware):
                 logger.debug("utils.license_verify not in this edition — internal-license bypass check skipped")
             else:
                 signed = _license_verify.current_verified()
-                if signed is not None and signed.valid and signed.license_type == _license_verify.LICENSE_TYPE_INTERNAL:
-                    return await call_next(request)
+                _internal_bypass = bool(
+                    signed is not None and signed.valid
+                    and signed.license_type == _license_verify.LICENSE_TYPE_INTERNAL
+                )
         except Exception:  # noqa: BLE001 — never let this check itself block requests
             logger.exception("internal-license middleware bypass check raised; ignoring")
+        if _internal_bypass:
+            return await call_next(request)
 
         # Validate the license
         license_result = validate_license()
@@ -2387,57 +2454,73 @@ from routers import (
 # CE-guarded WSIP/EXPR routers — may be absent in CE build.
 try:
     from routers import autonomous_proposals as _r_autonomous_proposals
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _r_autonomous_proposals = None
-    logger.warning("autonomous_proposals router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.autonomous_proposals", log=logger):
+        logger.warning("autonomous_proposals router not available")
 
 try:
     from routers import admin_adversary_findings as _r_admin_adversary_findings
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _r_admin_adversary_findings = None
-    logger.warning("admin_adversary_findings router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.admin_adversary_findings", log=logger):
+        logger.warning("admin_adversary_findings router not available")
 
 try:
     from routers import failure_prediction_calibration as _r_failure_prediction_calibration
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _r_failure_prediction_calibration = None
-    logger.warning("failure_prediction_calibration router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.failure_prediction_calibration", log=logger):
+        logger.warning("failure_prediction_calibration router not available")
 
 try:
     from routers import drift_events as _r_drift_events
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _r_drift_events = None
-    logger.warning("drift_events router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.drift_events", log=logger):
+        logger.warning("drift_events router not available")
 
 try:
     from routers import goal_planner as _r_goal_planner
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _r_goal_planner = None
-    logger.warning("goal_planner router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.goal_planner", log=logger):
+        logger.warning("goal_planner router not available")
 
 try:
     from routers import fewshot_plan as _r_fewshot_plan
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _r_fewshot_plan = None
-    logger.warning("fewshot_plan router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.fewshot_plan", log=logger):
+        logger.warning("fewshot_plan router not available")
 
 try:
     from routers import training_steps as _r_training_steps
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _r_training_steps = None
-    logger.warning("training_steps router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.training_steps", log=logger):
+        logger.warning("training_steps router not available")
 
 try:
     from routers import public_workflow_docs as _r_public_workflow_docs
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _r_public_workflow_docs = None
-    logger.warning("public_workflow_docs router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.public_workflow_docs", log=logger):
+        logger.warning("public_workflow_docs router not available")
 
 try:
     from routers import mpc_sessions as _r_mpc_sessions
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _r_mpc_sessions = None
-    logger.warning("mpc_sessions router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.mpc_sessions", log=logger):
+        logger.warning("mpc_sessions router not available")
+
+# 12-17.APP-SUITES (openspec change app-suites-and-packages) — CE + paid:
+# ships in BOTH editions (owner 12-17), so a plain import, not CE-guarded.
+from routers import suites as _r_suites
+
+
+
 
 router_mapping = [
     (auth.router, "/auth"),
@@ -2464,6 +2547,9 @@ router_mapping = [
     (audit_logs.router, ""),
     (secrets.router, "/secrets"),
     (secrets.service_router, "/secrets"),  # Service router for API key access
+    (  # 12-17.APP-SUITES — CE + paid (openspec app-suites-and-packages)
+        _r_suites.router, "/suites"
+    ),
     (webhooks.router, "/webhooks"),
     (tags.router, "/tags"),
     (locks.router, "/locks"),
@@ -2616,6 +2702,8 @@ try:
         try:
             return optional_paid(_fx162_name)
         except ImportError as _fx162_inner:
+            if _paid_import.log_optional_absent(_fx162_inner, _fx162_name, log=logger):
+                return None
             logger.warning("FX.162: paid compliance router %s unavailable (%s) — "
                            "that surface disabled" % (_fx162_name, _fx162_inner))
             return None
@@ -2650,29 +2738,34 @@ except ImportError as _fx162_exc:
 try:
     from routers import compliance_attestations
     _PAID_COMPLIANCE_ROUTERS.append((compliance_attestations.router, ""))  # fortress 4.2b — attestations (auditor/admin)
-except ImportError:
-    logger.warning("fortress-4.2b: compliance_attestations router unavailable")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.compliance_attestations", log=logger):
+        logger.warning("fortress-4.2b: compliance_attestations router unavailable")
 try:
     from routers import compliance_output_scanners
     _PAID_COMPLIANCE_ROUTERS.append((compliance_output_scanners.router, ""))  # fortress 3.7 — output-scanner config (tenant/workflow)
-except ImportError:
-    logger.warning("fortress-3.7: compliance_output_scanners router unavailable")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.compliance_output_scanners", log=logger):
+        logger.warning("fortress-3.7: compliance_output_scanners router unavailable")
 try:
     from routers import workflow_certifications
     _PAID_COMPLIANCE_ROUTERS.append((workflow_certifications.router, ""))  # fortress 5.9 S3 — workflow certifications (platform/third-party issue, revoke)
-except ImportError:
-    logger.warning("fortress-5.9: workflow_certifications router unavailable")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.workflow_certifications", log=logger):
+        logger.warning("fortress-5.9: workflow_certifications router unavailable")
 try:
     from routers import compliance_submission_packages
     _PAID_COMPLIANCE_ROUTERS.append((compliance_submission_packages.router, ""))  # fortress 5.5 S5 — submission packages (auditor/admin)
-except ImportError:
-    logger.warning("fortress-5.5: compliance_submission_packages router unavailable")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.compliance_submission_packages", log=logger):
+        logger.warning("fortress-5.5: compliance_submission_packages router unavailable")
 try:
     from routers import compliance_policies
     _PAID_COMPLIANCE_ROUTERS.append((compliance_policies.router, ""))  # fortress 5.4 S1 — tenant policy API (upload/list/subscribe)
     _PAID_COMPLIANCE_ROUTERS.append((compliance_policies.violations_router, ""))  # fortress 5.4 S1b — uniform violation surface (/compliance/violations)
-except ImportError:
-    logger.warning("fortress-5.4: compliance_policies router unavailable")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.compliance_policies", log=logger):
+        logger.warning("fortress-5.4: compliance_policies router unavailable")
 
 
 def _mount_if_paid(entries):
@@ -2717,7 +2810,7 @@ def _mount_optional_routers(entries):
     for _mod_name, _attr, _pfx in entries:
         _mod = _paid_import.optional_paid("routers." + _mod_name)
         if _mod is None:
-            logger.warning("%s router not available (not in this edition)", _mod_name)
+            _paid_import.note_optional_absent("routers." + _mod_name, log=logger)
             continue
         _CE_GUARDED_ROUTER_MODULES[_mod_name] = _mod
         router_mapping.append((getattr(_mod, _attr), _pfx))
@@ -2805,16 +2898,18 @@ _mount_optional_routers(_GATE4B_ROUTER_MOUNTS)
 try:
     from routers import email_unsubscribe as _email_unsubscribe_router
     router_mapping.append((_email_unsubscribe_router.router, ""))
-except ImportError:
-    logger.warning("email_unsubscribe router not available — one-click unsubscribe disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.email_unsubscribe", log=logger):
+        logger.warning("email_unsubscribe router not available — one-click unsubscribe disabled")
 
 # FX.140 part 2 (Q128=A) — email-preferences API for the Dashboard page:
 # GET/PUT /v1/me/email-preferences over the append-only consent record.
 try:
     from routers import email_preferences as _email_preferences_router
     router_mapping.append((_email_preferences_router.router, ""))
-except ImportError:
-    logger.warning("email_preferences router not available — email preferences disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.email_preferences", log=logger):
+        logger.warning("email_preferences router not available — email preferences disabled")
 
 # FX.133 p3 (owner Q121=A) — Global Privacy Control state for the subject:
 # GET /v1/me/gpc reads the recorded Sec-GPC opt-out off the DSR ledger so the
@@ -2823,8 +2918,9 @@ except ImportError:
 try:
     from routers import gpc as _gpc_router
     router_mapping.append((_gpc_router.router, ""))
-except ImportError:
-    logger.warning("gpc router not available — GPC state page disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.gpc", log=logger):
+        logger.warning("gpc router not available — GPC state page disabled")
 
 # add-self-service-sso §3 — IdP CRUD router. Loaded conditionally so
 # a fresh install without the SSO migrations applied doesn't crash on
@@ -2953,8 +3049,21 @@ except ImportError:
 try:
     from routers import oncall_ack as _oncall_ack
     app.include_router(_oncall_ack.router, prefix="/v1")
-except ImportError:
-    logger.warning("oncall_ack router not available — route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.oncall_ack", log=logger):
+        logger.warning("oncall_ack router not available — route disabled")
+
+# api-grammar INC-1 — operation catalogue (the review surface for the API
+# grammar). GET /v1/operations lists every declared operation (platform
+# admin only; shape only, never secret values). The declaration registry is
+# import-time, so declaring routers that use @operation(...) must be
+# imported BEFORE this endpoint is read; the registry itself is lazy-safe.
+try:
+    from routers import operations as _operations
+    app.include_router(_operations.router, prefix="/v1")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.operations", log=logger):
+        logger.warning("operations catalogue router not available — route disabled")
 
 # GY.C4 — break-glass follow-up review.
 # POST /v1/admin/break-glass/{audit_id}/review (platform admin only).
@@ -2962,7 +3071,7 @@ _admin_break_glass = optional_paid("routers.admin_break_glass")  # routers/admin
 if _admin_break_glass is not None:
     app.include_router(_admin_break_glass.router, prefix="/v1")
 else:
-    logger.warning("admin_break_glass router not available — route disabled")
+    _paid_import.note_optional_absent("routers.admin_break_glass", log=logger)
 
 # GSEC FX.126 (owner Q113=A) — platform asset inventory (register of
 # workers/servers/stacks + admin-set owner/data-class/site + alerts).
@@ -2973,7 +3082,7 @@ _admin_assets = optional_paid("routers.admin_assets")  # routers/admin_assets.py
 if _admin_assets is not None:
     app.include_router(_admin_assets.router, prefix="/v1")
 else:
-    logger.warning("admin_assets router not available — route disabled")
+    _paid_import.note_optional_absent("routers.admin_assets", log=logger)
 
 # GSEC FX.90 p2b (owner decision Q76=A) — malware-quarantine admin surface:
 # GET /v1/admin/malware-quarantine lists flagged artefacts, POST
@@ -2982,7 +3091,7 @@ _admin_malware_quarantine = optional_paid("routers.admin_malware_quarantine")  #
 if _admin_malware_quarantine is not None:
     app.include_router(_admin_malware_quarantine.router, prefix="/v1")
 else:
-    logger.warning("admin_malware_quarantine router not available — route disabled")
+    _paid_import.note_optional_absent("routers.admin_malware_quarantine", log=logger)
 
 # GSEC FX.156 part 2 (owner decision Q143=B) — platform security
 # alerts (services/security_alert_engine.py +
@@ -2999,9 +3108,10 @@ try:
         app.include_router(_platform_security_alerts.router, prefix="/v1")
     else:
         logger.info("FX.162: platform_security_alerts not mounted (CE edition)")
-except ImportError:
-    logger.warning("platform_security_alerts router not available — "
-                   "route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.platform_security_alerts", log=logger):
+        logger.warning("platform_security_alerts router not available — "
+                       "route disabled")
 
 # GSEC FX.49 part 2 (owner decision Q32=A) — platform break-glass
 # custody (services/break_glass_custody.py). Platform admin only: the
@@ -3013,9 +3123,10 @@ except ImportError:
 try:
     from routers import platform_break_glass as _platform_break_glass
     app.include_router(_platform_break_glass.router, prefix="/v1")
-except ImportError:
-    logger.warning("platform_break_glass router not available — "
-                   "route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.platform_break_glass", log=logger):
+        logger.warning("platform_break_glass router not available — "
+                       "route disabled")
 
 # GSEC FX.70 part 2 (owner decision Q53=A) — in-app support tickets:
 # list-all + respond + resolve (platform admin only).
@@ -3029,12 +3140,20 @@ except ImportError:
 try:
     from routers import platform_support_tickets as _platform_support_tickets
     app.include_router(_platform_support_tickets.router, prefix="/v1")
-except ImportError:
-    logger.warning("platform_support_tickets router not available — "
-                   "route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.platform_support_tickets", log=logger):
+        logger.warning("platform_support_tickets router not available — "
+                       "route disabled")
 
 # GSEC FX.73 part 2 — platform manual-review queue (Paid-only: the router
 # is denied out of CE, so its mount branch is dropped from the CE extract).
+try:
+    from routers import platform_licence_review as _platform_licence_review
+    app.include_router(_platform_licence_review.router, prefix="/v1")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.platform_licence_review", log=logger):
+        logger.warning("platform_licence_review router not available — "
+                       "route disabled")
 
 # GSEC FX.72 p3a (owner decision Q55=C) — "AI in this platform"
 # transparency API (platform admin only):
@@ -3042,17 +3161,19 @@ except ImportError:
 try:
     from routers import platform_ai_inventory as _platform_ai_inventory
     app.include_router(_platform_ai_inventory.router, prefix="/v1")
-except ImportError:
-    logger.warning("platform_ai_inventory router not available — "
-                   "route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.platform_ai_inventory", log=logger):
+        logger.warning("platform_ai_inventory router not available — "
+                       "route disabled")
 
 # GSEC FX.65 p3b — BYOK platform-admin clear-dark:
 #   * POST /v1/platform/tenants/{tenant_id}/kms/clear-dark
 try:
     from routers import platform_kms as _platform_kms
     app.include_router(_platform_kms.router, prefix="/v1")
-except ImportError:
-    logger.warning("platform_kms router not available — route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.platform_kms", log=logger):
+        logger.warning("platform_kms router not available — route disabled")
 
 # GSEC FX.63 part 1 (owner decisions Q46=A + amendment, Q23=A) — signed
 # offline licence file: local verify + upload-to-renew (services/
@@ -3064,8 +3185,9 @@ except ImportError:
 try:
     from routers import offline_licence as _offline_licence
     app.include_router(_offline_licence.router, prefix="/v1")
-except ImportError:
-    logger.warning("offline_licence router not available — route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.offline_licence", log=logger):
+        logger.warning("offline_licence router not available — route disabled")
 
 # GSEC FX.59 part 4a — platform-admin tenant suspension / reactivation
 # (utils/tenant_lifecycle.py's set_lifecycle_state is the single
@@ -3078,9 +3200,10 @@ except ImportError:
 try:
     from routers import platform_tenant_lifecycle as _platform_tenant_lifecycle
     app.include_router(_platform_tenant_lifecycle.router, prefix="/v1")
-except ImportError:
-    logger.warning("platform_tenant_lifecycle router not available — "
-                   "route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.platform_tenant_lifecycle", log=logger):
+        logger.warning("platform_tenant_lifecycle router not available — "
+                       "route disabled")
 
 # GSEC FX.50 part 2 (owner decision Q33=A) — breach-notification
 # incident tracker (services/security_incidents.py). Platform admin
@@ -3096,9 +3219,10 @@ try:
         app.include_router(_platform_security_incidents.router, prefix="/v1")
     else:
         logger.info("FX.162: platform_security_incidents not mounted (CE edition)")
-except ImportError:
-    logger.warning("platform_security_incidents router not available — "
-                   "route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.platform_security_incidents", log=logger):
+        logger.warning("platform_security_incidents router not available — "
+                       "route disabled")
 
 # GSEC FX.95 p1 (owner decision Q81=A) — marketplace listing review
 # state machine (services/listing_review.py). Platform admin only:
@@ -3116,8 +3240,7 @@ if _admin_listing_review is not None:
     app.include_router(_admin_listing_review.router, prefix="/v1",
                        dependencies=[_Depends(_tenant_lifecycle_gate)])
 else:
-    logger.warning("admin_listing_review router not available — "
-                   "route disabled")
+    _paid_import.note_optional_absent("routers.admin_listing_review", log=logger)
 
 # GSEC FX.69 part 2 (owner decision Q52=A; Q71=C) — hosted-uptime SLA
 # monthly report (services/uptime.py). Platform admin only: read-only
@@ -3127,9 +3250,10 @@ else:
 try:
     from routers import platform_uptime as _platform_uptime
     app.include_router(_platform_uptime.router, prefix="/v1")
-except ImportError:
-    logger.warning("platform_uptime router not available — "
-                   "route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.platform_uptime", log=logger):
+        logger.warning("platform_uptime router not available — "
+                       "route disabled")
 
 # GSEC FX.69 part 3 (owner decision Q71=C) — public status-page data:
 # GET /public/status (no auth, IP rate-limited inside the router).
@@ -3139,9 +3263,10 @@ except ImportError:
 try:
     from routers import public_status as _public_status
     app.include_router(_public_status.router, prefix="/v1")
-except ImportError:
-    logger.warning("public_status router not available — "
-                   "route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.public_status", log=logger):
+        logger.warning("public_status router not available — "
+                       "route disabled")
 
 # sz-tcp.8 (launch-completion-megaplan) — public credit-pricing rate
 # constants + tier thresholds: GET /v1/platform/credit-rate (no auth, same
@@ -3149,9 +3274,10 @@ except ImportError:
 try:
     from routers import platform_credit_rate as _platform_credit_rate
     app.include_router(_platform_credit_rate.router, prefix="/v1")
-except ImportError:
-    logger.warning("platform_credit_rate router not available — "
-                   "route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.platform_credit_rate", log=logger):
+        logger.warning("platform_credit_rate router not available — "
+                       "route disabled")
 
 # sz-tcp.17 — register the per-format-family credit-tier byte-size thresholds
 # setting (pricing.credit_tier_thresholds). Side-effect import only: the
@@ -3160,9 +3286,11 @@ except ImportError:
 # rewiring _determine_size_tier is a separate sz-tcp task.
 try:
     from services import credit_tier_thresholds as _credit_tier_thresholds  # noqa: F401
-except ImportError as e:
-    logger.warning("credit_tier_thresholds settings module not available: %s", e)
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "services.credit_tier_thresholds", log=logger):
+        logger.warning("credit_tier_thresholds settings module not available: %s", _e)
 except Exception as e:
+    # Non-ImportError: a shipped module that failed to load -- always a WARNING.
     logger.warning("credit_tier_thresholds settings module failed to load: %s", e)
 
 # 23.7/GO.8 s2 — register the on-change variant regression gate's platform
@@ -3173,15 +3301,17 @@ except Exception as e:
 # /platform/settings/{key} rejects unregistered keys).
 try:
     from node_builder.variant_test import change_gate as _change_gate_settings  # noqa: F401
-except Exception as e:
-    logger.warning("change_gate settings module not available: %s", e)
+except Exception as _e:
+    if not _paid_import.log_optional_absent(_e, "node_builder.variant_test.change_gate", log=logger):
+        logger.warning("change_gate settings module not available: %s", _e)
 
 # wsip1.11 — register the self-improving-production per-tenant flags (all
 # default off). Side-effect import only; no consumer exists yet.
 try:
     from services import wsip_feature_flags as _wsip_feature_flags  # noqa: F401
-except Exception as e:
-    logger.warning("wsip_feature_flags settings module not available: %s", e)
+except Exception as _e:
+    if not _paid_import.log_optional_absent(_e, "services.wsip_feature_flags", log=logger):
+        logger.warning("wsip_feature_flags settings module not available: %s", _e)
 
 # GSEC FX.76 p5a — public trust-centre NDA / security-documentation
 # request form: POST /v1/public/trust/nda-requests (no auth, IP rate-
@@ -3190,9 +3320,10 @@ except Exception as e:
 try:
     from routers import public_nda_requests as _public_nda_requests
     app.include_router(_public_nda_requests.router, prefix="/v1")
-except ImportError:
-    logger.warning("public_nda_requests router not available — "
-                   "route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.public_nda_requests", log=logger):
+        logger.warning("public_nda_requests router not available — "
+                       "route disabled")
 
 # GSEC FX.158 p2a (Q145=A) — public trust-page security-advisory feed:
 # GET /v1/public/trust/advisories (no auth, IP rate-limited inside the
@@ -3201,9 +3332,10 @@ except ImportError:
 try:
     from routers import public_security_advisories as _public_security_advisories
     app.include_router(_public_security_advisories.router, prefix="/v1")
-except ImportError:
-    logger.warning("public_security_advisories router not available — "
-                   "route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.public_security_advisories", log=logger):
+        logger.warning("public_security_advisories router not available — "
+                       "route disabled")
 
 # GSEC FX.158 p2a companion — platform-admin advisory CRUD (create/edit/
 # publish/soft-delete) behind the same platform-admin gate as
@@ -3215,9 +3347,10 @@ try:
         app.include_router(_platform_security_advisories.router, prefix="/v1")
     else:
         logger.info("FX.162: platform_security_advisories not mounted (CE edition)")
-except ImportError:
-    logger.warning("platform_security_advisories router not available — "
-                   "route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.platform_security_advisories", log=logger):
+        logger.warning("platform_security_advisories router not available — "
+                       "route disabled")
 
 # GSEC FX.88 p3 — last-admin MFA recovery: public intake (no auth, IP
 # rate-limited; uniform 202, never enumerates tenants/users) + the
@@ -3226,15 +3359,17 @@ except ImportError:
 try:
     from routers import public_mfa_recovery as _public_mfa_recovery
     app.include_router(_public_mfa_recovery.router, prefix="/v1")
-except ImportError:
-    logger.warning("public_mfa_recovery router not available — "
-                   "route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.public_mfa_recovery", log=logger):
+        logger.warning("public_mfa_recovery router not available — "
+                       "route disabled")
 try:
     from routers import admin_mfa_recovery as _admin_mfa_recovery
     app.include_router(_admin_mfa_recovery.router, prefix="/v1")
-except ImportError:
-    logger.warning("admin_mfa_recovery router not available — "
-                   "route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.admin_mfa_recovery", log=logger):
+        logger.warning("admin_mfa_recovery router not available — "
+                       "route disabled")
 
 # GSEC FX.63 p2 (owner Q46=A) — outbound-telemetry preview: the exact
 # anonymous payload an install would send + per-kind allow state
@@ -3244,7 +3379,7 @@ _admin_telemetry = optional_paid("routers.admin_telemetry")  # routers/admin_tel
 if _admin_telemetry is not None:
     app.include_router(_admin_telemetry.router, prefix="/v1")
 else:
-    logger.warning("admin_telemetry router not available — route disabled")
+    _paid_import.note_optional_absent("routers.admin_telemetry", log=logger)
 
 # GSEC FX.157.p3a (owner Q144=A host hardening) — install/upgrade-time host-hardening
 # results (latest run per host, per-check pass/fail/skipped + evidence, plus the
@@ -3253,7 +3388,7 @@ _admin_hardening_results = optional_paid("routers.admin_hardening_results")  # r
 if _admin_hardening_results is not None:
     app.include_router(_admin_hardening_results.router, prefix="/v1")
 else:
-    logger.warning("admin_hardening_results router not available — route disabled")
+    _paid_import.note_optional_absent("routers.admin_hardening_results", log=logger)
 
 # FX.143 p2c — the owner-facing capacity surfaces: the monthly capacity report
 # (services/capacity_alerts.monthly_capacity_report) and the 90-day capacity
@@ -3262,7 +3397,7 @@ _admin_capacity_report = optional_paid("routers.admin_capacity_report")  # route
 if _admin_capacity_report is not None:
     app.include_router(_admin_capacity_report.router, prefix="/v1")
 else:
-    logger.warning("admin_capacity_report router not available — route disabled")
+    _paid_import.note_optional_absent("routers.admin_capacity_report", log=logger)
 
 # GSEC FX.163 p2 [B] (owner Q150=A) — segregation of duties / maker-checker:
 # the second-approver queue's decision surface (GET list + approve/reject).
@@ -3280,8 +3415,9 @@ try:
     # reachable during the contract-end window.
     app.include_router(_pending_approvals.router, prefix="/v1",
                        dependencies=[_Depends(_tenant_lifecycle_gate)])
-except ImportError:
-    logger.warning("pending_approvals router not available — route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.pending_approvals", log=logger):
+        logger.warning("pending_approvals router not available — route disabled")
 
 # GSEC FX.144 p2b (owner Q131=A) — the owner's ONE-CLICK release approve
 # (platform-admin only; install-wide, so no tenant-lifecycle gate needed).
@@ -3297,8 +3433,9 @@ try:
         app.include_router(_release_approvals.router, prefix="/v1")
     else:
         logger.info("FX.144: release_approvals not mounted (CE edition)")
-except ImportError:
-    logger.warning("release_approvals router not available — route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.release_approvals", log=logger):
+        logger.warning("release_approvals router not available — route disabled")
 
 # GSEC FX.125 PART 1 (owner Q112=A) — platform key rotation: runtime
 # key/cert/credential inventory with age + keys.* schedule + overdue
@@ -3309,7 +3446,7 @@ _admin_keys = optional_paid("routers.admin_keys")  # routers/admin_keys.py is Pa
 if _admin_keys is not None:
     app.include_router(_admin_keys.router, prefix="/v1")
 else:
-    logger.warning("admin_keys router not available — route disabled")
+    _paid_import.note_optional_absent("routers.admin_keys", log=logger)
 
 # FX.71 (job part, Q54=A) — quarterly platform access review (platform
 # admins + KC realm admins + manual Vault/Harbor/git/cloud rows).
@@ -3318,7 +3455,7 @@ _admin_par = optional_paid("routers.admin_platform_access_review")  # routers/ad
 if _admin_par is not None:
     app.include_router(_admin_par.router, prefix="/v1")
 else:
-    logger.warning("admin_platform_access_review router not available — route disabled")
+    _paid_import.note_optional_absent("routers.admin_platform_access_review", log=logger)
 
 # FX.93 part 1 (owner decision Q79=A) — abuse reporting backend.
 # POST /v1/abuse/reports (any authenticated user, rate-limited) and
@@ -3332,8 +3469,9 @@ try:
     # platform-admin-gated and exempt by prefix.
     app.include_router(_abuse_reports.router, prefix="/v1",
                        dependencies=[_Depends(_tenant_lifecycle_gate)])
-except ImportError:
-    logger.warning("abuse_reports router not available — route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.abuse_reports", log=logger):
+        logger.warning("abuse_reports router not available — route disabled")
 
 # FX.67 part 1 (owner decision Q50=A) — customer lockbox, staff side.
 # POST /v1/platform/lockbox/requests (platform admin files a request for a
@@ -3344,8 +3482,9 @@ except ImportError:
 try:
     from routers import lockbox_platform as _lockbox_platform
     app.include_router(_lockbox_platform.router, prefix="/v1")
-except ImportError:
-    logger.warning("lockbox_platform router not available — route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.lockbox_platform", log=logger):
+        logger.warning("lockbox_platform router not available — route disabled")
 
 # FX.97 part 1 (owner decision Q83=A) — per-output provenance report.
 # GET /v1/workflow-runs/{run_id}/provenance (JSON; PDF + C2PA Planned).
@@ -3355,8 +3494,9 @@ try:
     from routers import provenance_report as _provenance_report
     app.include_router(_provenance_report.router, prefix="/v1",
                        dependencies=[_Depends(_tenant_lifecycle_gate)])
-except ImportError:
-    logger.warning("provenance_report router not available — route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.provenance_report", log=logger):
+        logger.warning("provenance_report router not available — route disabled")
 
 # FX.98 part 1 (Q84=A) — likeness consent register: tenant-admin CRUD over
 # /v1/tenant/likeness-consents (real-person likeness grants for nodes
@@ -3367,8 +3507,9 @@ try:
     from routers import likeness_consent as _likeness_consent
     app.include_router(_likeness_consent.router, prefix="/v1",
                        dependencies=[_Depends(_tenant_lifecycle_gate)])
-except ImportError:
-    logger.warning("likeness_consent router not available — route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.likeness_consent", log=logger):
+        logger.warning("likeness_consent router not available — route disabled")
 
 # GX.R4 (launch-completion-megaplan Group X) — ephemeral run inputs.
 # POST /v1/runs/ephemeral-inputs (multipart) — a short-TTL file a run can feed
@@ -3378,8 +3519,9 @@ try:
     from routers import ephemeral_run_inputs as _ephemeral_run_inputs
     app.include_router(_ephemeral_run_inputs.router, prefix="/v1",
                        dependencies=[_Depends(_tenant_lifecycle_gate)])
-except ImportError:
-    logger.warning("ephemeral_run_inputs router not available — route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.ephemeral_run_inputs", log=logger):
+        logger.warning("ephemeral_run_inputs router not available — route disabled")
 
 # wizard-learning-from-feedback — admin endpoints backing the
 # Settings → AI Configuration → Wizard Learning UI tab.
@@ -3394,8 +3536,9 @@ try:
     from routers import auto_node_build as _auto_node_build
     app.include_router(_auto_node_build.router, prefix="/v1/auto-node-build",
                        dependencies=[_Depends(_tenant_lifecycle_gate)])
-except ImportError:
-    logger.warning("auto_node_build router not available — route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.auto_node_build", log=logger):
+        logger.warning("auto_node_build router not available — route disabled")
 
 # GX.S4 (launch-completion-megaplan Group X) — general email send API.
 # POST /v1/email/send (CE) + GET /v1/email/messages[/{id}] via the
@@ -3404,8 +3547,9 @@ except ImportError:
 try:
     from routers import email_send_api as _email_send_api
     app.include_router(_email_send_api.router, prefix="/v1")
-except ImportError:
-    logger.warning("email_send_api router not available — route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.email_send_api", log=logger):
+        logger.warning("email_send_api router not available — route disabled")
 
 # GX.A2 (launch-completion-megaplan Group X) — apps built on MOD: one
 # hostname + per-app OIDC client + scoped API key each. POST /v1/apps
@@ -3416,8 +3560,9 @@ try:
     from routers import apps as _apps
     app.include_router(_apps.router, prefix="/v1",
                        dependencies=[_Depends(_tenant_lifecycle_gate)])
-except ImportError:
-    logger.warning("apps router not available — route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.apps", log=logger):
+        logger.warning("apps router not available — route disabled")
 
 # GX.S1b (launch-completion-megaplan Group X) — app user types + app users
 # (tenant-admin management: define types, invite/self-signup toggle, list /
@@ -3427,8 +3572,9 @@ try:
     from routers import app_user_types as _app_user_types
     app.include_router(_app_user_types.router, prefix="/v1",
                        dependencies=[_Depends(_tenant_lifecycle_gate)])
-except ImportError:
-    logger.warning("app_user_types router not available — route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.app_user_types", log=logger):
+        logger.warning("app_user_types router not available — route disabled")
 
 # GX.S5 (launch-completion-megaplan Group X) — tenant LLM endpoint.
 # POST /v1/llm/chat/completions (CE; SSE passthrough on stream:true) +
@@ -3439,14 +3585,23 @@ try:
     from routers import tenant_llm_api as _tenant_llm_api
     app.include_router(_tenant_llm_api.router, prefix="/v1",
                        dependencies=[_Depends(_tenant_lifecycle_gate)])
-except ImportError:
-    logger.warning("tenant_llm_api router not available — route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.tenant_llm_api", log=logger):
+        logger.warning("tenant_llm_api router not available — route disabled")
 
 # Capacity pools (paid): /v1/llm/models/{id}/state|wake|sleep. Same optional_paid
 # seam as the routers above; absent in CE = route not offered (404).
 _capacity_llm_layer_router = _paid_import.optional_paid("routers.capacity_llm_layer")
 if _capacity_llm_layer_router is not None:
     app.include_router(_capacity_llm_layer_router.router, prefix="/v1",
+                       dependencies=[_Depends(_tenant_lifecycle_gate)])
+
+# 1.1.5 (paid): /v1/llm/usage, /v1/llm/usage/{request_id}, /v1/llm/usage-summary:
+# per-call tokens (incl. cached), hints, status, TTFT. Same optional_paid seam; absent
+# in CE = no routes.
+_llm_call_extras_router = _paid_import.optional_paid("routers.llm_call_extras")
+if _llm_call_extras_router is not None:
+    app.include_router(_llm_call_extras_router.router, prefix="/v1",
                        dependencies=[_Depends(_tenant_lifecycle_gate)])
 
 # CAP-9 (paid): /v1/llm/capacity roles, pools, replicas, budgets CRUD. Same
@@ -3469,8 +3624,15 @@ try:
     from routers import stack_call as _stack_call
     app.include_router(_stack_call.router, prefix="/v1",
                        dependencies=[_Depends(_tenant_lifecycle_gate)])
-except ImportError:
-    logger.warning("stack_call router not available — route disabled")
+    # The WebSocket upgrade route is on its own router and is NOT mounted behind the
+    # router-level lifecycle gate: that gate needs an HTTP Request (OAuth2 bearer scheme)
+    # and fails with a TypeError (HTTP 500) on a WebSocket. The route does the same
+    # lifecycle check itself (see routers/stack_call.py).
+    app.include_router(_stack_call.ws_router, prefix="/v1")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.stack_call", log=logger):
+        logger.warning("stack_call router not available — route disabled")
+
 
 # STACK-CALL-CALLER-IDENTITY slice 4 — the OBO run-start route
 # /v1/stacks/{id}/on-behalf-of/runs (mounted next to stack_call, same guard).
@@ -3478,8 +3640,9 @@ try:
     from routers import stack_obo as _stack_obo
     app.include_router(_stack_obo.router, prefix="/v1",
                        dependencies=[_Depends(_tenant_lifecycle_gate)])
-except ImportError:
-    logger.warning("stack_obo router not available — route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.stack_obo", log=logger):
+        logger.warning("stack_obo router not available — route disabled")
 
 # GIT-BROKER-TOKEN-1128 — brokered git credentials (option B2): the token
 # mint route /v1/stacks/{id}/git/token (the proxy routes land in briefs 3-4
@@ -3488,8 +3651,9 @@ try:
     from routers import stack_git as _stack_git
     app.include_router(_stack_git.router, prefix="/v1",
                        dependencies=[_Depends(_tenant_lifecycle_gate)])
-except ImportError:
-    logger.warning("stack_git router not available — route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.stack_git", log=logger):
+        logger.warning("stack_git router not available — route disabled")
 
 # GX.S6 (launch-completion-megaplan Group X) — per-stack/app storage
 # scopes: presigned PUT/GET links + object listing/soft-delete under
@@ -3500,8 +3664,9 @@ try:
     from routers import storage_scopes as _storage_scopes
     app.include_router(_storage_scopes.router, prefix="/v1",
                        dependencies=[_Depends(_tenant_lifecycle_gate)])
-except ImportError:
-    logger.warning("storage_scopes router not available — route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.storage_scopes", log=logger):
+        logger.warning("storage_scopes router not available — route disabled")
 
 # GX.S7 (launch-completion-megaplan Group X) — scheduled HTTP triggers:
 # signed cron/interval HTTP calls to Persistent Stack / App targets, with
@@ -3517,8 +3682,9 @@ try:
     app.include_router(_http_triggers.router, prefix="/v1/monkeys",
                        tags=["Monkeys"],
                        dependencies=[_Depends(_tenant_lifecycle_gate)])
-except ImportError:
-    logger.warning("http_triggers router not available — route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.http_triggers", log=logger):
+        logger.warning("http_triggers router not available — route disabled")
 
 # GT.D8.2 (launch-completion-megaplan) — tenant k8s cluster registry CRUD.
 # Guarded so a fresh build without the migration/model disables the route
@@ -3527,8 +3693,9 @@ try:
     from routers import k8s_clusters as _k8s_clusters
     app.include_router(_k8s_clusters.router, prefix="/v1",
                        dependencies=[_Depends(_tenant_lifecycle_gate)])
-except ImportError:
-    logger.warning("k8s_clusters router not available — route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.k8s_clusters", log=logger):
+        logger.warning("k8s_clusters router not available — route disabled")
 
 # CUIP.5b (FEAT.CUI-PHONES) — mobile-device enrollment/revoke for tenants.
 # Guarded so a fresh build without the migration/model disables the route
@@ -3537,8 +3704,9 @@ try:
     from routers import mobile_devices as _mobile_devices
     app.include_router(_mobile_devices.router, prefix="/v1",
                        dependencies=[_Depends(_tenant_lifecycle_gate)])
-except ImportError:
-    logger.warning("mobile_devices router not available — route disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.mobile_devices", log=logger):
+        logger.warning("mobile_devices router not available — route disabled")
 
 # add-rag-vector-store — API-mediated per-tenant user vector store (RAG).
 try:
@@ -3749,29 +3917,32 @@ except ImportError:
 try:
     from routers import assistant_knowledge
     router_mapping.append((assistant_knowledge.router, ""))
-except ImportError:
-    logger.warning("assistant_knowledge router not available — KB endpoints disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.assistant_knowledge", log=logger):
+        logger.warning("assistant_knowledge router not available — KB endpoints disabled")
 
 # GC.PFM.8b — platform-admin calibration-fixture status/migrate + migrator callback.
 try:
     from routers import admin_fixtures
     router_mapping.append((admin_fixtures.router, ""))
-except ImportError:
-    logger.warning("admin_fixtures router not available — fixture admin endpoints disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.admin_fixtures", log=logger):
+        logger.warning("admin_fixtures router not available — fixture admin endpoints disabled")
 
 # GY.C4c — platform-admin inactive-account sweep (AC-2(3)).
 admin_accounts = optional_paid("routers.admin_accounts")  # routers/admin_accounts.py is Paid (manifest deny)
 if admin_accounts is not None:
     router_mapping.append((admin_accounts.router, ""))
 else:
-    logger.warning("admin_accounts router not available — inactive-account sweep endpoint disabled")
+    _paid_import.note_optional_absent("routers.admin_accounts", log=logger)
 
 # GY.C4.MFA — admin 2FA reset on MOD pages (replaces the Keycloak console).
 try:
     from routers import admin_mfa
     router_mapping.append((admin_mfa.router, ""))
-except ImportError:
-    logger.warning("admin_mfa router not available — admin 2FA reset endpoint disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.admin_mfa", log=logger):
+        logger.warning("admin_mfa router not available — admin 2FA reset endpoint disabled")
 
 # GSEC FX.78 p3 (owner Q61=A) — WebAuthn required for admins under the gov
 # profile: the admin-facing requirement read (Dashboard banner), same shape
@@ -3780,44 +3951,45 @@ webauthn_enforcement = optional_paid("routers.webauthn_enforcement")  # routers/
 if webauthn_enforcement is not None:
     router_mapping.append((webauthn_enforcement.router, ""))
 else:
-    logger.warning("webauthn_enforcement router not available — gov WebAuthn "
-                   "admin requirement read disabled")
+    _paid_import.note_optional_absent("routers.webauthn_enforcement", log=logger)
 
 # GSEC R-096 — admin locked-account listing + unlock (KC attack detection).
 admin_lockout = optional_paid("routers.admin_lockout")  # routers/admin_lockout.py is Paid (manifest deny)
 if admin_lockout is not None:
     router_mapping.append((admin_lockout.router, ""))
 else:
-    logger.warning("admin_lockout router not available — locked-account endpoints disabled")
+    _paid_import.note_optional_absent("routers.admin_lockout", log=logger)
 
 # FX.106 (owner Q93=A) — admin rate-limit auto-block list + unblock.
 admin_api_blocks = optional_paid("routers.admin_api_blocks")  # routers/admin_api_blocks.py is Paid (manifest deny)
 if admin_api_blocks is not None:
     router_mapping.append((admin_api_blocks.router, ""))
 else:
-    logger.warning("admin_api_blocks router not available — FX.106 block admin endpoints disabled")
+    _paid_import.note_optional_absent("routers.admin_api_blocks", log=logger)
 
 # FX.106 p2b — platform-admin IP-block page (list + unblock, audited).
 platform_ip_blocks = optional_paid("routers.platform_ip_blocks")  # routers/platform_ip_blocks.py is Paid (manifest deny)
 if platform_ip_blocks is not None:
     router_mapping.append((platform_ip_blocks.router, ""))
 else:
-    logger.warning("platform_ip_blocks router not available — FX.106 p2b block page disabled")
+    _paid_import.note_optional_absent("routers.platform_ip_blocks", log=logger)
 
 # GSEC FX.120 p2c (owner Q107=A) — the platform-admin JIT elevation page
 # (file / list / read / approve / deny / revoke a production elevation).
 try:
     from routers import platform_elevation
     router_mapping.append((platform_elevation.router, ""))
-except ImportError:
-    logger.warning("platform_elevation router not available — FX.120 p2c elevation page disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.platform_elevation", log=logger):
+        logger.warning("platform_elevation router not available — FX.120 p2c elevation page disabled")
 
 # fortress-2.1d — read + verify a run's signed proof bundle.
 try:
     from routers import run_proof_bundles
     router_mapping.append((run_proof_bundles.router, ""))
-except ImportError:
-    logger.warning("run_proof_bundles router not available — proof bundle read disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.run_proof_bundles", log=logger):
+        logger.warning("run_proof_bundles router not available — proof bundle read disabled")
 
 # Phase 4 — goal-directed planner: skeleton -> concrete graph specialization,
 # planner sessions. Served at /v1/planner/*; every endpoint already requires
@@ -3825,8 +3997,9 @@ except ImportError:
 try:
     from routers import goal_directed_planner
     router_mapping.append((goal_directed_planner.router, ""))
-except ImportError:
-    logger.warning("goal_directed_planner router not available — /v1/planner disabled")
+except ImportError as _e:
+    if not _paid_import.log_optional_absent(_e, "routers.goal_directed_planner", log=logger):
+        logger.warning("goal_directed_planner router not available — /v1/planner disabled")
 
 # GSEC FX.59 p2b — central tenant-lifecycle gate. Attached ONCE here (the
 # single canonical mount) so every tenant-scoped router inherits the
@@ -3863,15 +4036,17 @@ from routers import (
 # CE-guarded productivity-floor routers.
 try:
     from routers import oauth_connections as _oauth_connections
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _oauth_connections = None
-    logger.warning("oauth_connections router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.oauth_connections", log=logger):
+        logger.warning("oauth_connections router not available")
 
 try:
     from routers import workflow_budgets as _workflow_budgets
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _workflow_budgets = None
-    logger.warning("workflow_budgets router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.workflow_budgets", log=logger):
+        logger.warning("workflow_budgets router not available")
 
 try:
     from services.productivity_floor_rollout_dep import (
@@ -3905,9 +4080,10 @@ logger.info("API versioning: all routes served under /v1/ (single canonical moun
 # /health liveness probe above): public, unauthenticated, no tenant data.
 try:
     from routers import security_txt as _security_txt
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _security_txt = None
-    logger.warning("security_txt router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.security_txt", log=logger):
+        logger.warning("security_txt router not available")
 if _security_txt is not None:
     app.include_router(_security_txt.router, prefix="")
 
@@ -3917,9 +4093,10 @@ if _security_txt is not None:
 # served from memory only (no outbound fetch), Cache-Control + ETag.
 try:
     from routers import well_known as _well_known
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _well_known = None
-    logger.warning("well_known router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.well_known", log=logger):
+        logger.warning("well_known router not available")
 if _well_known is not None:
     app.include_router(_well_known.router, prefix="")
 
@@ -3931,11 +4108,17 @@ if _well_known is not None:
 # internal/IP/localhost host yields an EMPTY api_base, never a private name.
 try:
     from routers import mod_configuration as _mod_configuration
-except (ImportError, ModuleNotFoundError):
+except (ImportError, ModuleNotFoundError) as _e:
     _mod_configuration = None
-    logger.warning("mod_configuration router not available")
+    if not _paid_import.log_optional_absent(_e, "routers.mod_configuration", log=logger):
+        logger.warning("mod_configuration router not available")
 if _mod_configuration is not None:
     app.include_router(_mod_configuration.router, prefix="")
+
+# One INFO summary for every optional router/module absent in this edition
+# (CE carve); DEBUG lines above name each one. Shipped-but-broken
+# routers already warned above.
+_paid_import.flush_optional_absent_summary(logger)
 
 
 # --- Worker Discovery Background Task ---
@@ -4638,6 +4821,32 @@ def _startup_seed_ce_changelog_114():
                        type(exc).__name__)
 
 
+def _startup_seed_ce_changelog_115():
+    """CE-CHANGELOG-115-SEED — CE: land the 1.1.5 What's New row on boot.
+
+    Mirrors _startup_seed_ce_changelog_114: seed_ce_changelog_115.ensure(db)
+    inserts the 1.1.5 section once as a published user_facing row. CE-only
+    (is_ce_edition gate; paid trees never seeded from here). Fail-safe: any
+    error is logged, never raised, so boot always continues.
+    """
+    from utils.paid_import import is_ce_edition
+    if not is_ce_edition():
+        logger.info("seed_ce_changelog_115: paid edition — skipped")
+        return
+    try:
+        import seed_ce_changelog_115
+        db = SessionLocal()
+        try:
+            created = seed_ce_changelog_115.ensure(db)
+            logger.info("seed_ce_changelog_115: %s",
+                        "created 1.1.5 row" if created else "1.1.5 row already present")
+        finally:
+            db.close()
+    except Exception as exc:
+        logger.warning("seed_ce_changelog_115: seeding skipped (non-fatal): %s",
+                       type(exc).__name__)
+
+
 def _startup_seed_ce_rag_export_node():
     """V112-CE-RAG-NODES-1130 — CE: seed the RAG Export node.
 
@@ -5002,16 +5211,32 @@ def _startup_job_scheduler():
     try:
         from services import app_routing as _app_routing
         _app_routing.start_reconcile_job()
-        # FX.124 PART 3 (Q111=A) — TLS floor boot window: the front Caddy's
-        # base is rendered by a shell entrypoint that cannot read the
-        # tls.min_version setting, so a gov install that reboots runs TLS 1.2
-        # until the first hourly tick. Fire one reconcile NOW (fire-and-forget,
-        # idempotent full-replace; fail-closed if the base file is not yet
-        # published, in which case the hourly tick retries) so the platform
-        # sites pick up the locked "1.3" floor immediately after boot.
-        _app_routing.trigger_reconcile_async()
     except Exception as e:
         logger.warning("Failed to start app-route reconcile job: %s", e)
+
+
+def _startup_app_route_edge_sweep():
+    """App-route sweep + boot reconcile in a process that HAS the caddy-front admin mount.
+
+    12-10 (batch 4 room finding): the scheduler leader election is Redis-wide, so with the
+    API split the leader can be the BACKGROUND container, which by design has no
+    /run/caddy-admin mount. The app-route jobs therefore register only where the mount is
+    (services.app_routing.start_reconcile_job), and THIS task, which is deliberately NOT in
+    _BACKGROUND_ONLY_TASKS, runs in every web worker: a lease-guarded daemon thread runs the
+    60 s retarget sweep + the hourly reconcile when this process did not register the jobs.
+    It also fires the FX.124 boot reconcile (the front's base is rendered by a shell
+    entrypoint that cannot read tls.min_version, so a gov install that reboots runs TLS 1.2
+    until the first tick: fire one reconcile NOW; fail-closed if the base file is not yet
+    published, the hourly tick retries). A process without the mount does neither."""
+    try:
+        from services import app_routing as _app_routing
+        if not _app_routing.edge_mount_present():
+            logger.info("app-route edge sweep not started here: no front admin mount in this process")
+            return
+        _app_routing.start_edge_sweep_thread()
+        _app_routing.trigger_reconcile_async()
+    except Exception as e:
+        logger.warning("Failed to start the app-route edge sweep: %s", e)
 
 
 def _startup_db_row_trigger_listener():
@@ -5048,12 +5273,21 @@ def _startup_autonomous_operator_subscriber():
     if _AUTONOMOUS_OPERATOR_SUBSCRIBER is not None:
         return
     try:
+        # services/autonomous_*.py is manifest-denied in CE, so both modules
+        # are absent there by design: optional_paid returns None and this is
+        # a quiet skip (DEBUG), not a WARNING on every worker start. A
+        # transitive ImportError inside a shipped module re-raises below.
+        from utils.paid_import import optional_paid
+        _sub_mod = optional_paid("services.autonomous_operator_subscriber")
+        _adapter_mod = optional_paid("services.autonomous_pipeline_adapter")
+        if _sub_mod is None or _adapter_mod is None:
+            logger.debug("autonomous operator subscriber not in this "
+                         "edition; skipped")
+            return
         from database import SessionLocal
-        from services.autonomous_operator_subscriber import OperatorEventSubscriber
-        from services.autonomous_pipeline_adapter import make_pipeline_factory
         _db_factory = SessionLocal
-        _pipeline_factory = make_pipeline_factory(_db_factory)
-        _AUTONOMOUS_OPERATOR_SUBSCRIBER = OperatorEventSubscriber(
+        _pipeline_factory = _adapter_mod.make_pipeline_factory(_db_factory)
+        _AUTONOMOUS_OPERATOR_SUBSCRIBER = _sub_mod.OperatorEventSubscriber(
             db_factory=_db_factory,
             pipeline_factory=_pipeline_factory,
         )

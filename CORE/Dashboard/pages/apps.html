@@ -42,6 +42,36 @@
     </div>
 </div>
 
+<!-- api-grammar INC-1 — operation catalogue review surface (platform admin
+     only; hidden for everyone else). Backend: routers/operations.py
+     (GET /v1/operations). The catalogue carries SHAPE only — ids, contract
+     field names/types, scopes, tiers, audit event names — never secret
+     values. This is the human review surface for the API grammar
+     (openspec: api-grammar, spec: operation-registry). -->
+<div id="ops-section" class="hidden bg-white p-6 rounded-xl shadow-md mt-6">
+    <div class="flex items-center justify-between mb-1">
+        <h2 class="text-xl font-semibold text-gray-700">API Operations</h2>
+        <button id="refresh-ops-button" class="bg-gray-100 text-gray-700 px-3 py-2 rounded-md hover:bg-gray-200 text-sm">Refresh</button>
+    </div>
+    <p class="text-sm text-gray-500 mb-4">Every declared operation in the platform API — the grammar's review surface. Undeclared paths do not exist.</p>
+    <div id="ops-error" class="hidden bg-red-50 border border-red-200 rounded-lg p-4 mb-4 text-sm text-red-700"></div>
+    <div id="ops-loading" class="text-sm text-gray-400 mb-4">Loading operations…</div>
+    <div class="overflow-x-auto">
+        <table id="ops-table" class="w-full hidden">
+            <thead>
+                <tr>
+                    <th class="text-left py-2 px-4 bg-slate-50 font-semibold">Operation</th>
+                    <th class="text-left py-2 px-4 bg-slate-50 font-semibold">Identity</th>
+                    <th class="text-left py-2 px-4 bg-slate-50 font-semibold">Tier</th>
+                    <th class="text-left py-2 px-4 bg-slate-50 font-semibold">Scopes</th>
+                    <th class="text-left py-2 px-4 bg-slate-50 font-semibold">Audit event</th>
+                </tr>
+            </thead>
+            <tbody></tbody>
+        </table>
+    </div>
+</div>
+
 <!-- BUG.B36b (owner Q-B36=A) — ONE merged "Webhooks" section. Two API backends
      behind one list with a Scope column:
        "All workflows" = WebhookEndpoint rows (GET /webhooks/, subscribed_events;

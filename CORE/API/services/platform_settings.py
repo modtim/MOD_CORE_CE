@@ -149,6 +149,10 @@ class _SettingSpec:
     description: str = ""
     group: str = ""
     ce_hidden: bool = False
+    # 12-07.DIAL-F2: a PLATFORM-ONLY setting is never written or reverted for a tenant through the
+    # generic settings API (the reader ignores tenant rows anyway; the write path refuses them so a
+    # dead row can never exist or mislead). Default False: every existing setting is unchanged.
+    platform_only: bool = False
 
 
 _REGISTRY: Dict[str, _SettingSpec] = {}
@@ -160,7 +164,8 @@ def register(key: str, type_: type, default: Any,
              validator: Optional[Callable[[Any], None]] = None,
              description: str = "",
              group: str = "",
-             ce_hidden: bool = False) -> None:
+             ce_hidden: bool = False,
+             platform_only: bool = False) -> None:
     """Declare a setting. Re-registering the same key is a no-op so module
     reloads (hot-reload / double import) don't clobber a spec."""
     if key in _REGISTRY:
@@ -178,6 +183,7 @@ def register(key: str, type_: type, default: Any,
         description=description,
         group=group,
         ce_hidden=ce_hidden,
+        platform_only=platform_only,
     )
 
 
@@ -512,6 +518,16 @@ def get_setting(key: str, db=None, tenant_id: Optional[int] = None) -> Any:
         value = _lookup_row(db, key, None, "platform")
         if value is not None:
             return _coerce(spec.type_, value)
+    except Exception:
+        # A failed read aborts the transaction; roll back before
+        # propagating/closing so a caller-supplied session stays
+        # reusable and an own session does not leak an aborted
+        # transaction (12-27 burst). Guarded, then re-raise.
+        try:
+            db.rollback()
+        except Exception:
+            pass
+        raise
     finally:
         if own_session:
             db.close()
@@ -3385,8 +3401,10 @@ register(
                 "public internal-CA certificate delivered next to the "
                 "identity token) instead of plain http://api:80. Needs the "
                 "api-tls terminator and a mounted CA bundle; without the "
-                "bundle stacks stay on http. Default False until the "
-                "terminator ships on by default (1.1.3).",
+                "bundle stacks stay on http. Applies only while no public "
+                "origin resolves — stack-public-api-url: platform.public_api_url "
+                "/ API_EXTERNAL_URL / API_URL / the derived domain win first. "
+                "Default False until the terminator ships on by default (1.1.3).",
 )
 register(
     "stacks.identity_token_ttl_seconds",
@@ -13696,6 +13714,8 @@ register(
                 "sweep re-drives it (floor 30 s). Default 120: recovery in about "
                 "two minutes instead of half an hour.",
 )
+
+
 
 
 # Settings that only mean something for paid features register themselves from

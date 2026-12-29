@@ -131,6 +131,54 @@ def _ensure_config(db, models, tenant_id: int, log, commit: bool):
         log.info("AssistantTenantConfig already enabled for tenant %s", tenant_id)
 
 
+def _object_store_configured() -> bool:
+    """DEFECT-9 guard: is a browser-facing presigned storage endpoint configured?
+
+    Mirrors ``utils/storage._resolve_endpoints()`` WITHOUT raising: the real
+    resolver raises RuntimeError when no presigned endpoint is configured, and a
+    seed migration must never fail or block an update on that. Configured when
+    any of VERSITYGW_PRESIGNED_ENDPOINT / MINIO_PRESIGNED_ENDPOINT /
+    MINIO_ENDPOINT is set (loopback dev-host values are dropped, except an
+    explicitly-set legacy MINIO_ENDPOINT, which keeps its historical value), or
+    when S3_SUBDOMAIN + BASE_DOMAIN derive a non-loopback host. Self-contained
+    (no utils import, matching this file's standalone-script convention);
+    never raises.
+    """
+    def _loopback(value: str) -> bool:
+        host = (value or "").strip().lower()
+        if not host:
+            return False
+        if "://" in host:
+            host = host.split("://", 1)[-1]
+        host = host.split("/", 1)[0]
+        if host.startswith("["):
+            end = host.find("]")
+            host = host[1:end] if end != -1 else host[1:]
+        elif host.count(":") <= 1:
+            host = host.split(":", 1)[0]
+        if host in ("::1", "localhost") or host.endswith(".localhost"):
+            return True
+        import ipaddress
+        try:
+            return ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            return False
+
+    external = (os.getenv("VERSITYGW_PRESIGNED_ENDPOINT")
+                or os.getenv("MINIO_PRESIGNED_ENDPOINT")
+                or os.getenv("MINIO_ENDPOINT") or "").strip()
+    legacy_minio = (os.getenv("MINIO_ENDPOINT") or "").strip().lower()
+    if external and external.lower() != legacy_minio and _loopback(external):
+        external = ""
+    if external:
+        return True
+    base_domain = (os.getenv("BASE_DOMAIN") or "").strip().lower()
+    if not base_domain:
+        return False
+    subdomain = (os.getenv("S3_SUBDOMAIN") or "s3").strip().lower()
+    return not _loopback(f"{subdomain}.{base_domain}")
+
+
 def _persist_blob(db, crud, models, schemas, tenant_id: int, user_id: int,
                   content: bytes, log) -> str:
     """Content-addressed blob persist (mirrors routers.assistant_knowledge
@@ -278,6 +326,19 @@ def main():
 
         if not args.commit:
             log.info("dry run — no changes written. Re-run with --commit.")
+            return
+
+        # DEFECT-9 guard: a fresh install can run this step before versitygw is
+        # configured; _persist_blob -> utils.storage would raise RuntimeError
+        # and fail the whole update chain. Skip with a clear log line instead —
+        # the seed is a test-enabler, never a blocker. Unchanged when storage IS
+        # configured.
+        if not _object_store_configured():
+            log.info("object store not configured (no browser-facing presigned "
+                     "endpoint — set VERSITYGW_PRESIGNED_ENDPOINT, or export "
+                     "S3_SUBDOMAIN and BASE_DOMAIN so the room domain can be "
+                     "derived) — skipping the KB seed; nothing to seed, "
+                     "migration reports success.")
             return
 
         file_id = _persist_blob(db, crud, models, schemas, tenant_id, user.id,

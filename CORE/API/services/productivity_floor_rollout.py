@@ -78,25 +78,41 @@ _AI_CATEGORY_FALLBACK = ("embeddings", "eval", "fine_tune", "llm_call",
 
 
 def _oauth_providers() -> Tuple[str, ...]:
+    # optional_paid: a CE carve that drops services/oauth_broker.py returns
+    # None (skip at DEBUG — absence is the edition, not an error); a real
+    # import failure inside a shipped module still warns.
+    from utils.paid_import import optional_paid
     try:
-        from services import oauth_broker
-        return tuple(sorted(oauth_broker.PROVIDERS))
+        _mod = optional_paid("services.oauth_broker")
     except Exception as exc:  # noqa: BLE001 — degrade to the reviewed fallback
         logger.warning("productivity_floor_rollout: oauth provider registry "
                        "unavailable (%s); using the reviewed fallback list",
                        type(exc).__name__)
         return _OAUTH_PROVIDER_FALLBACK
+    if _mod is None:
+        logger.debug("productivity_floor_rollout: oauth provider registry "
+                     "not in this edition; using the reviewed fallback list")
+        return _OAUTH_PROVIDER_FALLBACK
+    return tuple(sorted(_mod.PROVIDERS))
 
 
 def _ai_categories() -> Tuple[str, ...]:
+    # services/ai_primitives/** is manifest-denied in CE, so this is the
+    # expected path there: DEBUG, not a WARNING on every worker start.
+    from utils.paid_import import optional_paid
     try:
-        from services.ai_primitives.contracts import CATEGORIES
-        return tuple(CATEGORIES)
+        _mod = optional_paid("services.ai_primitives.contracts")
     except Exception as exc:  # noqa: BLE001 — degrade to the reviewed fallback
         logger.warning("productivity_floor_rollout: ai-primitive category "
                        "registry unavailable (%s); using the reviewed fallback "
                        "list", type(exc).__name__)
         return _AI_CATEGORY_FALLBACK
+    if _mod is None:
+        logger.debug("productivity_floor_rollout: ai-primitive category "
+                     "registry not in this edition; using the reviewed "
+                     "fallback list")
+        return _AI_CATEGORY_FALLBACK
+    return tuple(_mod.CATEGORIES)
 
 
 #: A sub-key is only live where its parent feature is live: an OAuth connection

@@ -153,6 +153,20 @@ def _copyable_columns(db) -> list[str]:
 
 
 def _seed_qa_tenant(db, cols: list[str], tenant_id: int, commit: bool) -> int:
+    # DEFECT-8 guard: QA tenants 28/29 only exist on the stage/QA database. On a
+    # fresh install the tenants row is absent, and the INSERT below would die on
+    # node_definitions_tenant_id_fkey (b7 attempt-2: rc=1 killed the whole
+    # update). A seed step must never fail an update: skip loudly instead.
+    # Behaviour is unchanged when the tenant row exists.
+    exists = db.execute(
+        text("SELECT 1 FROM tenants WHERE id = :tid"), {"tid": tenant_id},
+    ).scalar()
+    if not exists:
+        log.warning("Part 2 (enabler): tenant %s does not exist on this database "
+                    "— skipping the QA seed (no FK violation); nothing to seed, "
+                    "migration reports success.", tenant_id)
+        return 0
+
     # Build a column-complete INSERT ... SELECT from the user-facing system
     # nodes, applying per-column overrides. Robust to schema drift because the
     # column list is discovered at runtime.

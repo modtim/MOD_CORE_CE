@@ -44,6 +44,57 @@ export async function initializeAppsPage() {
 
     const registerBtn = document.getElementById('register-app-button');
     if (registerBtn) registerBtn.addEventListener('click', () => openRegisterAppModal());
+
+    await loadOperationsCatalogue();
+}
+
+// ---------------------------------------------------------------------------
+// API operations catalogue (api-grammar INC-1 review surface)
+// ---------------------------------------------------------------------------
+
+// Platform admin only. Tenant admins never fetch it at all — the endpoint is
+// platform-admin gated, and the UI-APPS-EDGE-403-1128 lesson applies: a 403
+// the UI never asked for is a red console line, not correct behaviour. The
+// section stays hidden for anyone who is not a platform admin.
+async function loadOperationsCatalogue() {
+    const section = document.getElementById('ops-section');
+    if (!section) return;
+    if (!(await _isPlatformAdmin())) return; // section stays hidden
+
+    const loading = document.getElementById('ops-loading');
+    const errBox = document.getElementById('ops-error');
+    const table = document.getElementById('ops-table');
+    const refreshBtn = document.getElementById('refresh-ops-button');
+    if (refreshBtn) {
+        refreshBtn.addEventListener('click', () => loadOperationsCatalogue());
+    }
+
+    try {
+        const data = await apiCall('/operations');
+        const ops = (data && data.operations) || [];
+        const tbody = table && table.querySelector('tbody');
+        if (tbody) {
+            tbody.innerHTML = ops.map(op => `
+                <tr class="border-t">
+                    <td class="py-2 px-4 font-mono text-xs">${escapeHtml(op.id)}</td>
+                    <td class="py-2 px-4 text-sm">${escapeHtml(op.required_identity)}</td>
+                    <td class="py-2 px-4 text-sm">${escapeHtml(op.tier)}</td>
+                    <td class="py-2 px-4 text-xs font-mono">${escapeHtml((op.scopes || []).join(', '))}</td>
+                    <td class="py-2 px-4 text-xs font-mono">${escapeHtml(op.audit_event)}</td>
+                </tr>`).join('');
+        }
+        if (table) table.classList.remove('hidden');
+        if (loading) loading.classList.add('hidden');
+        section.classList.remove('hidden');
+    } catch (err) {
+        console.error('Error loading operations catalogue:', err);
+        if (loading) loading.classList.add('hidden');
+        if (errBox) {
+            errBox.textContent = `Could not load operations: ${(err && err.message) || err}`;
+            errBox.classList.remove('hidden');
+        }
+        section.classList.remove('hidden');
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -197,15 +248,26 @@ function _authValidate(groups, paths) {
     return null;
 }
 
+// 12-16.APPS-STACK-NUMBER-LABEL: ops people think in stack NUMBERS — the
+// label must always carry the number alongside the name (before, a named
+// stack hid its number in both the register-app dropdown and the target
+// column). owner 12-16.
+function _stackLabel(s) {
+    if (!s) return '?';
+    const num = `#${s.id}`;
+    return s.name ? `${num} — ${s.name}` : num;
+}
+
 function _targetLabel(a) {
     if (a.target_kind === 'external-url') {
         return escapeHtml(a.external_url || '—');
     }
     const stack = _stacks.find(s => s.id === a.stack_id);
-    const stackName = stack ? (stack.name || `#${stack.id}`) : (a.stack_id != null ? `#${a.stack_id}` : '?');
+    const stackLabel = stack ? _stackLabel(stack)
+        : (a.stack_id != null ? `#${a.stack_id}` : '?');
     const svc = a.stack_service != null ? a.stack_service : '?';
     const port = a.stack_port != null ? `:${a.stack_port}` : '';
-    return `${escapeHtml(stackName)} / ${escapeHtml(svc)}${escapeHtml(port)}`;
+    return `${escapeHtml(stackLabel)} / ${escapeHtml(svc)}${escapeHtml(port)}`;
 }
 
 // ---------------------------------------------------------------------------
@@ -642,7 +704,7 @@ function _stackOptions(selectedStackId) {
         return '<option value="">(no stacks)</option>';
     }
     return _stacks.map(s =>
-        `<option value="${s.id}" ${s.id === selectedStackId ? 'selected' : ''}>${escapeHtml(s.name || `Stack #${s.id}`)}</option>`
+        `<option value="${s.id}" ${s.id === selectedStackId ? 'selected' : ''}>${escapeHtml(_stackLabel(s))}</option>`
     ).join('');
 }
 

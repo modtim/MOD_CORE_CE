@@ -136,7 +136,7 @@ services:
   # ===========================================================================
   postgres-app:
     logging: *default-logging
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/postgres-app:${CE_IMAGE_TAG:-head-565ba7a296dd}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/postgres-app:${CE_IMAGE_TAG:-head-e641c1e52580}
     container_name: my_postgres_db
     environment:
       # POSTGRES_PASSWORD is generated per install by scripts/first-run-secrets.sh.
@@ -196,7 +196,7 @@ services:
   # ===========================================================================
   redis:
     logging: *default-logging
-    image: ${CE_ENC_IMAGE_REGISTRY:-${CE_IMAGE_REGISTRY:-ghcr.io/modtim}}/valkey-enc:${CE_ENC_IMAGE_TAG:-${CE_IMAGE_TAG:-head-565ba7a296dd}}
+    image: ${CE_ENC_IMAGE_REGISTRY:-${CE_IMAGE_REGISTRY:-ghcr.io/modtim}}/valkey-enc:${CE_ENC_IMAGE_TAG:-${CE_IMAGE_TAG:-head-e641c1e52580}}
     container_name: my_redis
     # The entrypoint waits for Valkey's final save and then unmounts: give a big dataset time.
     stop_grace_period: 30s
@@ -259,7 +259,7 @@ services:
   # ===========================================================================
   qdrant-user:
     logging: *default-logging
-    image: ${CE_ENC_IMAGE_REGISTRY:-${CE_IMAGE_REGISTRY:-ghcr.io/modtim}}/qdrant-enc:${CE_ENC_IMAGE_TAG:-${CE_IMAGE_TAG:-head-565ba7a296dd}}
+    image: ${CE_ENC_IMAGE_REGISTRY:-${CE_IMAGE_REGISTRY:-ghcr.io/modtim}}/qdrant-enc:${CE_ENC_IMAGE_TAG:-${CE_IMAGE_TAG:-head-e641c1e52580}}
     container_name: mod_qdrant_user
     # The entrypoint waits for qdrant to finish in-flight writes and then unmounts.
     stop_grace_period: 30s
@@ -348,7 +348,7 @@ services:
   # ===========================================================================
   versitygw:
     logging: *default-logging
-    image: ${CE_ENC_IMAGE_REGISTRY:-${CE_IMAGE_REGISTRY:-ghcr.io/modtim}}/versitygw-enc:${CE_ENC_IMAGE_TAG:-${CE_IMAGE_TAG:-head-565ba7a296dd}}
+    image: ${CE_ENC_IMAGE_REGISTRY:-${CE_IMAGE_REGISTRY:-ghcr.io/modtim}}/versitygw-enc:${CE_ENC_IMAGE_TAG:-${CE_IMAGE_TAG:-head-e641c1e52580}}
     container_name: my_versitygw
     # The entrypoint waits for versitygw to finish in-flight writes and then unmounts.
     stop_grace_period: 30s
@@ -391,6 +391,7 @@ services:
     networks:
       - modtex-network
     restart: unless-stopped
+    init: true
     healthcheck:
       # fail-closed: no live encrypted mount -> never healthy (the API waits on this).
       test: ["CMD-SHELL", "mountpoint -q /data && nc -z 127.0.0.1 7070 && nc -z 127.0.0.1 7071"]
@@ -794,7 +795,7 @@ services:
     # <ref>@<digest>` works once they are published. To build from source
     # instead, add `-f docker-compose.dev-build.yml` (holds this service's
     # `build:` block).
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/api:${CE_IMAGE_TAG:-head-565ba7a296dd}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/api:${CE_IMAGE_TAG:-head-e641c1e52580}
     container_name: my_fastapi_app
     entrypoint: ["/app/entrypoint.sh"]
     # rail 1.5g (1536 MB) ~= 1.1x the 1-worker expectation (1501 MB across 3
@@ -984,19 +985,20 @@ services:
       - CE_IMAGE_REGISTRY=${CE_IMAGE_REGISTRY:-ghcr.io/modtim}
       # EARLY.CE-NODE-IMAGES-FOLLOW-RELEASE-TAG: registries.py reads CE_IMAGE_TAG so a
       # release-pinned install pulls its node images under the SAME tag as the stack,
-      # not `:latest`. Passed through (no `:-latest` default on purpose: that literal is
-      # the release-stamp count marker, and an empty value = the dev `:latest` default).
-      # A release install sets CE_IMAGE_TAG in .env (install-guide "Choosing images"),
-      # which lands here and pins the nodes.
-      - CE_IMAGE_TAG=${CE_IMAGE_TAG}
+      # not the floating tag. Carries the same default form as the image lines on purpose:
+      # build_public_repo.stamp_compose_tag rewrites every one of them to the release tag,
+      # so a shipped compose gives the api the release tag even when .env sets nothing (a
+      # bare `${CE_IMAGE_TAG}` reached the container blank and the node images floated).
+      # A .env value (install-guide "Choosing images") still wins.
+      - CE_IMAGE_TAG=${CE_IMAGE_TAG:-head-e641c1e52580}
       # Node builder (owner 11-09): the two images the Node Wizard's build DAG runs on the
       # embedded worker (seeded as system nodes by main.py; routers/node_definitions' submit
       # preflight needs BOTH set). Published with every CE release next to the other node
       # images: ghcr.io/modtim/build-task and ghcr.io/modtim/containerizer. Built nodes stay
       # LOCAL on the embedded worker (MOD_WORKER_PREFER_LOCAL_IMAGES=1 on mod-worker) unless
       # you enable the optional `registry` profile below and set LOCAL_REGISTRY.
-      - BUILD_TASK_IMAGE=${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/build-task:${CE_IMAGE_TAG:-head-565ba7a296dd}
-      - CONTAINERIZER_IMAGE=${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/containerizer:${CE_IMAGE_TAG:-head-565ba7a296dd}
+      - BUILD_TASK_IMAGE=${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/build-task:${CE_IMAGE_TAG:-head-e641c1e52580}
+      - CONTAINERIZER_IMAGE=${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/containerizer:${CE_IMAGE_TAG:-head-e641c1e52580}
       # CE-only: default memory/CPU/time safety caps on build steps (forwarded to the build
       # stages by build_dag/submit.py). Unset (the default) = the previous limits.
       - CE_BUILD_CAPS=1
@@ -1082,6 +1084,7 @@ services:
       - source: git_gate_key
         target: /run/secrets/git_gate_key
     restart: unless-stopped
+    init: true
 
   # ===========================================================================
   # api-tls — internal TLS terminator for the stack->API hop
@@ -1117,6 +1120,7 @@ services:
     # other CE service. It is inert while the setting is off (nothing dials it)
     # and it publishes nothing, so it cannot collide with a host listener.
     image: caddy:2-alpine@sha256:e70b164da81ef698b3ad19af799ea6086ce6d9e48ed4079eb9fe26f6fbf14ee5
+    init: true  # tini as PID 1 reaps the healthcheck wget/nc orphans (ssl_client): caddy never does (12-09: 30k defunct procs in 10 days)
     container_name: mod_api_tls
     mem_limit: ${CE_API_TLS_MEM:-0.1g}
     # The entrypoint WAITS for the internal-TLS leaf (a fresh install can bind
@@ -1210,7 +1214,7 @@ services:
   # ===========================================================================
   mod-migrate:
     logging: *default-logging
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/api:${CE_IMAGE_TAG:-head-565ba7a296dd}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/api:${CE_IMAGE_TAG:-head-e641c1e52580}
     container_name: my_ce_migrate
     entrypoint:
       - /bin/sh
@@ -1402,7 +1406,7 @@ services:
   # ===========================================================================
   ce-node-repair:
     logging: *default-logging
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/api:${CE_IMAGE_TAG:-head-565ba7a296dd}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/api:${CE_IMAGE_TAG:-head-e641c1e52580}
     container_name: my_ce_node_repair
     entrypoint:
       - /bin/sh
@@ -1469,7 +1473,7 @@ services:
     logging: *default-logging
     # CE users pull this published image — never a local build (owner 10-14).
     # To build from source instead, add `-f docker-compose.dev-build.yml`.
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/mod-worker:${CE_IMAGE_TAG:-head-565ba7a296dd}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/mod-worker:${CE_IMAGE_TAG:-head-e641c1e52580}
     container_name: my_mod_worker
     hostname: mod-worker
     # config.go's validate() hard-requires VAULT_ADDR + VAULT_APPROLE_ROLE_ID +
@@ -1579,7 +1583,7 @@ services:
     logging: *default-logging
     # CE users pull this published image — never a local build (owner 10-14).
     # To build from source instead, add `-f docker-compose.dev-build.yml`.
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/mod-dashboard:${CE_IMAGE_TAG:-head-565ba7a296dd}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/mod-dashboard:${CE_IMAGE_TAG:-head-e641c1e52580}
     container_name: mod_dashboard
     # nginx serving static + injected config — measured 3 MB idle;
     # 0.1g is a generous rail. Raise CE_DASH_MEM only if the bundle grows.
@@ -1612,7 +1616,7 @@ services:
     # CE restore 11-08: mod-docs was absent in CE (c403b4092 per-request upstream).
     # Dashboard nginx tolerates absence (no mod-docs container = mind map skips).
     # This service restores it as a published-image CE slot.
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/mod-docs:${CE_IMAGE_TAG:-head-565ba7a296dd}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/mod-docs:${CE_IMAGE_TAG:-head-e641c1e52580}
     container_name: mod_docs
     mem_limit: ${CE_DOCS_MEM:-0.5g}
     ports:
@@ -1622,6 +1626,7 @@ services:
     networks:
       - modtex-network
     restart: unless-stopped
+    init: true
     healthcheck:
       test: ["CMD", "wget", "--quiet", "--tries=1", "--spider", "http://127.0.0.1:80/"]
       interval: 30s
@@ -1652,7 +1657,7 @@ services:
   # CORE/DockerContainers/git-gate via docker-compose.dev-build.yml.
   git-gate:
     logging: *default-logging
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/git-gate:${CE_IMAGE_TAG:-head-565ba7a296dd}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/git-gate:${CE_IMAGE_TAG:-head-e641c1e52580}
     container_name: mod_git_gate
     read_only: true
     user: "10001:10001"
@@ -1687,7 +1692,7 @@ services:
   # ===========================================================================
   mcp-gateway:
     logging: *default-logging
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/mcp-gateway:${CE_IMAGE_TAG:-head-565ba7a296dd}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/mcp-gateway:${CE_IMAGE_TAG:-head-e641c1e52580}
     container_name: my_mcp_gateway
     ports:
       - "${CE_BIND_ADDR:-127.0.0.1}:8790:8000"
@@ -1710,7 +1715,7 @@ services:
     logging: *default-logging
     # CE users pull this published image — never a local build (owner 10-14).
     # To build from source instead, add `-f docker-compose.dev-build.yml`.
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/workflow-builder:${CE_IMAGE_TAG:-head-565ba7a296dd}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/workflow-builder:${CE_IMAGE_TAG:-head-e641c1e52580}
     container_name: workflow_builder
     # Next.js server — measured 44 MB idle; 0.3g is the rail for
     # the node runtime during a build. Raise CE_WB_MEM on a bigger box.
@@ -1749,7 +1754,7 @@ services:
   buildkitd-net:
     logging: *default-logging
     profiles: ["builder"]
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/buildkit-fw:${CE_IMAGE_TAG:-head-565ba7a296dd}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/buildkit-fw:${CE_IMAGE_TAG:-head-e641c1e52580}
     container_name: mod_buildkitd_net
     environment:
       # CIDRs the build may reach IN ADDITION to the public internet (default none),
@@ -1833,6 +1838,7 @@ services:
     logging: *default-logging
     profiles: ["stack-ingress"]
     image: caddy:2-alpine@sha256:e70b164da81ef698b3ad19af799ea6086ce6d9e48ed4079eb9fe26f6fbf14ee5
+    init: true  # tini as PID 1 reaps the healthcheck wget/nc orphans (ssl_client): caddy never does (12-09: 30k defunct procs in 10 days)
     container_name: mod_caddy_ingress
     mem_limit: ${CE_CADDY_MEM:-0.15g}
     command: ["/bin/sh", "/caddy-entrypoint.sh"]
@@ -1896,14 +1902,14 @@ services:
   video-converter-h264:
     logging: *default-logging
     profiles: ["h264"]
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/video-converter-h264:${CE_IMAGE_TAG:-head-565ba7a296dd}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/video-converter-h264:${CE_IMAGE_TAG:-head-e641c1e52580}
     entrypoint: ["true"]
     restart: "no"
 
   ffmpeg-cpu-h264:
     logging: *default-logging
     profiles: ["h264"]
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/ffmpeg_cpu-h264:${CE_IMAGE_TAG:-head-565ba7a296dd}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/ffmpeg_cpu-h264:${CE_IMAGE_TAG:-head-e641c1e52580}
     entrypoint: ["true"]
     restart: "no"
 
@@ -1931,7 +1937,7 @@ services:
     profiles: ["registry"]
     # Reuses the api image (python + bcrypt) to write the htpasswd file, so the
     # profile adds exactly one third-party image (registry:2).
-    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/api:${CE_IMAGE_TAG:-head-565ba7a296dd}
+    image: ${CE_IMAGE_REGISTRY:-ghcr.io/modtim}/api:${CE_IMAGE_TAG:-head-e641c1e52580}
     container_name: mod_registry_init
     user: "0:0"
     entrypoint:
@@ -1991,3 +1997,4 @@ services:
       retries: 3
       start_period: 10s
     restart: unless-stopped
+    init: true

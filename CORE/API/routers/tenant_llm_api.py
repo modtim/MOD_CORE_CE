@@ -18,7 +18,7 @@ from __future__ import annotations
 import logging
 from typing import Any, Dict, List, Literal, Optional, Tuple, Union
 
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field, RootModel
 from sqlalchemy.orm import Session
@@ -71,6 +71,14 @@ def _role_route(db: Session, tenant_id: int, request: Request,
         db, tenant_id, body, request.headers.get("x-mod-role"))
 
 
+def _include_state(db: Session, tenant_id: int, data: list) -> list:
+    """`?include=state` (capacity-pools, paid layer): model state per entry;
+    unchanged on CE / without the layer."""
+    from utils.paid_import import optional_paid
+    cap = optional_paid("services.capacity_llm_layer")
+    return cap.add_state(db, tenant_id, data) if cap is not None else data
+
+
 def _caller_app_id(principal) -> Optional[int]:
     """F-6: the app id bound to the caller's API key (app keys only)."""
     if isinstance(principal, dict):
@@ -111,6 +119,22 @@ def _apply_hints(db: Session, tenant_id: int, request: Request, body: dict,
     return cap.apply_request_hints(db, tenant_id, request, body,
                                    endpoint=endpoint, request_id=request_id,
                                    api_key_id=api_key_id)
+
+
+def _extras():
+    """The paid per-call extras module (request id header, token headers, usage rows);
+    None on CE and when absent: every use below is then a no-op."""
+    from utils.paid_import import optional_paid
+    return optional_paid("services.llm_call_extras")
+
+
+def _extras_begin(request: Request, endpoint: str, body: dict, request_id) -> dict:
+    """Start the per-request extras context (paid); {} reply headers on CE."""
+    ex = _extras()
+    if ex is None:
+        return {}
+    ex.begin(request, endpoint, body, request_id)
+    return ex.request_id_header()
 
 
 def _llm_caller(principal: Union[Dict[str, Any], models.User], db: Session) -> Tuple[int, Optional[int]]:
@@ -321,6 +345,7 @@ class ModelListOut(BaseModel):
 
 @router.get("/models", response_model=ModelListOut)
 def list_models(
+    include: Optional[str] = Query(None, description="comma list; `state` adds model state (paid layer)"),
     db: Session = Depends(get_db),
     principal = Depends(node_or_service_principal),
 ):
@@ -331,8 +356,10 @@ def list_models(
     auth; the tenant is taken from the verified token, never the request."""
     from services import tenant_llm_api
     tenant_id, _user_id = _llm_caller(principal, db)
-    return {"object": "list",
-            "data": tenant_llm_api.list_models(db, tenant_id)}
+    data = tenant_llm_api.list_models(db, tenant_id)
+    if include and "state" in [x.strip() for x in include.split(",")]:
+        data = _include_state(db, tenant_id, data)
+    return {"object": "list", "data": data}
 
 
 @router.post("/chat/completions", response_model=ChatCompletionOut)
@@ -364,6 +391,7 @@ def chat_completions(
     body = _apply_hints(db, tenant_id, request, body, "chat",
                         _request_id, _api_key_id)
     body = _alias_body(db, tenant_id, body)
+    _rid_hdr = _extras_begin(request, "chat", body, _request_id)
 
     if payload.stream:
         gen = tenant_llm_api.chat_completion_stream(
@@ -419,7 +447,8 @@ def create_embeddings(
     body = _apply_hints(db, tenant_id, request, body, "embeddings", _rid, _kid)
     body = _alias_body(db, tenant_id, body)
     response.headers.update(_extra_reply_headers(db, tenant_id, body.get("model")))
-    return tenant_llm_api.embeddings(
+    response.headers.update(_extras_begin(request, "embeddings", body, _rid))
+    result = tenant_llm_api.embeddings(
         db,
         tenant_id=tenant_id,
         user_id=user_id,
@@ -427,6 +456,12 @@ def create_embeddings(
         tenant=tenant,
         body=body,
     )
+    _ex = _extras()
+    if _ex is not None and isinstance(result, dict):
+        response.headers.update(_ex.reply_headers(result.get("usage")))
+    return result
+
+
 
 
 @router.post("/rerank", response_model=RerankOut,

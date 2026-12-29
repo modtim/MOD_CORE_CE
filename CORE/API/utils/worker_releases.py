@@ -35,6 +35,7 @@ import json
 import logging
 import os
 import re
+import socket
 import time
 from typing import Any, Dict, Optional
 
@@ -45,10 +46,35 @@ WORKER_RELEASES_BUCKET = "worker-releases"
 
 _CACHE: Dict[str, Any] = {"manifest": None, "fetched_at": 0.0, "error": None}
 _CACHE_TTL_SECONDS = 60.0
+# A missing / unreachable manifest is cached too (shorter), so the heartbeat
+# path does not re-hit a dead object store on every worker beat.
+_NEGATIVE_CACHE_TTL_SECONDS = 30.0
+# Reachability probe budget: the S3 client's own retry/backoff on a DNS or
+# connect failure can take far longer than a worker's 10 s heartbeat timeout.
+_PROBE_TIMEOUT_SECONDS = 1.5
+
+
+def _store_reachable() -> bool:
+    """Fast TCP probe of the internal object-store endpoint (VERSITYGW_INTERNAL_URL,
+    default http://versitygw:7070). Deliberately independent of get_storage_config(), which
+    raises when no presigned endpoint is configured (that made the probe a no-op)."""
+    from urllib.parse import urlparse
+    endpoint = os.environ.get("VERSITYGW_INTERNAL_URL") or "http://versitygw:7070"
+    u = urlparse(endpoint if "://" in endpoint else "http://" + endpoint)
+    host = u.hostname or "versitygw"
+    port = u.port or (443 if u.scheme == "https" else 80)
+    try:
+        socket.create_connection((host, int(port)), timeout=_PROBE_TIMEOUT_SECONDS).close()
+        return True
+    except OSError as e:
+        logger.debug("worker-releases: object store %s unreachable (%s); skipping lookup", endpoint, e)
+        return False
 
 
 def _fetch_manifest_from_minio() -> Optional[Dict[str, Any]]:
     """Read and parse worker-releases/latest.json from MinIO. None on any error."""
+    if not _store_reachable():
+        return None
     try:
         from utils.storage import get_service_client
         client = get_service_client()
@@ -79,12 +105,10 @@ def get_manifest(force_refresh: bool = False) -> Optional[Dict[str, Any]]:
     expired. Returns None if no manifest exists or MinIO is unreachable.
     """
     now = time.time()
-    if (
-        not force_refresh
-        and _CACHE["manifest"] is not None
-        and (now - _CACHE["fetched_at"]) < _CACHE_TTL_SECONDS
-    ):
-        return _CACHE["manifest"]
+    if not force_refresh:
+        ttl = _CACHE_TTL_SECONDS if _CACHE["manifest"] is not None else _NEGATIVE_CACHE_TTL_SECONDS
+        if _CACHE["fetched_at"] and (now - _CACHE["fetched_at"]) < ttl:
+            return _CACHE["manifest"]
     manifest = _fetch_manifest_from_minio()
     _CACHE["manifest"] = manifest
     _CACHE["fetched_at"] = now
@@ -128,6 +152,44 @@ def get_latest_version() -> Optional[str]:
     return env if is_valid_version(env) else None
 
 
+_SEMVER_PARTS_RE = re.compile(
+    r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.\-]+))?(?:\+[0-9A-Za-z.\-]+)?$")
+
+
+def _semver_key(value: Optional[str]):
+    """Sortable key for a vX.Y.Z[-pre][+build] string, or None when it is not semver.
+
+    A release sorts AFTER its own prerelease (v1.1.2 > v1.1.2-rc1); prerelease
+    identifiers compare numerically when both are numbers, else as text.
+    """
+    if not isinstance(value, str):
+        return None
+    m = _SEMVER_PARTS_RE.match(value.strip())
+    if not m:
+        return None
+    major, minor, patch = (int(m.group(i)) for i in (1, 2, 3))
+    pre = m.group(4)
+    if pre is None:
+        return (major, minor, patch, 1, ())
+    ids = tuple((0, int(x), "") if x.isdigit() else (1, 0, x) for x in pre.split("."))
+    return (major, minor, patch, 0, ids)
+
+
+def version_is_newer(latest: Optional[str], current: Optional[str]) -> bool:
+    """True only when ``latest`` is strictly NEWER than ``current``.
+
+    A worker AHEAD of the published manifest (a freshly installed v1.1.4 while the
+    manifest still says v1.1.1) must never be offered the older release: that was a
+    downgrade through the Update button and the heartbeat's drain-then-self-update
+    flow. Versions that are not semver (a git-describe string) cannot be ordered,
+    so they keep the legacy "differs" behaviour.
+    """
+    lk, ck = _semver_key(latest), _semver_key(current)
+    if lk is None or ck is None:
+        return bool(latest) and bool(current) and str(latest).strip() != str(current).strip()
+    return lk > ck
+
+
 def is_update_available(worker_version: Optional[str]) -> bool:
     """
     True only when we have an authoritative latest version AND it differs
@@ -136,7 +198,7 @@ def is_update_available(worker_version: Optional[str]) -> bool:
     latest = get_latest_version()
     if not latest or not worker_version:
         return False
-    return worker_version != latest
+    return version_is_newer(latest, worker_version)
 
 
 def get_latest_release_info() -> Dict[str, Any]:

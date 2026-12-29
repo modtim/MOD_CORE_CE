@@ -578,6 +578,26 @@ func (e *Executor) handleHostExecTask(ctx context.Context, task *transport.Task,
 		}
 	})
 
+	// A runner error (for example run_as naming a user the host does not have)
+	// used to reach only the worker log: the job ended with exit -1 and an EMPTY
+	// output, so the caller could not tell why. Put a plain message on stderr so
+	// the job's own output (output.bin, the live tail) says what went wrong.
+	if runErr != nil && !sink.blocked {
+		msg := []byte(hostExecRunFailureMessage(runErr))
+		if err := sink.emit("stderr", hostExecScrub(msg)); err != nil && emitErr == nil {
+			emitErr = err
+		}
+		for _, line := range strings.Split(strings.TrimRight(string(msg), "\n"), "\n") {
+			if line == "" {
+				continue
+			}
+			if len(tail) >= hostExecLogTailLines {
+				tail = tail[1:]
+			}
+			tail = append(tail, line)
+		}
+	}
+
 	// The closing frame carries the exit code even when the run itself failed
 	// (a runner error still means "this job ended"): the API's job status must
 	// not stay RUNNING on a dead task.
@@ -620,4 +640,17 @@ func (e *Executor) handleHostExecTask(ctx context.Context, task *transport.Task,
 		LogTail:  strings.Join(tail, "\n"),
 		Duration: time.Since(started),
 	}, nil
+}
+
+
+// hostExecRunFailureMessage is the plain stderr text for a run that never
+// started (the runner returned an error before or instead of an exit code).
+func hostExecRunFailureMessage(err error) string {
+	m := "host-exec could not run the command: " + err.Error() + "\n"
+	if strings.Contains(err.Error(), "resolving RunAs") {
+		m += "hint: run_as must be an existing user on the worker host (for example your own " +
+			"login user); the default \"service\" user does not exist on most hosts. " +
+			"Set run_as explicitly.\n"
+	}
+	return m
 }

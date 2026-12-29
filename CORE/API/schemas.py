@@ -3139,8 +3139,15 @@ class ExternalNodeCreated(BaseModel):
 
 
 class ExternalNodeBuildAccepted(BaseModel):
-    """202 response for source='dockerfile' (build enqueued; poll build status)."""
-    task_id: int
+    """202 response for source='dockerfile' (build enqueued; poll build status).
+
+    Paid: ``task_id`` (poll /builds/{task_id}). Community: the build runs as a
+    build-task workflow run, so ``task_id`` is null and ``workflow_run_id`` /
+    ``build_spec_id`` are set (poll /builds/runs/{workflow_run_id}).
+    """
+    task_id: Optional[int] = None
+    build_spec_id: Optional[int] = None
+    workflow_run_id: Optional[int] = None
     step: str = "external-node-authoring"
     status: str = "pending"
 

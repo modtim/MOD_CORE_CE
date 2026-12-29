@@ -46,6 +46,17 @@ from services import stack_git_policy as _git_policy
 from services import stack_git_pktline as _git_pktline
 from services import stack_git_quarantine as _git_quarantine
 
+# 12-21.REPO-ACCESS-GRANTS (design §4): the grants brain is PAID-ONLY
+# (open-core manifest deny, registry git-repo-grants) while THIS module ships
+# in CE. The import rides a PAID-ONLY block (the paid-symbol gate keeps the
+# module name out of CE text) behind a try/except ImportError so the
+# source-tree lazy-import scanner sees a guarded import: CE strips this whole
+# block and _grants stays None, so every checkpoint below short-circuits to
+# today's behaviour (the mode ladder can never tighten CE, and CE never
+# grants: fail-safe in both directions). In a PAID build the module is always
+# present, so the import binds it and enforcement runs unchanged.
+_grants = None  # CE sentinel: the grants brain is paid-only, absent on CE
+
 logger = logging.getLogger(__name__)
 
 GIT_TOKEN_MAX_INFO_REFS_USES = 2  # CONTRACT constant, not a setting
@@ -204,6 +215,99 @@ _GIT_BUCKET: dict = {}
 _GIT_BOOT_TOKEN = f"{os.getpid()}-{int(time.time())}"
 
 
+# ---------------------------------------------------------------------------
+# 12-21.REPO-ACCESS-GRANTS (design §2/§4) — the mode ladder + grant check
+# EVERY broker checkpoint shares. ONE brain: decide_token, the proxy routes'
+# policy gates and the merge route all call grant_check below; the resolved
+# EffectiveAccess rides along for the branch (gate_push) and path (gate
+# frame) terms.
+# ---------------------------------------------------------------------------
+def _linked_repo(db, tenant_id: Optional[int], repo_entry):
+    """The LIVE, same-tenant registry row a policy entry is linked to
+    (design §1.3), or None (unlinked entry / CE without the registry / a
+    deleted-or-foreign repo). CE-safe: models.GitRepo is PAID-ONLY, so a
+    missing attribute reads as "no registry, nothing linked"."""
+    rid = getattr(repo_entry, "repo_id", None)
+    repo_model = getattr(models, "GitRepo", None)
+    if rid is None or repo_model is None or tenant_id is None:
+        return None
+    try:
+        return (db.query(repo_model)
+                .filter(repo_model.id == int(rid),
+                        repo_model.tenant_id == int(tenant_id),
+                        repo_model.deleted_at.is_(None)).first())
+    except Exception:  # noqa: BLE001 — a DB failure reads as "not linked"
+        # and the ladder below fails CLOSED (grant_denied) for mode!=off.
+        logger.warning("git broker linked-repo lookup failed (tenant=%s)",
+                       tenant_id)
+        return None
+
+
+def grant_check(db, stack, repo_entry, *, want_write: bool):
+    """The grant ladder for ONE policy entry (design §2 mode ladder, §4.1).
+
+    -> (deny_code, deny_reason, details_extra, eff):
+      * deny_code None  -> proceed. details_extra carries the audit context
+        (repo_id / grant_ids / scope / grant_mode) for the caller's audit
+        row; eff is the resolved EffectiveAccess (None when the ladder did
+        not resolve one — mode off, unlinked-legacy_ok, CE).
+      * deny_code set   -> 403 deny_code with deny_reason; details_extra
+        carries {repo_id?, grant_ids?, scope} for the audited denial.
+
+    Ladder (mode=the platform grants-mode setting, fail-closed off):
+      off        -> no grant check at all (byte-identical legacy behaviour);
+      legacy_ok  -> linked entry: effective read/write required; UNLINKED
+                    alias proceeds, flagged (grant_unlinked) for the audit;
+      enforce    -> linked entry: effective read/write required; UNLINKED
+                    alias -> grant_denied/not_linked.
+    A linked entry whose repo row is gone/foreign/deleted fails CLOSED in
+    every mode!=off (grant_denied/repo_not_live) — the link is stale and
+    the grants cannot resolve (design §1.3 read-path rule)."""
+    if _grants is None:
+        return (None, None, None, None)  # CE: no grants layer, ever
+    m = _grants.mode(db)
+    if m == "off":
+        return (None, None, None, None)
+    rid = getattr(repo_entry, "repo_id", None)
+    if rid is None:
+        if m == "enforce":
+            return ("grant_denied", "not_linked", {"scope": "link"}, None)
+        # legacy_ok: today's behaviour + the visibility flag (design §2).
+        return (None, None, {"grant_mode": m, "grant_unlinked": True}, None)
+    repo_row = _linked_repo(db, stack.tenant_id if stack is not None else None,
+                            repo_entry)
+    if repo_row is None:
+        return ("grant_denied", "repo_not_live",
+                {"repo_id": int(rid), "scope": "link"}, None)
+    eff = _grants.effective_for(db, stack, repo_row,
+                                "write" if want_write else "read")
+    scope = "write" if want_write else "read"
+    have = eff.write if want_write else eff.read
+    if not have:
+        return ("grant_denied", "no_grant",
+                {"repo_id": int(rid), "grant_ids": list(eff.grant_ids),
+                 "scope": scope}, eff)
+    return (None, None,
+            {"repo_id": int(rid), "grant_ids": list(eff.grant_ids),
+             "grant_mode": m, "scope": scope}, eff)
+
+
+def path_scope_for(eff) -> Optional[dict]:
+    """The QUARANTINE FRAME path keys for a push (design §4.3/§6): ONLY
+    constraining sets are sent (a None allow / empty deny stays ABSENT —
+    the gate's default is unconstrained, and an OLD gate 400s unknown keys,
+    so nothing is ever sent unless mode!=off resolved an eff). -> dict with
+    keys path_allow/path_deny, or None when no path terms apply."""
+    if eff is None:
+        return None
+    out: dict = {}
+    if eff.paths_allow is not None:
+        out["path_allow"] = list(eff.paths_allow)
+    if eff.paths_deny:
+        out["path_deny"] = list(eff.paths_deny)
+    return out or None
+
+
 def decide_token(db, stack, alias: str,
                  op: str) -> Tuple[bool, int, str, Optional[str]]:
     """The mint decision (C7 codes): -> (ok, status, code, reason).
@@ -352,13 +456,35 @@ def upstream_url(db, upstream: str, suffix: str):
     return None if base is None else base + suffix
 
 
-def get_bot_credential(db, tenant_id: int, alias: str):
-    """C8: the tenant vault secret ``git_broker_<alias>``, read PER REQUEST.
-    Never cached in a module global, never logged, never returned in a
-    response or an exception text. -> the secret's plaintext, or None when
-    the row is absent / Vault raises VaultError (the route maps BOTH to
-    503 git_broker_not_configured)."""
+def get_bot_credential(db, tenant_id: int, alias: str, *, stack=None):
+    """C8 + 12-21.REPO-ACCESS-GRANTS (§5.5): the broker credential, read PER
+    REQUEST. Never cached in a module global, never logged, never returned in
+    a response or an exception text.
+
+    Resolution order: (1) when `stack` is given and the stack's policy entry
+    for `alias` is LINKED to a live registry row, the repo's kind='git' DOOR
+    secret is decrypted (tenant-scoped) — door token rotation (Edit repo)
+    immediately feeds brokered access; the bridge creates NO git_broker_*
+    secret at all. A linked entry whose secret read fails or whose secret row
+    is gone fails CLOSED (None -> 503): it never silently falls back to a
+    legacy secret. (2) no link (or no stack context) -> the legacy tenant
+    vault secret ``git_broker_<alias>``, unchanged. Vault errors in either
+    branch fail closed (None -> the route maps to 503
+    git_broker_not_configured)."""
     from crud import secret_cud
+    if stack is not None:
+        entry = _git_policy.repo_policy(stack, alias)
+        repo_row = (_linked_repo(db, tenant_id, entry)
+                    if entry is not None else None)
+        if repo_row is not None:
+            try:
+                return secret_cud.get_decrypted_secret(
+                    db, repo_row.secret_id, tenant_id)
+            except Exception:  # noqa: BLE001 — VaultError = not configured
+                logger.warning(
+                    "git broker linked-repo secret read failed "
+                    "(tenant=%s repo_id=%s)", tenant_id, repo_row.id)
+                return None
     name = f"git_broker_{alias}"
     try:
         return secret_cud.get_decrypted_secret_by_name(db, name, tenant_id)
@@ -567,7 +693,7 @@ def _git_setting_max_push_bytes(db) -> int:
     return cap
 
 
-def gate_push(repo, parsed, setting_max: int, content_length):
+def gate_push(repo, parsed, setting_max: int, content_length, *, eff=None):
     """The push decision (WORK item 2): -> (ok, code, reason, refs_for_audit).
 
     Per command IN ORDER: a delete (new is a zero oid) is denied
@@ -578,7 +704,13 @@ def gate_push(repo, parsed, setting_max: int, content_length):
     non_branch_ref). ONE bad command denies the WHOLE push. A declared
     Content-Length above the effective cap -> (False, 413, push_too_large)
     BEFORE the body is read. refs_for_audit always carries
-    {ref, old_short, new_short} for every command, even on a denial."""
+    {ref, old_short, new_short} for every command, even on a denial.
+
+    12-21.REPO-ACCESS-GRANTS (§3.3/§4.3): ``eff`` (the ladder-resolved
+    EffectiveAccess, None when grants do not apply) adds the GRANT branch
+    terms per command — the same matcher family (reasons join the
+    branch_not_allowed/branch_denied vocabulary; the route's audit row
+    carries the grant context)."""
     cap = setting_max
     if repo.max_push_bytes:
         cap = min(cap, int(repo.max_push_bytes))
@@ -594,6 +726,10 @@ def gate_push(repo, parsed, setting_max: int, content_length):
         ok, reason = _git_policy.ref_allowed(repo, c.ref)
         if not ok:
             return (False, "ref_denied", reason, refs)
+        if eff is not None:
+            g_ok, g_reason = _grants.ref_allowed(eff, c.ref)
+            if not g_ok:
+                return (False, "ref_denied", g_reason, refs)
     return (True, "", None, refs)
 
 
@@ -689,7 +825,8 @@ _REPO_LOCK_WAIT_SECONDS = 30.0
 
 
 def _advertised_upstream_tips(db, upstream: str, timeout: float, *,
-                              tenant_id: int, alias: str) -> dict[str, str]:
+                              tenant_id: int, alias: str,
+                              stack=None) -> dict[str, str]:
     """M-2: re-read the upstream's current ref advertisement (the ls-refs the
     prime helper already performs), using the bot credential ONLY on that
     upstream hop. No key/credential is ever logged or returned in an error.
@@ -697,7 +834,7 @@ def _advertised_upstream_tips(db, upstream: str, timeout: float, *,
     per-repo lock, so a first push that landed within the 5 s window cannot
     be counted as new by a second push."""
     import base64
-    secret = get_bot_credential(db, tenant_id, alias)
+    secret = get_bot_credential(db, tenant_id, alias, stack=stack)
     if secret is None:
         raise _git_quarantine.QuarantineError("upstream_fetch_failed")
     auth = "Basic " + base64.b64encode(
@@ -771,10 +908,16 @@ async def quarantine_gate(db, stack, repo_policy, parsed, prefix: bytes,
                           max_repo_bytes: int, upstream: str,
                           secret: str | None = None, creds_source=None,
                           tenant_id: int, stack_id: int, alias: str,
-                          op: str, jti: str | None = None):
+                          op: str, jti: str | None = None,
+                          path_scope: Optional[dict] = None):
     """The enforced path (called ONLY after gate_push passed and
     quarantine_mode == enforce). -> (verdict, pack_bytes) or raises
-    QuarantineError. Fail closed: never forwards a byte on error."""
+    QuarantineError. Fail closed: never forwards a byte on error.
+
+    12-21.REPO-ACCESS-GRANTS (§4.3/§6): ``path_scope`` (built by
+    path_scope_for from the ladder-resolved eff) carries the gate frame's
+    OPTIONAL path_allow/path_deny keys — None keeps the frame byte-identical
+    to today (mode off / unlinked / CE; an OLD gate 400s unknown keys)."""
     from starlette.concurrency import run_in_threadpool
     q = _git_quarantine
     if not q.needs_check(parsed.commands):
@@ -805,7 +948,7 @@ async def quarantine_gate(db, stack, repo_policy, parsed, prefix: bytes,
             if cached_tips is not None:
                 current_tips = await run_in_threadpool(
                     _advertised_upstream_tips, db, upstream, gate_timeout,
-                    tenant_id=tenant_id, alias=alias)
+                    tenant_id=tenant_id, alias=alias, stack=stack)
                 if current_tips != cached_tips:
                     fresh = None
             if fresh is None or now - fresh >= 5.0:
@@ -815,7 +958,7 @@ async def quarantine_gate(db, stack, repo_policy, parsed, prefix: bytes,
                 # spends no vault read).
                 import base64
                 bot_secret = secret if secret is not None else get_bot_credential(
-                    db, tenant_id, alias)
+                    db, tenant_id, alias, stack=stack)
                 if bot_secret is None:
                     raise q.QuarantineError("upstream_fetch_failed")
                 auth = "Basic " + base64.b64encode(
@@ -841,13 +984,15 @@ async def quarantine_gate(db, stack, repo_policy, parsed, prefix: bytes,
                     _PRIMED_TIPS[key] = dict(current_tips or
                                             _advertised_upstream_tips(
                                                 db, upstream, gate_timeout,
-                                                tenant_id=tenant_id, alias=alias))
+                                                tenant_id=tenant_id, alias=alias,
+                                                stack=stack))
                 finally:
                     http.close()
             facts = await run_in_threadpool(
                 client.check, key, parsed.commands, held,
                 max_pack_bytes=setting_max, max_commits=int(max_commits),
-                timeout_seconds=int(quarantine_timeout))
+                timeout_seconds=int(quarantine_timeout),
+                path_scope=path_scope)
             verdict = q.evaluate_verdict(
                 facts, repo_policy, max_commits=int(max_commits),
                 commands=parsed.commands)

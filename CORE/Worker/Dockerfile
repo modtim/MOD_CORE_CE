@@ -226,7 +226,7 @@ RUN chmod +x /usr/local/bin/mod-worker-entrypoint
 RUN groupadd -g 10001 app && \
     useradd -u 10001 -g app -s /bin/sh -d /var/lib/mod-worker app && \
     mkdir -p /var/lib/mod-worker/bin /var/lib/mod-worker/outbox /var/lib/mod-worker/host-exec /var/lib/mod-worker/stacks && \
-    chown 10001:10001 /var/lib/mod-worker/bin /var/lib/mod-worker/outbox /var/lib/mod-worker/host-exec /var/lib/mod-worker/stacks
+    chown 10001:10001 /var/lib/mod-worker /var/lib/mod-worker/bin /var/lib/mod-worker/outbox /var/lib/mod-worker/host-exec /var/lib/mod-worker/stacks
 
 USER 10001:10001
 

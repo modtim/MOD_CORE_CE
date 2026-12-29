@@ -132,7 +132,7 @@ function renderSecrets(secretsList) {
 
     secretsTableBody.innerHTML = ''; // Clear existing rows
     if (secretsList.length === 0) {
-        secretsTableBody.innerHTML = `<tr><td colspan="4" class="text-center text-gray-500 py-4">No secrets have been created yet.</td></tr>`;
+        secretsTableBody.innerHTML = `<tr><td colspan="4" class="text-center text-gray-500 py-4">No secrets have been created yet. If you expect to see some, ask an admin to share them with you.</td></tr>`;
         return;
     }
 

@@ -280,7 +280,13 @@ def update_platform_setting(key: str,
     key -> 404. GY.C1: weakening a setting an active compliance profile
     requires -> 409 with {setting, profile, required} + audit. Commits on
     success."""
-    _spec_for(key)
+    _spec = _spec_for(key)
+    if payload.tenant_id is not None and getattr(_spec, "platform_only", False):
+        # 12-07.DIAL-F2: platform-only settings take no tenant row (the readers ignore it).
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"{key} is a platform-only setting; it cannot be set for a tenant.",
+        )
     if payload.tenant_id is not None and key.startswith(_TENANT_SCOPED_KMS_DENYLIST_PREFIX):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
@@ -398,7 +404,12 @@ def delete_platform_setting(key: str,
     key already resolves from env/default). GY.C1: reverting a locked
     setting to a weaker env/default -> 409 + audit (same shape as the
     PATCH path)."""
-    _spec_for(key)
+    _spec = _spec_for(key)
+    if tenant_id is not None and getattr(_spec, "platform_only", False):
+        raise HTTPException(
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail=f"{key} is a platform-only setting; there is no tenant row to revert.",
+        )
     if tenant_id is not None and key in _TENANT_SCOPED_REGISTRY_DENYLIST_KEYS:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,

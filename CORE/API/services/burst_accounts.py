@@ -418,6 +418,27 @@ def probe_account(db: Session, account: models.TenantBurstAccount,
 _SESSION_NOTE_RE = re.compile(r"\(session (\d+)")
 
 
+def _burst_fee_ledger_model():
+    """The paid-only `CreditLedgerEntry` model, or None on CE.
+
+    The CE extract scrubs `CreditLedgerEntry` out of models.py
+    (open-core/manifest.yaml, BILL-1: the credit ORM classes are
+    paid surfaces), while this own-cloud burst module ships in CE
+    (owner Q34/Q35). CE charges no burst management fee and holds no
+    credit balance (owner Q36), so when the model is absent the fee
+    readers below answer empty/zero instead of raising AttributeError
+    (`models.CreditLedgerEntry`) -> HTTP 500. Paid editions keep the
+    model, so their fee queries are unchanged.
+    """
+    ledger = getattr(models, "CreditLedgerEntry", None)
+    if ledger is None:
+        return None
+    entry_type = getattr(models, "LedgerEntryType", None)
+    if entry_type is None or not hasattr(entry_type, "BURST_MANAGEMENT_FEE"):
+        return None
+    return ledger
+
+
 def _session_fee_sums(db: Session, *, tenant_id: int,
                       session_ids: list[int]) -> dict[int, int]:
     """ONE query: {session_id: total fee credits} for the tenant's
@@ -429,16 +450,20 @@ def _session_fee_sums(db: Session, *, tenant_id: int,
     debits gets 0; exactly one query regardless of session count — no N+1."""
     if not session_ids:
         return {}
+    ledger_model = _burst_fee_ledger_model()
+    if ledger_model is None:
+        # CE: no credit-ledger model (paid-only) and no fees are charged.
+        return {sid: 0 for sid in session_ids}
     rows = (
         db.query(
-            models.CreditLedgerEntry.notes,
-            func.abs(models.CreditLedgerEntry.amount_in_credits),
+            ledger_model.notes,
+            func.abs(ledger_model.amount_in_credits),
         )
         .filter(
-            models.CreditLedgerEntry.tenant_id == tenant_id,
-            models.CreditLedgerEntry.entry_type
+            ledger_model.tenant_id == tenant_id,
+            ledger_model.entry_type
             == models.LedgerEntryType.BURST_MANAGEMENT_FEE,
-            models.CreditLedgerEntry.notes.isnot(None),
+            ledger_model.notes.isnot(None),
         )
         .all()
     )
@@ -511,15 +536,19 @@ def list_fee_ledger(db: Session, *, tenant_id: int,
     (see `_SESSION_NOTE_RE`); `amount_credits` is the positive charge
     (debits are stored negative)."""
     limit = max(1, min(int(limit), 1000))
+    ledger_model = _burst_fee_ledger_model()
+    if ledger_model is None:
+        # CE: no credit-ledger model (paid-only) and no fees are charged.
+        return []
     rows = (
-        db.query(models.CreditLedgerEntry)
+        db.query(ledger_model)
         .filter(
-            models.CreditLedgerEntry.tenant_id == tenant_id,
-            models.CreditLedgerEntry.entry_type
+            ledger_model.tenant_id == tenant_id,
+            ledger_model.entry_type
             == models.LedgerEntryType.BURST_MANAGEMENT_FEE,
         )
-        .order_by(models.CreditLedgerEntry.created_at.desc(),
-                  models.CreditLedgerEntry.id.desc())
+        .order_by(ledger_model.created_at.desc(),
+                  ledger_model.id.desc())
         .limit(limit)
         .all()
     )
@@ -557,16 +586,21 @@ def summary(db: Session, *, tenant_id: int) -> dict:
         )
         .scalar() or 0
     )
-    fees = (
-        db.query(func.sum(func.abs(models.CreditLedgerEntry.amount_in_credits)))
-        .filter(
-            models.CreditLedgerEntry.tenant_id == tenant_id,
-            models.CreditLedgerEntry.entry_type
-            == models.LedgerEntryType.BURST_MANAGEMENT_FEE,
-            models.CreditLedgerEntry.created_at >= month_start,
+    ledger_model = _burst_fee_ledger_model()
+    if ledger_model is None:
+        # CE: no credit-ledger model (paid-only) and no fees are charged.
+        fees = 0
+    else:
+        fees = (
+            db.query(func.sum(func.abs(ledger_model.amount_in_credits)))
+            .filter(
+                ledger_model.tenant_id == tenant_id,
+                ledger_model.entry_type
+                == models.LedgerEntryType.BURST_MANAGEMENT_FEE,
+                ledger_model.created_at >= month_start,
+            )
+            .scalar() or 0
         )
-        .scalar() or 0
-    )
     return {
         "accounts": int(accounts),
         "active_sessions": int(active_sessions),

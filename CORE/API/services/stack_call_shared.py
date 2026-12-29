@@ -93,7 +93,8 @@ def _normalize_path(path: str, raw: str = "") -> str:
 
 
 def _declared_port(stack: models.PersistentStack, service: str) -> Optional[int]:
-    svc = ((stack.compose_spec or {}).get("services") or {}).get(service)
+    spec = stack.compose_spec or {}
+    svc = (spec.get("services") or {}).get(service)
     if not isinstance(svc, dict):
         return None
     for key in ("ports", "expose"):
@@ -102,6 +103,34 @@ def _declared_port(stack: models.PersistentStack, service: str) -> Optional[int]
             raw = str(raw).split("/")[0].split(":")[-1]
             if raw.isdigit() and 1 <= int(raw) <= 65535:
                 return int(raw)
+    # FIX-XMOD-PORTS-DECLARED-1221 — the top-level `x-mod.ports` block is the
+    # canonical CONTAINER-SIDE declaration for a stack that publishes no host
+    # port: stack_compose_import converts every `ports:` entry into these
+    # records and strips the per-service key (GW.1), and `expose:` cannot be
+    # used instead on a tailnet-egress stack ("port exposing and the container
+    # type network mode"). Without this read such a spec resolved to None
+    # here, which skipped the worker-agent dial (the L3 agent-dial claim is
+    # signed per port: `agent_db=db if (agent_ok and port)`) and 503'd "Stack
+    # service has no routable endpoint" even though the service listens and
+    # the agent reaches it on the stack's own network. Same contract as the
+    # per-service keys above: a numeric container-side port or None; only
+    # `tcp` (or an absent protocol) counts — every dial path from here is
+    # HTTP. Garbage records are skipped, never raised on.
+    xmod = spec.get("x-mod")
+    if isinstance(xmod, dict):
+        for rec in xmod.get("ports") or []:
+            if not isinstance(rec, dict) or rec.get("service") != service:
+                continue
+            proto = str(rec.get("protocol") or "tcp").lower().strip()
+            if proto != "tcp":
+                continue
+            target = rec.get("target")
+            if isinstance(target, bool):
+                continue
+            if isinstance(target, str):
+                target = int(target) if target.isdigit() else 0
+            if isinstance(target, int) and 1 <= target <= 65535:
+                return target
     return None
 
 

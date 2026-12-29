@@ -9,9 +9,15 @@ then pack bytes):
   POST /v1/repos/{key}/prime        -> {"ok","objects","refs"}
   POST /v1/repos/{key}/check        -> {"ok","object_count","pack_bytes",
                                         "commit_count","truncated","commits","tips"}
+     # 12-21.REPO-ACCESS-GRANTS (§6): the check frame may carry the OPTIONAL
+     # grant path keys path_allow/path_deny (validated lists of literal path
+     # prefixes). When present they bind EVERY new commit's changed paths —
+     # each must fall inside path_allow (when non-empty) and outside
+     # path_deny, or the check refuses with path_denied(422). Frames without
+     # the keys behave exactly as before (an OLD API never sends them).
 
 Errors are {"error": code} with codes unauthorized(401) bad_request(400) too_large(413)
-pack_rejected(422) repo_busy(429) timeout(504) scratch_full(507)
+pack_rejected(422) path_denied(422) repo_busy(429) timeout(504) scratch_full(507)
 not_found(404) method_not_allowed(405). No git stderr, no path and no pack
 content ever appears in a response or a log line.
 
@@ -46,6 +52,10 @@ KEY_HEADER = "X-Gate-Key"
 SCRATCH = "/scratch"
 LOCK_WAIT = 30
 MAX_OUTPUT = 1024 * 1024
+# 12-21.REPO-ACCESS-GRANTS (§3.4/§6): the frame path-key caps mirror the
+# grants service exactly (its SCOPE_LIST_MAX / PATH_MAX_LEN).
+PATH_MAX_ENTRIES = 50
+PATH_MAX_LEN = 500
 REQ_SOCKET_TIMEOUT = 300
 GIT_FLAGS = [
     "-c", "core.hooksPath=/dev/null",
@@ -59,7 +69,11 @@ GIT_FLAGS = [
 KEY_RE = re.compile(r"^[0-9]{1,12}-[a-z][a-z0-9_]{0,31}$")
 OID_RE = re.compile(r"^[0-9a-f]{40}([0-9a-f]{24})?$")
 ZERO40 = "0" * 40
-UP_REF_RE = re.compile(r"^refs/mod/upstream/[a-z0-9/_-]{1,190}$")
+# Upstream branch names are whatever the remote has: the manager names agent branches with the Jira key and the request id
+# (uppercase letters, e.g. agent/notes-SCRATCH-1211-R29eac9), and dots are legal too. A lowercase-only pattern made one such
+# branch poison every later prime (400 bad_request -> push refused as quarantine_unavailable). Same alphabet as CHECK_REF_RE;
+# valid_ref() still refuses "..", a leading "-", and control characters.
+UP_REF_RE = re.compile(r"^refs/mod/upstream/[A-Za-z0-9._/-]{1,190}$")
 CHECK_REF_RE = re.compile(r"^refs/[A-Za-z0-9._/-]{1,250}$")
 _LOGGER = logging.getLogger("git-gate")
 
@@ -94,6 +108,57 @@ def valid_ref(ref, pattern=CHECK_REF_RE):
             or any(ord(c) < 32 or ord(c) == 127 for c in ref)):
         return False
     return True
+
+
+# 12-21.REPO-ACCESS-GRANTS (§6): the path-prefix normalization and matcher —
+# the grants service's rules (_normalize_path_prefix /
+# _norm_path_patterns / _path_matches, design §3.4) mirrored ONE-for-ONE: the
+# gate never trusts framing blindly, and a prefix the grants service accepts
+# must normalize identically here (a divergence would refuse a legitimate
+# grant, or worse, accept a hostile one).
+def _norm_path_pattern(raw):
+    """One literal path prefix -> the normalized str, or None (invalid):
+    strip the surrounding '/', refuse empty, backslashes, control characters
+    (ord < 32), '..' and '.'/empty segments, and the 500-char cap. LITERAL —
+    no glob semantics in the matcher, so '*' is just a name."""
+    if "\\" in raw or any(ord(c) < 32 for c in raw):
+        return None
+    p = raw.strip("/")
+    if not p or len(p) > PATH_MAX_LEN:
+        return None
+    segs = p.split("/")
+    if any(s == ".." or s in ("", ".") for s in segs):
+        return None
+    return p
+
+
+def norm_path_list(value):
+    """A frame path key -> the normalized prefix list, or None when the key
+    is INVALID (bad type/entry -> the whole frame is a 400 bad_request like
+    every other frame input). Mirrors the grants service's _norm_path_patterns:
+    strip whitespace, skip empty entries, cap at PATH_MAX_ENTRIES. Absent,
+    null or all-empty -> [] (unconstrained at that layer)."""
+    if value is None:
+        return []
+    if not isinstance(value, list) or len(value) > PATH_MAX_ENTRIES:
+        return None
+    out = []
+    for item in value:
+        if not isinstance(item, str):
+            return None
+        item = item.strip()
+        if not item:
+            continue
+        p = _norm_path_pattern(item)
+        if p is None:
+            return None
+        out.append(p)
+    return out
+
+
+def path_matches(path, prefix):
+    """Literal prefix match (design §3.4): p == pat or p.startswith(pat+'/')."""
+    return path == prefix or path.startswith(prefix + "/")
 
 
 FRAME_HEAD_MAX = 4 + 65536
@@ -318,7 +383,16 @@ class GateService:
                 or max_commits < 1 or max_commits > 100000
                 or timeout_s < 1 or timeout_s > 300
                 or set(frame) - {"commands", "max_pack_bytes", "max_commits",
-                                 "timeout_seconds"}):
+                                 "timeout_seconds", "path_allow",
+                                 "path_deny"}):
+            return None
+        # 12-21.REPO-ACCESS-GRANTS (§6): the OPTIONAL grant path terms. The
+        # gate validates them like every other frame input — a malformed key
+        # is a 400 bad_request, never a silent pass. Absent/null/empty ->
+        # unconstrained (the frame behaves exactly as before).
+        path_allow = norm_path_list(frame.get("path_allow"))
+        path_deny = norm_path_list(frame.get("path_deny"))
+        if path_allow is None or path_deny is None:
             return None
         for cmd in commands:
             if not isinstance(cmd, dict) or set(cmd) != {"old", "new", "ref"}:
@@ -379,6 +453,44 @@ class GateService:
                     truncated = True
                     shas = shas[:max_commits]
                 new_commits.extend(shas)
+            # 12-21.REPO-ACCESS-GRANTS (§6): the grant path terms bind every
+            # NEW commit's changed paths — deny absolute, allow constraining,
+            # literal prefix match (the grants service's matcher, mirrored).
+            # -m walks a merge commit against EACH parent: a plain diff-tree
+            # outputs NOTHING for a merge, so conflict-resolution content
+            # ("evil merge") would slip through; --root sees root commits; -z
+            # keeps paths raw (no C-quoting, no newline ambiguity). ONE call
+            # per commit: diff-tree does not walk a LIST of commits (verified
+            # on git 2.43 — a batch only diffs the last one).
+            if (path_allow or path_deny) and new_commits:
+                walked = set()
+                for sha in new_commits:
+                    if sha in walked:
+                        continue
+                    walked.add(sha)
+                    rc, out, _ = runner.run(
+                        ["diff-tree", "-z", "--no-commit-id", "--name-only",
+                         "-r", "-m", "--root", sha],
+                        cwd=tmp, timeout=timeout_s)
+                    if rc is None:
+                        return "timeout"
+                    if rc != 0:
+                        return "pack_rejected"
+                    if len(out) == MAX_OUTPUT:
+                        # The walk hit the 1 MiB output cap: the path list
+                        # may be INCOMPLETE and a violation could hide beyond
+                        # it -> fail CLOSED (refuse; never pass a push whose
+                        # changed paths cannot be seen in full).
+                        return "pack_rejected"
+                    for bpath in out.split(b"\x00"):
+                        if not bpath:
+                            continue
+                        path = bpath.decode("utf-8", "replace")
+                        if any(path_matches(path, d) for d in path_deny):
+                            return "path_denied"
+                        if path_allow and not any(
+                                path_matches(path, a) for a in path_allow):
+                            return "path_denied"
             commits = []
             if new_commits:
                 stdin = ("\n".join(new_commits) + "\n").encode()
@@ -569,8 +681,8 @@ class Handler(BaseHTTPRequestHandler):
                 return 400, {"error": "bad_request"}, key, op
             if isinstance(res, str):
                 codes = {"too_large": 413, "scratch_full": 507,
-                         "pack_rejected": 422, "bad_request": 400,
-                         "timeout": 504}
+                         "pack_rejected": 422, "path_denied": 422,
+                         "bad_request": 400, "timeout": 504}
                 return codes.get(res, 400), {"error": res}, key, op
             return 200, res, key, op
         finally:

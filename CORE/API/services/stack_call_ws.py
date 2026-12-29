@@ -121,8 +121,9 @@ async def open_stack_ws(
     # The embedded-worker (and any already-routable) case keeps the base
     # `_upstream_base` resolved; the remote branch replaces it with the LAN
     # address it can actually dial.
+    agent = None
     upstream_base = base_url
-    if not _routing.is_embedded_worker(stack):
+    if agent is None and not _routing.is_embedded_worker(stack):
         # BUILD-WS-STACKCALL-W2: a stack on a REMOTE worker. The name
         # resolve_upstream handed back (worker hostname / MagicDNS name) is
         # not dialable from this API, so take the SAME-SITE LAN address the
@@ -268,7 +269,10 @@ async def open_stack_ws(
                     await websocket.close(code=4002, reason="upstream_unreachable")
                     close_code = 4002
                     break
-                continue
+                # 12-09 FIX: no `continue` here. The upstream is connected lazily on the first
+                # client frame; a `continue` right after the connect DROPPED that frame (the
+                # client waited for an echo that never came). The first frame now falls
+                # through to the send below, like every later one.
 
             # Pump: client message -> upstream
             try:
@@ -281,7 +285,13 @@ async def open_stack_ws(
             # Forward upstream response (single frame per client frame)
             try:
                 resp = await asyncio.wait_for(upstream_ws.recv(), timeout=5.0)
-                await websocket.send(resp)
+                # 12-09 FIX: a starlette WebSocket.send() takes an ASGI message dict, not the
+                # frame: `await websocket.send(resp)` raised on every reply, the except below
+                # closed the upstream and the client never got an answer. Send by frame kind.
+                if isinstance(resp, bytes):
+                    await websocket.send_bytes(resp)
+                else:
+                    await websocket.send_text(resp)
                 bytes_out += len(resp) if isinstance(resp, bytes) else len(resp.encode("utf-8", "ignore"))
             except asyncio.TimeoutError:
                 continue  # upstream is slow; don't break the session

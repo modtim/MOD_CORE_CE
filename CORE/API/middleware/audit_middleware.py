@@ -107,6 +107,19 @@ MAX_QUEUE_DEPTH = 10000
 
 # Batch size for DB writes
 BATCH_SIZE = 50
+
+# audit_events.event_name is VARCHAR(255) (12-10.AUDIT-FLUSH-VARCHAR-100): the
+# name is "<METHOD>:<url path>", so an unusually long path must never be able to
+# fail the insert. The full path is always kept untruncated in details["path"].
+EVENT_NAME_MAX = 255
+
+
+def _clip_event_name(name):
+    """Clip an audit event name to the column width (never raises)."""
+    try:
+        return str(name)[:EVENT_NAME_MAX]
+    except Exception:  # noqa: BLE001 - audit must never break a request
+        return ""
 FLUSH_INTERVAL = 5  # seconds
 
 
@@ -172,7 +185,7 @@ class AuditMiddleware(BaseHTTPMiddleware):
             "tenant_id": tenant_id,
             "user_id": user_id,
             "keycloak_user_id": kc_user_id,
-            "event_name": f"{request.method}:{path}",
+            "event_name": _clip_event_name(f"{request.method}:{path}"),
             "timestamp": datetime.now(timezone.utc),
             "details": {
                 "method": request.method,
@@ -250,6 +263,33 @@ class AuditMiddleware(BaseHTTPMiddleware):
             time.sleep(FLUSH_INTERVAL)
             self._flush()
 
+    @staticmethod
+    def _flush_rows_one_by_one(db, AuditEvent, rows):
+        """Fallback after a failed batch commit: one commit per row.
+
+        A row that still fails is skipped and logged by SHAPE only (event name
+        length, HTTP method, error class): no request bodies, no tokens.
+        """
+        saved = 0
+        skipped = 0
+        for row in rows:
+            try:
+                db.add(AuditEvent(**row))
+                db.commit()
+                saved += 1
+            except Exception as e:  # noqa: BLE001
+                skipped += 1
+                name = str(row.get("event_name") or "")
+                logger.warning(
+                    "Audit row skipped: event_name length=%d method=%s error=%s",
+                    len(name), name.split(":", 1)[0][:10], type(e).__name__,
+                )
+                try:
+                    db.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+        logger.info("Audit flush fallback: %d saved, %d skipped", saved, skipped)
+
     def _flush(self):
         """Write queued entries to database."""
         if not self._db_factory:
@@ -283,18 +323,32 @@ class AuditMiddleware(BaseHTTPMiddleware):
                         kc_to_user = {k: u for u, k in rows}
                     except Exception as e:
                         logger.warning("Audit flush user-lookup failed: %s", e)
+                rows = []
                 for entry in batch:
                     user_id = entry["user_id"]
                     if user_id is None:
                         user_id = kc_to_user.get(entry.get("keycloak_user_id"))
-                    db.add(AuditEvent(
+                    rows.append(dict(
                         tenant_id=entry["tenant_id"],
                         user_id=user_id,
-                        event_name=entry["event_name"],
+                        event_name=_clip_event_name(entry["event_name"]),
                         timestamp=entry["timestamp"],
                         details=entry["details"],
                     ))
-                db.commit()
+                for row in rows:
+                    db.add(AuditEvent(**row))
+                try:
+                    db.commit()
+                except Exception as e:
+                    # One bad row must never cost the whole batch: roll back,
+                    # then write the rows one at a time and skip only the
+                    # offending one(s). Log shape only (never bodies/tokens).
+                    logger.warning(
+                        "Audit flush failed for a batch of %d (%s); retrying rows one by one",
+                        len(rows), type(e).__name__,
+                    )
+                    db.rollback()
+                    self._flush_rows_one_by_one(db, AuditEvent, rows)
             except Exception as e:
                 logger.warning("Audit flush failed: %s", e)
                 db.rollback()

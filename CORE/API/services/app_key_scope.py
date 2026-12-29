@@ -752,6 +752,130 @@ def run_started_by_key(db, api_key, run_id: int) -> bool:
     return run.workflow_id is not None and int(run.workflow_id) in allowed
 
 
+# =============================================================================
+# 12-09 (RTL.7c, 1.1.5) - a plain USER API key on the run panels + output reads.
+#
+# The Scarecrow manager starts its referee run with a plain user key
+# (api_keys.app_id NULL) - the run-start twin takes any key - but the five
+# run-panel twins and the two output twins were App-key-only, so every poll
+# answered 401. REVIEW-APPKEY-RUN-ENDPOINTS-1130 (R-2) kept that 401 on purpose:
+# falling through to the bearer handler would have let a read-only or
+# capability-scoped user key reach the cancel mutation (the handler only checks
+# `view`). The helpers below widen the surface WITHOUT that hole:
+#
+#   * view: only runs THIS key started, or runs THIS key's USER started (the user
+#     may read their own run with a session anyway: resource_permissions.is_own_run);
+#     a run anyone else started, or in another tenant, answers the route's own 404;
+#   * cancel: only a run THIS key started (marker == key id, or the legacy NULL
+#     marker with the same user), never for a read-only key and never for a key
+#     whose capability_scope lacks WORKFLOW:execute;
+#   * the key's own capability_scope / read-only limits are honoured (the same
+#     resource_permissions._api_key_scope_allows rule authorize() applies);
+#   * the platform setting workflow_runs.user_key_run_access (default ON) switches
+#     the whole thing off again: today's 401 comes back (rollback without a deploy).
+# App keys are untouched: every helper above this block still serves them.
+# =============================================================================
+def user_key_run_access_enabled(db) -> bool:
+    """The rollback switch. Fails CLOSED: any error reading it means 'off'."""
+    try:
+        from services import platform_settings as _psr
+        return bool(_psr.get_setting("workflow_runs.user_key_run_access", db))
+    except Exception:  # noqa: BLE001 - a settings failure must never widen access
+        return False
+
+
+def user_key_row_of_request(db, request) -> Optional["models.ApiKey"]:
+    """The plain USER ApiKey row (app_id NULL) that authorised this request, else None.
+
+    Same two sources as :func:`app_key_row_of_request` (the auth contextvar, then the
+    `request.state._api_key_policy_enforced_id` marker both auth funnels write for every
+    key), but it answers the OTHER question: "is this a plain user key?". An App key
+    returns None here (it has its own surface), and so does a Bearer-only request.
+    """
+    import models
+    from utils.request_principal import get_api_key
+    row = get_api_key()
+    if row is None:
+        state = getattr(request, "state", None)
+        key_id = getattr(state, "_api_key_policy_enforced_id", None)
+        if key_id is None:
+            return None
+        row = (db.query(models.ApiKey)
+               .filter(models.ApiKey.id == int(key_id),
+                       models.ApiKey.deleted_at.is_(None)).first())
+    if row is None or getattr(row, "app_id", None) is not None:
+        return None
+    return row
+
+
+def user_key_scope_allows(api_key, resource_type_name: str, capability: str) -> bool:
+    """The key's own read-only / capability_scope limits (resource_permissions rule)."""
+    import models
+    from resource_permissions import _api_key_scope_allows
+    return _api_key_scope_allows(
+        api_key, getattr(models.ResourceType, resource_type_name), capability)
+
+
+def user_key_started_run(db, api_key, run_id: int) -> bool:
+    """True when THIS plain user key started `run_id` (strict marker; legacy NULL marker
+    falls back to the key's user, tenant-bounded). Missing/deleted run -> False."""
+    import models
+    run = (db.query(models.WorkflowRun)
+           .filter(models.WorkflowRun.id == int(run_id),
+                   models.WorkflowRun.deleted_at.is_(None)).first())
+    if run is None:
+        return False
+    marker = getattr(run, "initiated_by_api_key_id", None)
+    if marker is not None:
+        return int(marker) == int(api_key.id)
+    key_user_id = getattr(api_key, "user_id", None)
+    return (key_user_id is not None and run.triggered_by_user_id is not None
+            and int(run.triggered_by_user_id) == int(key_user_id)
+            and _same_tenant(db, api_key, run))
+
+
+def _same_tenant(db, api_key, run) -> bool:
+    import models
+    user = db.query(models.User).filter(models.User.id == api_key.user_id).first()
+    return user is not None and run.tenant_id is not None \
+        and int(user.tenant_id) == int(run.tenant_id)
+
+
+def user_key_may_read_run(db, api_key, run_id: int) -> bool:
+    """View verdict for a plain user key: the key started the run, or the key's USER did
+    (same tenant). Anything else - another user's run, another tenant's - is False."""
+    import models
+    run = (db.query(models.WorkflowRun)
+           .filter(models.WorkflowRun.id == int(run_id),
+                   models.WorkflowRun.deleted_at.is_(None)).first())
+    if run is None:
+        return False
+    if user_key_started_run(db, api_key, run_id):
+        return True
+    key_user_id = getattr(api_key, "user_id", None)
+    return (key_user_id is not None and run.triggered_by_user_id is not None
+            and int(run.triggered_by_user_id) == int(key_user_id)
+            and _same_tenant(db, api_key, run))
+
+
+def user_key_output_owned(db, api_key, tenant_id: int, content_hash: str) -> bool:
+    """True when `content_hash` is an output of a run this plain user key (or its user) may read."""
+    from crud.files import get_output_run_ids_for_key
+    run_ids = get_output_run_ids_for_key(db, tenant_id, content_hash)
+    return any(user_key_may_read_run(db, api_key, rid) for rid in run_ids)
+
+
+def user_key_cog_owned(db, api_key, tenant_id: int, cog_id: int) -> bool:
+    """True when the Cog's bytes belong to a run this plain user key (or its user) may read."""
+    from crud.workflows_domains_workflows import get_file_by_cog_id
+    from crud.files import get_run_ids_for_file
+    file_record = get_file_by_cog_id(db, cog_id, tenant_id)
+    if file_record is None:
+        return False
+    return any(user_key_may_read_run(db, api_key, rid)
+               for rid in get_run_ids_for_file(db, file_record.id))
+
+
 def audit_app_key_denial(db, request, api_key, reason: str,
                          template: Optional[str] = None,
                          tenant_id: Optional[int] = None,

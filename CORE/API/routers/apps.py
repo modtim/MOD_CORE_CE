@@ -1040,6 +1040,139 @@ def list_apps(
 # GX.S1 — forward-auth verify (Caddy `forward_auth` target) + config
 # ---------------------------------------------------------------------------
 
+# --- Standalone themed pages (served from an app host) ---------------------
+# The forward-auth / login / callback legs below answer a browser directly
+# from the app's own hostname, where dashboard-relative assets (./branding,
+# ./js, /assets/...) do not exist. So these pages are fully self-contained:
+# inline <style> only, an inline SVG dotted-O mark only, system font stack
+# (Manrope first, but never fetched), and no http(s) URLs at all. Colours
+# mirror the MOD brand tokens (Dashboard/tailwind.css + embed/run.html):
+# light --primary #0333D0, --accent #05A1FF, surfaces #f6f9fc/#ffffff;
+# dark (prefers-color-scheme) --primary hsl(231 86% 66%),
+# --accent hsl(204 100% 65%), surfaces hsl(222 47% 11%)/hsl(217 33% 16%).
+# Only the two HTMLResponse sites in this flow use this helper. The other
+# auth legs are deliberately NOT pages: _verify_unauthorized answers HTML
+# requests with a 302 to /_mod/auth/login and everyone else with 401 JSON,
+# and login/callback/logout 404/401/502/503 raise HTTPException, which
+# main.py renders as JSON — changing those would break the loop semantics
+# and the machine-readable contract, so their status codes and bodies stay.
+
+_MOD_DOTTED_O_SVG = (
+    '<svg class="mark" viewBox="0 0 100 100" width="48" height="48" '
+    'aria-hidden="true" focusable="false">'
+    '<rect width="100" height="100" rx="22" fill="#0333D0"/>'
+    '<g fill="#FFFFFF">'
+    '<circle cx="50" cy="14" r="5.5"/><circle cx="68" cy="19" r="5.5"/>'
+    '<circle cx="81" cy="32" r="5.5"/><circle cx="86" cy="50" r="5.5"/>'
+    '<circle cx="81" cy="68" r="5.5"/><circle cx="68" cy="81" r="5.5"/>'
+    '<circle cx="50" cy="86" r="5.5"/><circle cx="32" cy="81" r="5.5"/>'
+    '<circle cx="19" cy="68" r="5.5"/><circle cx="14" cy="50" r="5.5"/>'
+    '<circle cx="19" cy="32" r="5.5"/><circle cx="32" cy="19" r="5.5"/>'
+    '</g></svg>'
+)
+
+_MOD_PAGE_CSS = """
+  :root {
+    --primary: #0333D0; --accent: #05A1FF; --on-primary: #ffffff;
+    --bg: #f6f9fc; --card: #ffffff; --line: #e2e8f0;
+    --muted: #475569; --fg: #0f172a;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --primary: hsl(231 86% 66%); --accent: hsl(204 100% 65%);
+      --on-primary: #0b1220;
+      --bg: hsl(222 47% 11%); --card: hsl(217 33% 16%);
+      --line: hsl(217 33% 24%); --muted: hsl(215 20% 65%);
+      --fg: hsl(210 40% 98%);
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100dvh; display: flex; align-items: center;
+    justify-content: center; padding: 24px 16px;
+    font-family: 'Manrope', ui-sans-serif, system-ui, -apple-system,
+      'Segoe UI', Roboto, Helvetica, Arial, sans-serif;
+    background: var(--bg); color: var(--fg); line-height: 1.55;
+  }
+  .card {
+    width: 100%; max-width: 480px; background: var(--card);
+    border: 1px solid var(--line); border-top: 4px solid var(--accent);
+    border-radius: 16px; padding: clamp(24px, 6vw, 40px);
+    text-align: center; box-shadow: 0 12px 30px rgba(15, 23, 42, 0.12);
+  }
+  .brand {
+    display: flex; align-items: center; justify-content: center; gap: 10px;
+    margin: 0 0 20px; font-size: 22px; font-weight: 800; letter-spacing: .04em;
+  }
+  .brand .mark { display: block; }
+  h1 { font-size: clamp(22px, 5vw, 28px); line-height: 1.25; margin: 0 0 12px; }
+  p { margin: 0 0 12px; font-size: 16px; }
+  .signed-in strong { overflow-wrap: anywhere; }
+  .note { color: var(--muted); font-size: 15px; }
+  .actions {
+    display: flex; flex-wrap: wrap; gap: 12px; justify-content: center;
+    margin-top: 24px;
+  }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center;
+    padding: 12px 22px; border-radius: 8px; font-size: 16px; font-weight: 600;
+    text-decoration: none; cursor: pointer;
+  }
+  .btn-primary { background: var(--primary); color: var(--on-primary); }
+  .btn-secondary {
+    background: transparent; color: var(--fg); border: 1px solid var(--line);
+  }
+  a:focus-visible, .btn:focus-visible {
+    outline: 3px solid var(--primary); outline-offset: 2px;
+  }
+  @media (max-width: 480px) {
+    .actions { flex-direction: column; }
+    .btn { width: 100%; }
+  }
+"""
+
+
+def _themed_page(title: str, heading: str, body_html: str,
+                 actions: Optional[List[tuple]] = None) -> str:
+    """A complete, self-contained MOD-branded HTML document.
+
+    ``title`` / ``heading`` / action labels + hrefs are escaped here (text
+    nodes with ``quote=False`` so apostrophes stay readable; hrefs with
+    ``quote=True`` for the attribute). ``body_html`` is inserted verbatim
+    on purpose — callers MUST ``html.escape`` every dynamic value they
+    interpolate into it, exactly as the old bare pages did. ``actions`` is
+    a list of ``(href, label, kind)`` with kind ``"primary"`` (default) or
+    ``"secondary"``. Callers own the status code (wrap in HTMLResponse).
+    """
+    action_html = ""
+    if actions:
+        rendered = []
+        for action in actions:
+            href, label = action[0], action[1]
+            kind = action[2] if len(action) > 2 else "primary"
+            rendered.append(
+                '<a class="btn btn-{}" href="{}">{}</a>'.format(
+                    "secondary" if kind == "secondary" else "primary",
+                    html.escape(str(href), quote=True),
+                    html.escape(str(label), quote=False)))
+        links = "".join(rendered)
+        action_html = f'<nav class="actions" aria-label="Actions">{links}</nav>'
+    return (
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        '<meta name="viewport" content="width=device-width, initial-scale=1">'
+        '<meta name="color-scheme" content="light dark">'
+        '<meta name="referrer" content="strict-origin-when-cross-origin">'
+        f"<title>{html.escape(str(title), quote=False)} &middot; MOD</title>"
+        f"<style>{_MOD_PAGE_CSS}</style></head><body>"
+        '<main class="card">'
+        f'<p class="brand">{_MOD_DOTTED_O_SVG}<span>MOD</span></p>'
+        f"<h1>{html.escape(str(heading), quote=False)}</h1>"
+        f"{body_html}"
+        f"{action_html}"
+        "</main></body></html>"
+    )
+
+
 def _verify_unauthorized(login_url: Optional[str] = None,
                          detail: str = "not authenticated",
                          redirect_uri: Optional[str] = None,
@@ -1090,18 +1223,31 @@ def _verify_authz_denied(request: Request, app: Optional[models.App],
         or "this app"
     if wants_html:
         safe_email = html.escape(str(email))
-        safe_name = html.escape(str(target_name))
-        page = (
-            "<!doctype html><html><head><meta charset=\"utf-8\">"
-            "<title>Access denied</title></head><body>"
-            f"<p>You're signed in as <strong>{safe_email}</strong> but "
-            f"don't have access to <strong>{safe_name}</strong>.</p>"
-            "<p>Ask the app owner for access, or "
-            f"<a href=\"{app_forward_auth.MOD_AUTH_PATH}/logout\">"
-            "sign out and switch account</a>.</p>"
-            "</body></html>"
+        # Wording only — never the tenant/app internals: a tenant-pin
+        # denial gets the plain "different organisation" line (no tenant
+        # names or ids); a group denial stays generic about groups.
+        if detail in ("user not in this app's tenant",
+                      "user not in this stack's tenant"):
+            reason = ("<p>Your account belongs to a different organisation "
+                      "than this app, so it can't be opened with this "
+                      "sign-in.</p>")
+        else:
+            reason = ("<p>This account isn't in the groups allowed for "
+                      "this app.</p>")
+        body = (
+            f'<p class="signed-in">You&rsquo;re signed in as '
+            f"<strong>{safe_email}</strong>.</p>"
+            f"{reason}"
+            '<p class="note">Need access? <strong>Ask the app owner for '
+            "access</strong> &mdash; they can grant it from the app's "
+            "settings.</p>"
         )
-        return HTMLResponse(status_code=403, content=page)
+        return HTMLResponse(status_code=403, content=_themed_page(
+            "Access denied",
+            f"You don't have access to {target_name}",
+            body,
+            [(f"{app_forward_auth.MOD_AUTH_PATH}/logout",
+              "Sign out and switch account", "primary")]))
     return JSONResponse(
         status_code=403,
         content={"detail": detail, "code": "APP_ACCESS_DENIED"},
@@ -1171,17 +1317,18 @@ def _callback_access_denied(request: Request,
     the stack only: never the caller's email, groups or the stack's
     allowed_groups (the verify leg's page may echo the email; this one must
     not, it is reached straight after a fresh KC login)."""
-    safe_name = html.escape(str(getattr(stack, "name", None) or "this app"))
-    page = (
-        "<!doctype html><html><head><meta charset=\"utf-8\">"
-        "<title>Access denied</title></head><body>"
-        f"<p>Your account doesn't have access to <strong>{safe_name}</strong>."
-        "</p><p>Ask the app owner for access, or "
-        f"<a href=\"{app_forward_auth.MOD_AUTH_PATH}/logout\">"
-        "sign out and switch account</a>.</p>"
-        "</body></html>"
+    body = (
+        "<p>Your account doesn't have access to this app.</p>"
+        '<p class="note">Need access? <strong>Ask the app owner for '
+        "access</strong> &mdash; they can grant it from the app's "
+        "settings.</p>"
     )
-    return HTMLResponse(status_code=403, content=page)
+    return HTMLResponse(status_code=403, content=_themed_page(
+        "Access denied",
+        f"You don't have access to {getattr(stack, 'name', None) or 'this app'}",
+        body,
+        [(f"{app_forward_auth.MOD_AUTH_PATH}/logout",
+          "Sign out and switch account", "primary")]))
 
 
 def _resolve_stack_identity(db: Session, stack: models.PersistentStack, cfg: dict,
@@ -1192,7 +1339,9 @@ def _resolve_stack_identity(db: Session, stack: models.PersistentStack, cfg: dic
     Stacks have no per-stack KC client, so the Bearer path skips the app's
     ``azp`` pin and enforces the platform JWKS audience (fastapi-app — carried
     by every platform client) plus a TENANT pin: the caller must be a MOD user
-    of THIS stack's tenant (a platform admin passes for any tenant). A session
+    of THIS stack's tenant. No platform-admin exception (12-25): a platform
+    admin of another tenant is refused here, so no X-Mod-* headers and no
+    stack assertion naming a foreign person can be issued for them. A session
     cookie is accepted when it was minted for THIS stack host — the mint also
     carries ``stack_id``, re-checked here so an app cookie (or another stack's
     cookie) can never be replayed against this host.
@@ -1222,11 +1371,11 @@ def _resolve_stack_identity(db: Session, stack: models.PersistentStack, cfg: dic
     user = app_forward_auth.get_user_by_kc_id(db, claims.get("sub", ""))
     if user is not None and user.status != models.UserStatus.ACTIVE:
         return None, groups, "user disabled"
-    # Fail closed: a KC identity with no MOD user (or not a platform admin)
-    # cannot satisfy the stack's tenant pin, and stacks have no app_users
-    # self-signup path to grant one.
-    if user is None or (not getattr(user, "is_platform_admin", False)
-                        and user.tenant_id != stack.tenant_id):
+    # Fail closed: a KC identity with no MOD user cannot satisfy the stack's
+    # tenant pin, and stacks have no app_users self-signup path to grant one.
+    # No platform-admin exception (12-25): the pin is tenant equality only,
+    # so a foreign platform admin gets no access and no identity headers.
+    if user is None or getattr(user, "tenant_id", None) != stack.tenant_id:
         return None, groups, "user not in this stack's tenant"
     return user, groups, ""
 
@@ -1264,7 +1413,14 @@ def _resolve_identity(db: Session, app: models.App, cfg: dict, claims: dict,
         if claims.get("azp") != app_forward_auth.kc_client_id_for(app):
             return None, [], "token not issued by this app's client"
     else:
-        # Cookie pin: minted for exactly one app.
+        # Cookie pin: minted for exactly one app. A claims dict carrying
+        # ``stack_id`` is a STACK session cookie (stack_session_token sets
+        # app_id = stack.id, so the numeric pin alone would accept it on an
+        # App whose id happens to equal the stack's, skipping that App's KC
+        # client/azp login) — stack cookies belong only to
+        # _resolve_stack_identity (12-25 finding 4).
+        if claims.get("stack_id") is not None:
+            return None, [], "session cookie for another app"
         claim_app_id = claims.get("app_id")
         if claim_app_id is None or int(claim_app_id) != app.id:
             return None, [], "session cookie for another app"
@@ -1287,15 +1443,15 @@ def _resolve_identity(db: Session, app: models.App, cfg: dict, claims: dict,
         return None, groups, "user disabled"
     # Tenant pin (mirrors _resolve_stack_identity's tenant check): a KC
     # identity that resolves to an existing MOD platform user must belong to
-    # THIS app's tenant (a platform admin passes for any tenant) — otherwise
-    # a member of tenant X who can authenticate against tenant Y's app client
-    # (one shared KC realm) would leak their real MOD username/email to
-    # tenant Y's app via the X-Mod-* headers. Unlike stacks, user is None is
-    # NOT rejected here: apps have a dedicated app_users self-signup path
+    # THIS app's tenant — no platform-admin exception (12-25, finding 2):
+    # otherwise a member of tenant X who can authenticate against tenant Y's
+    # app client (one shared KC realm) would leak their real MOD
+    # username/email to tenant Y's app via the X-Mod-* headers, and the mint
+    # refusal used to be papered over with a 200. Unlike stacks, user is None
+    # is NOT rejected here: apps have a dedicated app_users self-signup path
     # (GX.S1b) for KC identities with no MOD account, which this tenant pin
-    # must not break.
-    if (user is not None and not getattr(user, "is_platform_admin", False)
-            and user.tenant_id != app.tenant_id):
+    # must not break. A NULL tenant_id never equals the app's tenant.
+    if user is not None and getattr(user, "tenant_id", None) != app.tenant_id:
         return None, groups, "user not in this app's tenant"
     if user is None and app_forward_auth.app_user_disabled(
             db, app, claims.get("sub", "")):
@@ -1464,10 +1620,16 @@ def app_auth_verify(
             assertion_headers[app_forward_auth.ASSERTION_HEADER] = \
                 app_forward_auth.mint_app_assertion(
                     app=app, user=user, claims=claims, groups=groups,
-                    user_type=user_type)
+                    user_type=user_type, db=db)
         except (app_forward_auth.AppAssertionError, RuntimeError) as e:
             logger.warning("app_auth_verify: assertion mint failed app=%s code=%s",
                            app.id, getattr(e, "code", "runtime"))
+            if getattr(e, "code", None) == "tenant_mismatch":
+                # 12-25 finding 2: the identity resolved but is not this
+                # app's tenant — a hard 403, never a 200 carrying unsigned
+                # X-Mod-* headers to header-trusting apps. fail() keeps the
+                # optional leg anonymous 200 (c4b MUST-2).
+                return fail("user not in this app's tenant")
             if optional:
                 # c4b MUST-2: on the optional leg a mint failure is a
                 # non-success — anonymous 200, never half the identity set.
@@ -1482,10 +1644,15 @@ def app_auth_verify(
             assertion_headers[app_forward_auth.ASSERTION_HEADER] = \
                 stack_forward_auth.mint_stack_assertion(
                     stack=stack, user=user, claims=claims, groups=groups,
-                    user_type=user_type)
+                    user_type=user_type, db=db)
         except (app_forward_auth.AppAssertionError, RuntimeError) as e:
             logger.warning("app_auth_verify: assertion mint failed stack=%s code=%s",
                            stack.id, getattr(e, "code", "runtime"))
+            if getattr(e, "code", None) == "tenant_mismatch":
+                # 12-25 finding 2 (mirrored on the stack leg): hard 403,
+                # never a 200 with unsigned X-Mod-* headers. fail() keeps
+                # the optional leg anonymous 200.
+                return fail("user not in this stack's tenant")
             if optional:
                 # c4b MUST-2 mirrored on the stack leg: mint failure on the
                 # optional path is a non-success — anonymous 200.

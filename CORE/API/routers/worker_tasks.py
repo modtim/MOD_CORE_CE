@@ -3676,8 +3676,11 @@ async def report_task_complete(
         # Go worker-side scans still block). An ImportError from anywhere else (a
         # missing transitive dependency inside a present module) is a real bug and
         # must still WARN like any other scan blow-up.
-        if isinstance(_scan_exc, ImportError) and (
-                getattr(_scan_exc, "name", None) or "").endswith("task_output_scan"):
+        # exc.name is 'services' for `from services import task_output_scan`,
+        # so the old endswith('task_output_scan') check never matched and
+        # every CE completion warned; decide by find_spec on the target.
+        from utils.paid_import import missing_module_absent
+        if missing_module_absent(_scan_exc, "services.task_output_scan"):
             logger.debug("output scan module not shipped in this build; "
                          "skipping API-side scan")
         else:
@@ -4506,8 +4509,8 @@ async def check_task_output_scan(
         # cut (manifest-denied import, by design — the Go worker-side scans still
         # block). Any other ImportError (a missing transitive dependency of a
         # present module) is a real bug and WARNs like any other scan blow-up.
-        if isinstance(exc, ImportError) and (
-                getattr(exc, "name", None) or "").endswith("task_output_scan"):
+        from utils.paid_import import missing_module_absent
+        if missing_module_absent(exc, "services.task_output_scan"):
             logger.debug("output scan module not shipped in this build; "
                          "skipping API-side scan")
         else:
@@ -8847,10 +8850,18 @@ def _apply_deterministic_seed(db, request, payload, node_data) -> None:
             payload['container_env'] = env
             payload['deterministic_seed'] = seed
     except Exception as e:  # noqa: BLE001 — seed stamping must never block dispatch
-        logger.warning(
-            "fort28 seed stamp failed for node_run %s (%s)",
-            getattr(request, 'node_run_id', None), type(e).__name__,
-        )
+        # services/deterministic_seeds.py is manifest-denied in CE: absence
+        # is the edition (DEBUG), a failure inside a shipped module warns.
+        from utils.paid_import import missing_module_absent
+        if missing_module_absent(e, "services.deterministic_seeds"):
+            logger.debug("fort28 seed stamp skipped for node_run %s: "
+                         "deterministic_seeds not in this edition",
+                         getattr(request, 'node_run_id', None))
+        else:
+            logger.warning(
+                "fort28 seed stamp failed for node_run %s (%s)",
+                getattr(request, 'node_run_id', None), type(e).__name__,
+            )
 
 
 def _auto_convert_converter_image(file_ext: str, target_format: str) -> str:
@@ -12644,6 +12655,17 @@ def _apply_stack_task_result(db: Session, task: ApiTaskQueue, is_success: bool,
                 except Exception as e:  # noqa: BLE001
                     logger.warning("host-port mapping record failed for stack %s: %s",
                                    stack.id, e)
+            # 12-08.STACK-STALE-HOST-PORT-AFTER-REDEPLOY: a redeploy that
+            # dropped a service's host ports must also drop its recorded
+            # mapping (the record step above only adds/overwrites and is
+            # skipped when the worker reports nothing).
+            try:
+                from services import stack_port_placement as _spp
+                if _spp.drop_stale_host_port_mappings(db, stack):
+                    _ports_changed = True
+            except Exception as e:  # noqa: BLE001
+                logger.warning("stale host-port prune failed for stack %s: %s",
+                               stack.id, e)
             # 10-03 (whoami stack 96): the endpoint was computed BEFORE the
             # allocation was recorded, so an "any" host port was unknown then;
             # recompute now that storage_refs carries the mapping (this also
@@ -12818,6 +12840,26 @@ def _apply_stack_task_result(db: Session, task: ApiTaskQueue, is_success: bool,
         # No lifecycle transition: a restore moves bytes, it never decides
         # whether the stack is running.
         _record_snapshot_verify_tables(db, stack, payload, task)
+    elif stack_op == "refresh_secret_files" and not is_success:
+        # 12-09: POST /identity-rotate answered 200 "pushed" (it only DISPATCHES)
+        # while the worker op failed ("refresh target ... does not exist as a
+        # regular file" after a reboot left a root-owned bind dir), and nobody
+        # was told. Record the worker's reason on the stack (no lifecycle
+        # transition: the stack is still serving) and raise ONE deduped
+        # notification so an operator sees that the token did not land.
+        stack.status_reason = reason or "identity refresh failed"
+        logger.error("persistent stack %s refresh_secret_files failed: %s",
+                     stack.id, stack.status_reason)
+        db.commit()
+        try:
+            from services import stack_identity as _si_fail
+            _si_fail._notify_rotation_failure(
+                db, stack, dedupe_key=f"stack-identity-refresh-failed:{stack.id}",
+                reason="worker refresh failed")
+        except Exception as e:  # noqa: BLE001 — never fail the result handler
+            logger.warning("identity refresh failure notification failed for stack %s: %s",
+                           stack.id, e)
+        return
     elif not is_success:
         # snapshot / restore — no lifecycle transition, but a silent failure
         # here loses a backup or a restore, so make it visible on the stack.

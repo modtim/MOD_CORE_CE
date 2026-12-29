@@ -22,6 +22,7 @@ enum/migration is needed).
 from __future__ import annotations
 
 import logging
+import os
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict
 
@@ -57,6 +58,13 @@ def require_platform_admin(
 #: wedged run does not hold `ready_for_restart` hostage.
 _STALE_CUTOFF_HOURS = 24
 
+#: A CLAIMED/RUNNING api_task_queue task is an orphan (excluded from the
+#: in-flight count, same idea as the stale runs above) when nobody can still be
+#: working on it: its claim lease has lapsed, its claiming worker row is gone,
+#: or that worker has not heartbeated for this many seconds (worker recreated
+#: and never came back / removed). Env-tunable; default 3 min = 12 missed beats.
+_ORPHAN_WORKER_HEARTBEAT_S = int(os.getenv("DRAIN_ORPHAN_WORKER_HEARTBEAT_S", "180"))
+
 
 def _is_dispatch_paused(db: Session) -> bool:
     return bool(psr.get_setting("dispatch.paused", db=db))
@@ -69,7 +77,12 @@ def _drain_counts(db: Session) -> Dict[str, int]:
                       running / pending_action), minus the stale ones.
     stale_runs_excluded — the excluded count (no NodeRun progress for over 24h).
     in_flight_tasks — api_task_queue rows not yet terminal (pending / assigned
-                      / claimed / running).
+                      / claimed / running), minus orphans.
+    orphaned_tasks_excluded — claimed/running tasks nobody can still be working
+                      on (lease lapsed, claiming worker gone or silent for
+                      DRAIN_ORPHAN_WORKER_HEARTBEAT_S). Without this a task left
+                      `processing` by a recreated worker stalled drain for the
+                      whole timeout.
     """
     now = datetime.now(timezone.utc)
     cutoff = now - timedelta(hours=_STALE_CUTOFF_HOURS)
@@ -99,19 +112,41 @@ def _drain_counts(db: Session) -> Dict[str, int]:
     in_flight_runs = int(row.in_flight_runs or 0)
     stale = int(row.stale_runs_excluded or 0)
 
+    # PENDING/ASSIGNED hold no lease: always in flight. CLAIMED/RUNNING count
+    # only while a live worker could still be on them (see _ORPHAN_*).
     tasks_row = db.execute(
         text(
             """
-            SELECT count(*) FROM api_task_queue
-            WHERE status IN ('PENDING', 'ASSIGNED', 'CLAIMED', 'RUNNING')
+            SELECT
+              count(*) FILTER (WHERE NOT orphan) AS live,
+              count(*) FILTER (WHERE orphan)     AS orphaned
+            FROM (
+              SELECT (
+                t.status::text IN ('CLAIMED', 'RUNNING')
+                AND (
+                  (t.claim_expires_at IS NOT NULL AND t.claim_expires_at < :now)
+                  OR t.claimed_by_worker IS NULL
+                  OR w.worker_name IS NULL
+                  OR w.last_heartbeat IS NULL
+                  OR w.last_heartbeat < :hb_cutoff
+                )
+              ) AS orphan
+              FROM api_task_queue t
+              LEFT JOIN worker_licenses w ON w.worker_name = t.claimed_by_worker
+              WHERE t.status::text IN ('PENDING', 'ASSIGNED', 'CLAIMED', 'RUNNING')
+            ) x
             """
-        )
+        ),
+        {"now": now,
+         "hb_cutoff": now - timedelta(seconds=_ORPHAN_WORKER_HEARTBEAT_S)},
     ).one()
     in_flight_tasks = int(tasks_row[0] or 0)
+    orphaned_tasks = int(tasks_row[1] or 0)
     return {
         "in_flight_runs": in_flight_runs,
         "in_flight_tasks": in_flight_tasks,
         "stale_runs_excluded": stale,
+        "orphaned_tasks_excluded": orphaned_tasks,
     }
 
 
@@ -123,6 +158,7 @@ def _build_status(db: Session) -> Dict[str, Any]:
         "in_flight_runs": counts["in_flight_runs"],
         "in_flight_tasks": counts["in_flight_tasks"],
         "stale_runs_excluded": counts["stale_runs_excluded"],
+        "orphaned_tasks_excluded": counts["orphaned_tasks_excluded"],
         "ready_for_restart": bool(
             paused
             and counts["in_flight_runs"] == 0
@@ -180,6 +216,7 @@ class DrainStatusResponse(BaseModel):
     in_flight_runs: int
     in_flight_tasks: int
     stale_runs_excluded: int
+    orphaned_tasks_excluded: int = 0
     ready_for_restart: bool
 
 

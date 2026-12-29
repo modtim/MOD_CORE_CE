@@ -1079,6 +1079,7 @@ def start_stack_service_call_node(
     # API-side thread. The module is absent in CE (optional_paid -> None), so
     # there the node kind is simply not recognised and behaviour is unchanged.
     _lifecycle = None
+    _lifecycle_runners: Dict[str, Any] = {}
     if node_kind != STACK_SERVICE_CALL_NODE_KIND:
         try:
             from utils.paid_import import optional_paid
@@ -1086,8 +1087,14 @@ def start_stack_service_call_node(
                 "node_definitions_domains.stack_lifecycle")
         except Exception:  # noqa: BLE001 - a broken optional module never breaks dispatch
             _lifecycle = None
-        if (_lifecycle is None
-                or node_kind != _lifecycle.STACK_LIFECYCLE_NODE_KIND):
+        if _lifecycle is not None:
+            # The paid module lists every in-process node kind it runs
+            # (Stack Lifecycle, Capacity Decide); an older module without the
+            # map still claims its one kind.
+            _lifecycle_runners = dict(getattr(_lifecycle, "NODE_RUNNERS", None) or {
+                _lifecycle.STACK_LIFECYCLE_NODE_KIND:
+                    _lifecycle.run_stack_lifecycle_node})
+        if _lifecycle is None or node_kind not in _lifecycle_runners:
             return False
 
     from models import (NodeRun, TaskStatus, WorkflowNode, WorkflowRun)
@@ -1133,7 +1140,7 @@ def start_stack_service_call_node(
             try:
                 if _lifecycle is not None:
                     run_stack_service_call_node = (
-                        _lifecycle.run_stack_lifecycle_node)
+                        _lifecycle_runners[node_kind])
                 else:
                     from node_definitions_domains.stack_service_call import (
                         run_stack_service_call_node,
@@ -2155,10 +2162,17 @@ def apply_node_task_injections(
                 if "API_KEY" not in _cenv:
                     _cenv["MOD_NEEDS_API_TOKEN"] = "1"
         except Exception as _vlm_exc:  # noqa: BLE001
-            logger.warning(
-                "VLM endpoint injection skipped for node %s: %s",
-                node_id, _vlm_exc,
-            )
+            # services.brand_image_stacks is manifest-denied in CE: absence
+            # is the edition (DEBUG), not a broken install.
+            from utils.paid_import import missing_module_absent
+            if missing_module_absent(_vlm_exc, "services.brand_image_stacks"):
+                logger.debug("VLM endpoint injection skipped for node %s: "
+                             "brand_image_stacks not in this edition", node_id)
+            else:
+                logger.warning(
+                    "VLM endpoint injection skipped for node %s: %s",
+                    node_id, _vlm_exc,
+                )
 
     # SDXL generate nodes (Brand SDXL Generate / SDXL-Turbo Generate) ATTACH to
     # their serving stack the same way VLM nodes attach to brand-vlm: they host no
@@ -2200,10 +2214,15 @@ def apply_node_task_injections(
                 if "API_KEY" not in _cenv:
                     _cenv["MOD_NEEDS_API_TOKEN"] = "1"
         except Exception as _sdxl_exc:  # noqa: BLE001
-            logger.warning(
-                "SDXL endpoint injection skipped for node %s: %s",
-                node_id, _sdxl_exc,
-            )
+            from utils.paid_import import missing_module_absent
+            if missing_module_absent(_sdxl_exc, "services.brand_image_stacks"):
+                logger.debug("SDXL endpoint injection skipped for node %s: "
+                             "brand_image_stacks not in this edition", node_id)
+            else:
+                logger.warning(
+                    "SDXL endpoint injection skipped for node %s: %s",
+                    node_id, _sdxl_exc,
+                )
 
     # Brand Asset Generate nodes ATTACH to the serving stack NAMED in their
     # GENERATOR_STACK config (brand-sdxl / brand-sdxl-turbo for images, any
@@ -2253,10 +2272,16 @@ def apply_node_task_injections(
                 # resolves (same mechanism the VLM/SDXL nodes use). Scoped here.
                 _cenv.setdefault("MOD_NEEDS_API_TOKEN", "1")
         except Exception as _gen_exc:  # noqa: BLE001
-            logger.warning(
-                "Brand generator endpoint injection skipped for node %s: %s",
-                node_id, _gen_exc,
-            )
+            from utils.paid_import import missing_module_absent
+            if missing_module_absent(_gen_exc, "services.brand_image_stacks"):
+                logger.debug("Brand generator endpoint injection skipped for "
+                             "node %s: brand_image_stacks not in this edition",
+                             node_id)
+            else:
+                logger.warning(
+                    "Brand generator endpoint injection skipped for node %s: %s",
+                    node_id, _gen_exc,
+                )
 
     # B114 (20.6.s4) — managed-LLM-generator DIRECT client nodes (Task Extract):
     # see LLM_GENERATOR_DIRECT_CLIENT_NODE_KINDS / the gate function above for

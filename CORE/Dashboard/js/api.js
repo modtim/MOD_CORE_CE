@@ -789,6 +789,7 @@ export const secrets = {
     delete: (secretId) => fetchApi(`/secrets/${secretId}`, { method: 'DELETE' }),
 };
 
+
 // Outbound webhook endpoints (WebhookEndpoint). Fired on workflow completion by
 // services/outbound_webhooks.py. Trailing slash on list/create is deliberate —
 // the router mounts POST/GET at "/webhooks/", so a slash-less call would 307.

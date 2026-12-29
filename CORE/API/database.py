@@ -4,8 +4,10 @@
 # The API never holds a static password — it requests short-lived Postgres
 # credentials from Vault and rotates them automatically at 50% TTL.
 
+import contextlib
 import os
 import logging
+import random
 import socket
 import threading
 import time
@@ -215,6 +217,19 @@ _force_rotate_lock = threading.Lock()
 _last_force_rotate_attempt_at = 0.0
 _FORCE_ROTATE_COOLDOWN_S = 10.0
 _GRANTS_PROBE_INTERVAL_S = 30.0
+# 12-27 burst: the per-process cooldown above let every uvicorn worker
+# mint a fresh dynamic role in the same ~2.6s (12 rotations). Cross-
+# process coordination uses the same cheap file-flock mechanism as the
+# B91 bootstrap lock (workers share the pod filesystem; no network
+# dependency at import/42501-handler time). The lock serializes the
+# Vault fetch; the marker (epoch of the last successful rotation, no
+# secrets) lets a worker that already rotated in this storm window
+# stand down, while a worker that has not rotated still fetches its
+# own creds — each worker owns its own engine.
+_FORCE_ROTATE_JITTER_MAX_S = 2.0
+_FORCE_ROTATE_CROSS_PROCESS_WINDOW_S = 30.0
+_FORCE_ROTATE_LOCK_PATH = "/run/mod-db-force-rotate.lock"
+_FORCE_ROTATE_MARKER_PATH = "/run/mod-db-force-rotate.marker"
 
 
 def _use_vault() -> bool:
@@ -392,24 +407,105 @@ def _pgcode_from_exception(exc) -> str | None:
     return None
 
 
+def _force_rotate_jitter() -> float:
+    """Spread concurrent rotations across processes (12-27 burst)."""
+    return random.uniform(0.0, _FORCE_ROTATE_JITTER_MAX_S)
+
+
+def _read_force_rotate_marker() -> tuple[float, int | None] | None:
+    """(epoch, pid) of the last successful force-rotation in this pod,
+    or None. The pid distinguishes a peer's rotation from our own (our
+    own marker must not suppress a post-cooldown retry). Marker only —
+    never credentials. Best-effort: an unusable marker path yields None
+    and the in-process cooldown still applies.
+    """
+    try:
+        with open(_FORCE_ROTATE_MARKER_PATH, "r") as f:
+            raw = f.read().strip()
+        ts_s, _, pid_s = raw.partition(":")
+        return float(ts_s), (int(pid_s) if pid_s else None)
+    except (OSError, ValueError):
+        return None
+
+
+def _write_force_rotate_marker(ts: float) -> None:
+    try:
+        with open(_FORCE_ROTATE_MARKER_PATH, "w") as f:
+            f.write(f"{ts}:{os.getpid()}")
+            f.flush()
+    except OSError:
+        pass
+
+
+@contextlib.contextmanager
+def _force_rotate_cross_process_lock():
+    """Non-blocking flock for the force-rotation Vault fetch.
+
+    Yields True if this process holds the lock (or the lock file is
+    unusable, in which case the in-process cooldown remains the only
+    guard), False if another worker is already rotating.
+    """
+    try:
+        fh = open(_FORCE_ROTATE_LOCK_PATH, "a")
+    except OSError:
+        yield True
+        return
+    try:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            yield False
+            return
+        yield True
+    finally:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        try:
+            fh.close()
+        except OSError:
+            pass
+
+
 def _try_force_rotate(reason: str) -> bool:
     """Trigger one-off credential rotation outside the 50%-TTL schedule.
 
-    Single-flight via cooldown so a burst of failing queries collapses
-    into a single rotation. Returns True if rotation ran, False if
-    suppressed by cooldown or non-Vault mode.
+    Single-flight via (a) the per-process cooldown, (b) a cross-process
+    flock so one worker's Vault fetch is not duplicated by its peers,
+    and (c) a pod marker so a worker that already rotated in this storm
+    window stands down. A worker that has NOT rotated still fetches its
+    own creds — each worker owns its own engine. Returns True if a
+    rotation ran, False if suppressed or non-Vault mode.
     """
     global _last_force_rotate_attempt_at
     if not _use_vault():
         return False
-    now = time.time()
-    with _force_rotate_lock:
-        if now - _last_force_rotate_attempt_at < _FORCE_ROTATE_COOLDOWN_S:
+    with _force_rotate_cross_process_lock() as acquired:
+        if not acquired:
+            logger.debug("Vault force-rotation skipped: another process "
+                         "is already rotating")
             return False
-        _last_force_rotate_attempt_at = now
-    logger.warning("Forcing Vault credential rotation: %s", reason)
-    _rotate_credentials()
-    return True
+        now = time.time()
+        marker = _read_force_rotate_marker()
+        if (marker is not None
+                and marker[1] != os.getpid()
+                and now - marker[0] < _FORCE_ROTATE_CROSS_PROCESS_WINDOW_S
+                and now - _last_force_rotate_attempt_at
+                < _FORCE_ROTATE_CROSS_PROCESS_WINDOW_S):
+            logger.debug("Vault force-rotation skipped: this process "
+                         "already rotated in this window")
+            return False
+        with _force_rotate_lock:
+            if now - _last_force_rotate_attempt_at < _FORCE_ROTATE_COOLDOWN_S:
+                return False
+            _last_force_rotate_attempt_at = now
+        time.sleep(_force_rotate_jitter())
+        logger.warning("Forcing Vault credential rotation: %s", reason)
+        result = _rotate_credentials()
+        if result:
+            _write_force_rotate_marker(time.time())
+        return result if isinstance(result, bool) else True
 
 
 def _on_engine_handle_error(ctx):
@@ -433,6 +529,38 @@ def _on_engine_handle_error(ctx):
     ).start()
 
 
+def _probe_engine_ok(engine, *, reject_auth: bool = False) -> bool:
+    """Grants probe against a specific engine: a query requiring SELECT
+    on `users`.
+
+    Returns False on 42501 (revoked grants). With ``reject_auth`` it
+    also returns False on SQLSTATE 28xxx (bad credentials — the role
+    does not exist / password rejected). Other errors are treated as
+    'ok': transient connection errors must not thrash rotation.
+    """
+    if engine is None:
+        return True
+    try:
+        with engine.connect() as conn:
+            conn.exec_driver_sql("SELECT 1 FROM users WHERE FALSE")
+        return True
+    except Exception as exc:
+        code = _pgcode_from_exception(exc)
+        if code == "42501":
+            return False
+        if reject_auth and code is not None and code.startswith("28"):
+            return False
+        return True
+
+
+def _verify_new_engine_creds(engine) -> bool:
+    """Verify-before-swap (12-27 burst): a freshly minted role must
+    prove it can actually read before the engine is swapped in. The
+    burst produced roles Postgres rejected with ``password
+    authentication failed`` / ``Role does not exist``."""
+    return _probe_engine_ok(engine, reject_auth=True)
+
+
 def _grants_probe_ok() -> bool:
     """Quick query that requires SELECT on `users`. Detects revoked grants
     even while the API is idle.
@@ -441,15 +569,7 @@ def _grants_probe_ok() -> bool:
     as 'ok' (we don't want to thrash on a network blip). On 42501 the
     caller fires _try_force_rotate.
     """
-    engine = get_engine()
-    if engine is None:
-        return True
-    try:
-        with engine.connect() as conn:
-            conn.exec_driver_sql("SELECT 1 FROM users WHERE FALSE")
-        return True
-    except Exception as exc:
-        return _pgcode_from_exception(exc) != "42501"
+    return _probe_engine_ok(get_engine())
 
 
 def _install_soft_delete_filter(SessionCls):
@@ -583,6 +703,19 @@ def _rotate_credentials():
             logger.error("Vault returned empty database credentials")
             return False
 
+        new_engine = _build_engine(username, password)
+        if not _verify_new_engine_creds(new_engine):
+            # Verify-before-swap (12-27 burst): do not swap to a role
+            # whose grants/auth Postgres rejects, and do not record it
+            # as the current credential. Keep the old engine.
+            logger.error("Vault returned credentials that failed the "
+                         "grants probe; keeping current engine")
+            try:
+                new_engine.dispose()
+            except Exception:
+                pass
+            return False
+
         _lease_id = payload.get("lease_id", "")
         _lease_duration = payload.get("lease_duration", 3600)
         _cred_fetched_at = time.time()
@@ -590,7 +723,6 @@ def _rotate_credentials():
         with _lock:
             _cur_username, _cur_password = username, password
 
-        new_engine = _build_engine(username, password)
         _swap_engine(new_engine)
 
         if _creds_rotation_first_in_pod():

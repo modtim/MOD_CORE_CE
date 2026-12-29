@@ -31,6 +31,11 @@ import (
 func (e *Executor) runStackOp(ctx context.Context, task *transport.Task, creds *transport.Credentials, started time.Time, cb Callbacks) (*Result, error) {
 	p := task.Payload
 
+	// 12-08: tell the sidecar self-heal a stack is being stopped (or started
+	// again) BEFORE the compose command runs, so it cannot restart what a stop
+	// has just stopped. See stackstopmark.go.
+	noteStackOpForHeal(p.StackOp, p.StackProject)
+
 	// snapshot/restore operate on a docker volume, not a compose project.
 	switch p.StackOp {
 	case "snapshot":

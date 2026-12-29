@@ -40,7 +40,7 @@
  */
 export const PRODUCT_NAMES = {
   'mod-core': {codename: 'OZ (Orchestration Zone)', label: 'OZ - Orchestration Zone', subtitle: 'The whole system: every zone in one place'},
-  'plane': {codename: 'Dorothy', label: 'Dorothy - Voice', subtitle: 'Talk to MOD, hands free'},
+  'plane': {codename: 'Dorothy', label: 'Dorothy - Chat', subtitle: 'Talk to MOD, hands free'},
   'workflow-builder': {codename: 'Toto', label: 'Toto - Workflows', subtitle: 'Build and run node graphs'},
   'wizards': {codename: 'Wizards', label: 'Wizards - Node Wizard', subtitle: 'Describe it, get a working node'},
   'converter': {codename: 'Woodsman', label: 'Woodsman - Converter', subtitle: 'Convert code and hardware'},

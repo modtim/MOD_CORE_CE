@@ -40,6 +40,7 @@ import logging
 import re
 import threading
 import time
+import unicodedata
 from datetime import datetime, timedelta, timezone
 from typing import Optional, Tuple
 
@@ -82,16 +83,60 @@ def _check_branch_name(v: str) -> str:
     return v
 
 
+PR_TITLE_MAX = 200     # optional PR title sent by the caller (e.g. a Jira key)
+PR_BODY_MAX = 4000     # optional PR description sent by the caller
+
+
+def _clean_pr_text(v, limit: int, *, multiline: bool):
+    """Sanitise the OPTIONAL caller-supplied PR title/body: control and
+    format characters (C0/C1, bidi/zero-width) are removed (a title also
+    collapses newlines/tabs to one space), the text is stripped and cut at
+    ``limit``; nothing left -> None so the router's default text is used.
+    Never raises on content: the field is cosmetic, the merge gates are
+    unchanged."""
+    if v is None:
+        return None
+    out = []
+    for ch in str(v):
+        if ch in "\n\t" and multiline:
+            out.append(ch)
+            continue
+        if ch in "\r\n\t":
+            out.append(" ")
+            continue
+        if unicodedata.category(ch) in ("Cc", "Cf", "Cs", "Co", "Cn"):
+            continue
+        out.append(ch)
+    text = "".join(out).strip()
+    if not multiline:
+        text = " ".join(text.split())
+    text = text[:limit].rstrip()
+    return text or None
+
+
 class MergeRequestBody(BaseModel):
-    """POST body: {"source": "<branch>", "into": "<branch>"}. extra="forbid";
-    ``into`` defaults to "main" (the usual policy target) when omitted."""
+    """POST body: {"source": "<branch>", "into": "<branch>"} plus the
+    OPTIONAL cosmetic ``title`` (<= 200 chars) and ``body`` (<= 4000 chars)
+    of the PR MOD creates (e.g. "ABC-123 add pow"). extra="forbid"; ``into``
+    defaults to "main" (the usual policy target) when omitted. Absent title/
+    body keep the exact previous auto text (byte-identical for old callers)."""
     model_config = ConfigDict(extra="forbid")
     source: str
     into: str = "main"
+    title: Optional[str] = None
+    body: Optional[str] = None
 
     @field_validator("source", "into")
     def _branch_ok(v: str) -> str:
         return _check_branch_name(v)
+
+    @field_validator("title")
+    def _title_ok(v):
+        return _clean_pr_text(v, PR_TITLE_MAX, multiline=False)
+
+    @field_validator("body")
+    def _body_ok(v):
+        return _clean_pr_text(v, PR_BODY_MAX, multiline=True)
 
 
 def _merge_rate_ok(db, stack_id: int) -> bool:
@@ -443,8 +488,13 @@ async def _run_merge_net(db, stack, repo, body, client):
     # for the same pair REUSES the open PR (idempotent, no duplicate race).
     status, pr_number = await client.find_pr(body.into, body.source)
     if status == 404:
-        title = f"MOD agent merge: {body.source} into {body.into}"
-        pr_body = f"MOD stack {stack.id}: {body.source} @ {head_sha}"
+        default_title = f"MOD agent merge: {body.source} into {body.into}"
+        default_body = f"MOD stack {stack.id}: {body.source} @ {head_sha}"
+        # optional caller text (e.g. "ABC-123 <summary>"): the default
+        # traceability line stays in the description either way
+        title = body.title or default_title
+        pr_body = (f"{body.body}\n\n{default_body}" if body.body
+                   else default_body)
         # Gitea resolves `head` as a BRANCH (name or owner:branch): pass the
         # source branch NAME, never the sha (a sha answered 422 and was
         # mis-mapped to nothing_to_merge, FIX-GIT-BROKER-MERGE-PR-HEAD-REF).

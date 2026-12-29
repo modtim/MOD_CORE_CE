@@ -56,11 +56,13 @@ non-root `mod` user. The accelerator images are `linux/amd64` only.
    ahead of time so the first build does not sit waiting on a download:
 
    ```bash
-   docker pull ghcr.io/modtim/build-task:latest
-   docker pull ghcr.io/modtim/containerizer:latest
+   docker pull ghcr.io/modtim/build-task:<tag>
+   docker pull ghcr.io/modtim/containerizer:<tag>
    ```
 
-   (Use your `CE_IMAGE_REGISTRY` / `CE_IMAGE_TAG` values if you changed them.)
+   (`<tag>` is your install's `CE_IMAGE_TAG`: the default written in `docker-compose.yml`,
+   or the value in `.env` if you set one. Use your `CE_IMAGE_REGISTRY` value instead of
+   `ghcr.io/modtim` if you changed it.)
 
 ## When the wizard finds a node you do not have
 

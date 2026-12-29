@@ -340,6 +340,10 @@ def build_and_register_node(
                 raise BadRequestError(str(exc), details={"error": str(exc)})
             plan = result.plan
             spec.image_name = result.image_name
+            if getattr(result, "inferred_output_type", None) and not request.get("output_type"):
+                # 12-10.WIZARD-SCRIPT-OUTPUT-TYPE-DEFAULT: nothing declared -> the strict gate must judge the
+                # output against what the script writes, not against the legacy "image" default.
+                spec.output_type = result.inferred_output_type
             # Variant fan-out OR hero-only render. Both paths write the
             # same hero_dockerfile/entrypoint/build_and_push fields;
             # fan-out additionally populates spec.variants + .hero_variant

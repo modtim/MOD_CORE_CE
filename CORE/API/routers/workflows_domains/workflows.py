@@ -67,6 +67,15 @@ _psr.register(
 # runs at API startup (Admin -> Platform settings must show the switch before
 # the first run, not only after one is attempted).
 
+_psr.register(
+    "workflow_runs.user_key_run_access", bool, True,
+    description="12-09 (RTL.7c): a plain USER API key (not an App key) may read the status, progress, "
+                "node-status, detailed-log and outputs of the runs it (or its user) started, and cancel "
+                "a run it started (never for a read-only key or a key without workflow execute). "
+                "OFF restores the earlier 401 on those routes. Default True.",
+    group="api_keys",
+)
+
 router = APIRouter()
 
 
@@ -104,6 +113,11 @@ from services.app_key_scope import (
     enforce_app_key_run_access as _enforce_app_key_run_access,
     run_owner_api_key_id as _app_key_run_owner_id,
     app_key_row_of_request as _app_key_row_of_request,
+    user_key_row_of_request as _user_key_row_of_request,
+    user_key_run_access_enabled as _user_key_run_access_enabled,
+    user_key_scope_allows as _uk_scope_allows,
+    user_key_started_run as _uk_started_run,
+    user_key_may_read_run as _uk_may_read_run,
 )
 
 _APP_KEY_RUN_PANEL_HANDLERS = {
@@ -140,12 +154,18 @@ def _app_key_run_panel(
     if handler_name is None:
         raise HTTPException(status_code=404, detail="Workflow run not found")
     _ak_row = _app_key_row_of_request(db, request)
-    # REVIEW-APPKEY-RUN-ENDPOINTS-1130 (R-2): this twin exists for APP keys only.
-    # A plain user key (app_id NULL) kept today's 401 on these routes; falling
-    # through to the bearer handler would let a read-only / capability-scoped
-    # user key reach the cancel mutation (the handler only checks `view`).
+    # REVIEW-APPKEY-RUN-ENDPOINTS-1130 (R-2): the APP-key branch below is for APP keys.
+    # A plain user key (app_id NULL) kept a 401 here because falling through to the bearer
+    # handler would let a read-only / capability-scoped user key reach the cancel mutation
+    # (the handler only checks `view`). 12-09 (RTL.7c): a plain user key now has its OWN
+    # branch with the missing rules (own runs only, cancel never for read-only or
+    # non-execute keys); the setting workflow_runs.user_key_run_access = false restores 401.
     if _ak_row is None:
-        raise HTTPException(status_code=401, detail="Not authenticated")
+        _uk_row = _user_key_row_of_request(db, request)
+        if _uk_row is None or not _user_key_run_access_enabled(db):
+            raise HTTPException(status_code=401, detail="Not authenticated")
+        return _user_key_run_panel(suffix, handler_name, run_id, request, db,
+                                   current_user, _uk_row)
     # (R-4) a read-only App key never mutates: cancel is refused for it.
     if suffix == "cancel" and getattr(_ak_row, "is_read_only", False):
         raise HTTPException(
@@ -159,6 +179,29 @@ def _app_key_run_panel(
         return handler(run_id=run_id, db=db, current_user=current_user)
     finally:
         reset_app_run_key(_ak_token)
+
+
+def _user_key_run_panel(suffix, handler_name, run_id, request, db, current_user, uk_row):
+    """12-09 (RTL.7c): one run-panel call for a plain USER key. No `set_app_run_key`: the bearer
+    handler's own per-user verdict applies (workflow view grant, or the user's OWN run)."""
+    import sys
+    if not _uk_scope_allows(uk_row, "WORKFLOW", "view"):
+        raise HTTPException(status_code=404, detail="Workflow run not found")
+    if suffix == "cancel":
+        if getattr(uk_row, "is_read_only", False):
+            raise HTTPException(
+                status_code=403,
+                detail="Read-only API keys cannot perform this action.")
+        if not _uk_scope_allows(uk_row, "WORKFLOW", "execute"):
+            raise HTTPException(
+                status_code=403,
+                detail="This API key's capability scope does not allow this action.")
+        if not _uk_started_run(db, uk_row, int(run_id)):
+            raise HTTPException(status_code=404, detail="Workflow run not found")
+    elif not _uk_may_read_run(db, uk_row, int(run_id)):
+        raise HTTPException(status_code=404, detail="Workflow run not found")
+    handler = getattr(sys.modules[__name__], handler_name)
+    return handler(run_id=run_id, db=db, current_user=current_user)
 
 
 for _ak_suffix, _ak_name in _APP_KEY_RUN_PANEL_HANDLERS.items():
@@ -2202,6 +2245,27 @@ def trigger_workflow_run(
     # forced run just starts immediately.
     active_run = None
     if not getattr(run_request, "force_new", False):
+        # SC-W3a (P-SC-W3A-FAILED-RUN-DIAG-1222) — the dedup check below is
+        # check-then-create: two concurrent PLAIN submits of the same
+        # (version, user, purpose) both find NO active run (neither row exists
+        # yet), both fall through, and both create a run — the double-click
+        # double-fire. Serialize the pair with a transaction-scoped advisory
+        # lock over the dedup triple: the second submitter blocks HERE until
+        # the first transaction ends. crud.create_workflow_run commits WITH
+        # its run row (crud/workflow_cud.py), so that commit releases the
+        # lock and the blocked submitter's check then sees the committed
+        # QUEUED/RUNNING row and returns the duplicate answer below. Xact
+        # scope releases on commit/rollback/session close, so the duplicate
+        # early-return (no commit) and any raise before create cannot leak
+        # the lock. force_new bypasses dedup by design, so it takes no lock.
+        # Namespace keeps this keyspace distinct from utils/prepaid_lock's
+        # "mod-prepaid" and workflow_parameter_versions' "wpv".
+        from sqlalchemy import text
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:ns), hashtext(:key))"),
+            {"ns": "mod-wf-run-dedup",
+             "key": f"{version_id}:{current_user.id}:{purpose}"},
+        )
         active_run = workflows_domains_workflows_crud.get_active_run_for_dedup(
             db, version_id, current_user.id, purpose,
         )

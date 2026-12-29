@@ -48,8 +48,48 @@ func StateDir() string {
 	if dir != "" {
 		return dir
 	}
-	if home, err := os.UserCacheDir(); err == nil {
-		return filepath.Join(home, "mod-worker")
+	// Candidate order: the per-user cache dir, then the system fallbacks.
+	// EVERY candidate must actually be writable: a containerized worker runs
+	// as a non-root user whose HOME (/var/lib/mod-worker) is root-owned, so
+	// os.UserCacheDir() succeeds (HOME/.cache) but mkdir of it fails with
+	// permission denied, and the release-key pin then failed every 15 s
+	// heartbeat (12-08.WORKER-CONTAINER-PIN-STORE-PERMISSION). Returning the
+	// first candidate that merely EXISTS as a string is not enough; take the
+	// first one a file can be created in.
+	var cands []string
+	if home, err := os.UserCacheDir(); err == nil && home != "" {
+		cands = append(cands, filepath.Join(home, "mod-worker"))
+	}
+	// A systemd-installed worker often has no HOME and no XDG_CACHE_HOME, so
+	// UserCacheDir fails; fall back to a system location that exists for
+	// services: /var/lib/mod-worker, else /var/tmp/mod-worker (survives
+	// reboot on most hosts).
+	cands = append(cands, stateDirFallbacks...)
+	for _, d := range cands {
+		if writableDir(d) {
+			return d
+		}
 	}
 	return ""
 }
+
+// writableDir creates d (0700) if needed and proves a file can be created in
+// it. MkdirAll alone is not proof: an existing root-owned directory makes
+// MkdirAll succeed while every later write fails.
+func writableDir(d string) bool {
+	if err := os.MkdirAll(d, 0700); err != nil {
+		return false
+	}
+	f, err := os.CreateTemp(d, ".writable-*")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	f.Close()
+	os.Remove(name)
+	return true
+}
+
+// stateDirFallbacks is the ordered last-resort list; a var so tests can
+// point it at temp dirs.
+var stateDirFallbacks = []string{"/var/lib/mod-worker", "/var/tmp/mod-worker"}

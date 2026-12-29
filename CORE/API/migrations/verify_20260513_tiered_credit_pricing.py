@@ -5,6 +5,12 @@ credit values with the SAME formula the migration used
 (_scaled_tiers: small=ceil(0.5c), medium=c, large=ceil(2.5c)) to flag
 rows whose stored cost_credits_by_tier / cost_basis disagree.
 
+Free-by-formula rows (cost_in_credits <= 0) with empty/NULL tiers are
+NOT flagged: the backfill only ever touched rows that existed when it
+ran; nodes seeded by later migrations (e.g. the 20260708 mobile
+builder: cost 0, model-default basis 'estimated' / tiers {}) are legal
+un-backfilled state, not a backfill miss. (12-22 fresh-DB repro.)
+
 Sampling choice: 5 lowest id + 5 highest id (deduped when the table
 has fewer than n rows), excluding soft-deleted rows (deleted_at IS
 NULL — node_definitions carries deleted_at per ISO 27001).
@@ -89,7 +95,20 @@ def check_row(row) -> list[str]:
                 reasons.append(f"free basis but nonzero tiers {nonzero}")
     else:
         if tiers is None or "medium" not in tiers:
-            reasons.append("missing/NULL cost_credits_by_tier on non-free row")
+            if c <= 0 and not tiers:
+                # Free by the migration's own formula (c <= 0 -> free; the
+                # backfill writes basis='free' + zero tiers for those). A row
+                # the backfill never saw — created after it ran, e.g. the
+                # 20260708 mobile-builder seed, which writes
+                # cost_in_credits=0 and leaves the model defaults
+                # cost_basis='estimated' / cost_credits_by_tier={} — is
+                # constraint-legal (models.py CheckConstraint explicitly
+                # allows '{}') and semantically free: NOT a mismatch.
+                # 12-22 fresh-DB repro (fk-repro chain6): this false
+                # positive gated a fresh full install at the verify step.
+                pass
+            else:
+                reasons.append("missing/NULL cost_credits_by_tier on non-free row")
         elif basis == "estimated":
             expected = _scaled_tiers(c)
             actual = {k: int(tiers.get(k) or 0) for k in expected}

@@ -65,8 +65,12 @@ test('DEVOPS view: exact nav ids', () => {
 });
 
 test('DEVOPS view: everything in Settings + drift/help/logs, no platform-admin pages', () => {
+  // 'coderepos' added by code-repos-management (owner Tim 12-20): the PAID
+  // Code Repos tab is a DEVOPS-surface (the door API 403s everyone else; the
+  // USER view never lists it). PAID-ONLY ELSE block in ui-view.js — CE strips
+  // the entry back out (this check runs on the paid tree).
   assert.deepStrictEqual([...MAP.devops.tabs].sort(),
-    ['ai', 'apikeys', 'byok', 'integrations', 'knowledge', 'permissions',
+    ['ai', 'apikeys', 'byok', 'coderepos', 'integrations', 'knowledge', 'permissions',
      'secrets', 'storage', 'tls', 'view']);
   // DEVOPS is the LIMITED admin view: the sidebar rows it hides are exactly the
   // rows the shell offers beyond its own list (derived from dashboard-shell.html

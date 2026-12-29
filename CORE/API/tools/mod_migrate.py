@@ -419,6 +419,36 @@ def _commit_runner(conn) -> None:
         conn.commit()
 
 
+def schema_is_empty(conn) -> bool:
+    """12-07.PAID-MOD-MIGRATE-EMPTY-DB [V:1.1.5]: True only when the database holds NO application
+    table at all (the runner's own `release_steps` ledger does not count). Unsure -> False, so an
+    existing install is never mistaken for an empty one."""
+    try:
+        from sqlalchemy import inspect as _inspect
+        try:
+            insp = _inspect(conn)
+        except Exception:  # noqa: BLE001 - a Session: inspect its bind
+            insp = _inspect(conn.get_bind())
+        names = {n for n in insp.get_table_names() if n != "release_steps"}
+    except Exception:  # noqa: BLE001
+        return False
+    return len(names) == 0
+
+
+def bootstrap_schema_from_models(log: Callable[[str], None]) -> None:
+    """Build the schema from the models exactly like the API's first boot (create_all + the inline
+    bootstrap DDL). A fresh install never ran the migrations/ chain: the chain assumes that schema."""
+    sys.path.insert(0, API_DIR)
+    import database as _database  # type: ignore
+
+    engine = _database.get_engine()
+    if engine is None:
+        raise RuntimeError("Database engine is None; cannot build the schema")
+    log("mod-migrate: empty database detected -> building the schema from the models "
+        "(same path as the API's first boot)")
+    _database._run_db_bootstrap_ddl(engine)
+
+
 def record_step(conn, *, name: str, checksum: str, duration_ms: int,
                 release_version: Optional[str]) -> None:
     from sqlalchemy import text
@@ -634,6 +664,7 @@ def run(*, migrations_dirs: Optional[list[str | Path]] = None,
         baseline: bool = False, release_version: Optional[str] = None,
         run_seeds: bool = True, db=None, step_timeout: int = 1800,
         skip_file: Optional[str] = None, baseline_list: Optional[str] = None,
+        auto_fresh: bool = True,
         log: Callable[[str], None] = print) -> int:
     """Run all pending steps in order. Returns 0 or the first failing rc.
 
@@ -693,6 +724,20 @@ def run(*, migrations_dirs: Optional[list[str | Path]] = None,
     _commit_runner(conn)
     recorded = load_recorded(conn)
     _commit_runner(conn)
+
+    # 12-07.PAID-MOD-MIGRATE-EMPTY-DB [V:1.1.5]: a from-scratch database has no tables for the chain to
+    # ALTER (a fresh install builds its schema from the models at API boot and never ran migrations/).
+    # Detect it (no application table, empty ledger) and do what the API does: build the schema from the
+    # models, then record every current MIGRATION step as applied (their effects are in the models) while
+    # the seeds still run. Existing installs are untouched: any table at all, or any recorded step, = no-op.
+    if (auto_fresh and not dry_run and not baseline and not recorded
+            and schema_is_empty(conn)):
+        _commit_runner(conn)
+        bootstrap_schema_from_models(log)
+        _fresh = frozenset(step_name(p) for p in migrations)
+        baseline_names = (frozenset(baseline_names) | _fresh) if baseline_names else _fresh
+        log(f"mod-migrate: fresh install: {len(_fresh)} migration step(s) will be recorded as applied "
+            f"(their effects are built by the models); seeds run normally")
 
     log(f"mod-migrate: dir={migrations_dir} dry_run={dry_run} baseline={baseline} "
         f"release_version={release_version!r} host={RUNNER_HOST}")
@@ -777,6 +822,10 @@ def main(argv: Optional[list[str]] = None) -> int:
                         "are recorded WITHOUT executing. Every other step still "
                         "runs. An entry naming no discovered file exits 2 before "
                         "anything runs.")
+    p.add_argument("--no-auto-fresh", action="store_true",
+                   help="12-07: do NOT auto-detect an EMPTY database. By default an empty database "
+                        "(no application table, empty ledger) gets its schema built from the models "
+                        "and every current migration step recorded as applied before the seeds run.")
     p.add_argument("--release-version", default=None,
                    help="Tag recorded rows with a release/version string.")
     p.add_argument("--no-seeds", action="store_true",
@@ -808,6 +857,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             dry_run=args.dry_run,
             baseline=args.baseline,
             baseline_list=args.baseline_list,
+            auto_fresh=not args.no_auto_fresh,
             release_version=args.release_version,
             run_seeds=not args.no_seeds,
             step_timeout=args.step_timeout,

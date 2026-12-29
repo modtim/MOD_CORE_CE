@@ -99,6 +99,12 @@ def _tenant_state(db: Session, tenant_id: Optional[int]) -> Optional[str]:
             models.Tenant.id == tenant_id
         ).scalar()
     except Exception as e:  # noqa: BLE001
+        # Failed read may have aborted the transaction; roll back so the
+        # caller's session is reusable (12-27). Guarded.
+        try:
+            db.rollback()
+        except Exception:
+            pass
         logger.warning("FX.59 lifecycle gate lookup failed (proceeding): %s", e)
         return None
     return state
@@ -255,6 +261,12 @@ def _current_user_for_gate(
                     return u
         except Exception as e:  # noqa: BLE001 — fail open (route's own auth
             # dependency still enforces the key; the gate is an addition)
+            # Failed read may have aborted the transaction; roll back so
+            # the caller's session is reusable (12-27). Guarded.
+            try:
+                db.rollback()
+            except Exception:
+                pass
             logger.warning("FX.59 p2b gate API-key resolution failed "
                            "(skipping): %s", e)
     return interactive_user

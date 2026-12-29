@@ -81,6 +81,52 @@ def _record_audit_write_failure(site: str, exc: Exception, context: str = "") ->
         pass
 
 
+
+# 1.1.5 (12-08, AUDIT-ROW-LOST-MESH-NODE-JOINED): system-emitted audit rows pass
+# actor 0 (no `users` row) and used to FK-violate on permission_audit_logs.
+# actor_user_id; 1834 MESH_NODE_JOINED rows were lost on dev that way. Map 0/None to
+# the seeded mod-system user in ONE place, for every writer, and retry a transient
+# DB failure once before counting the row as lost.
+try:  # pragma: no cover - import guard
+    from prometheus_client import Counter as _AuditRetryCounter
+
+    _METRIC_AUDIT_WRITE_RETRIES = _AuditRetryCounter(
+        "audit_write_retries_total",
+        "Audit log writes retried after a transient DB failure, by site and outcome.",
+        ["site", "outcome"],
+    )
+except Exception:  # pragma: no cover - metrics are best-effort
+    _METRIC_AUDIT_WRITE_RETRIES = None
+
+
+def _record_audit_write_retry(site: str, outcome: str) -> None:
+    if _METRIC_AUDIT_WRITE_RETRIES is None:
+        return
+    try:
+        _METRIC_AUDIT_WRITE_RETRIES.labels(site=site, outcome=outcome).inc()
+    except Exception:  # pragma: no cover - best-effort
+        pass
+
+
+def _is_transient_audit_error(exc: Exception) -> bool:
+    """A dropped/refused DB connection is worth one retry; an integrity error
+    (FK, NOT NULL, unique) is deterministic and is not."""
+    try:
+        from sqlalchemy.exc import DBAPIError, InterfaceError, OperationalError
+    except Exception:  # pragma: no cover
+        return False
+    if isinstance(exc, (OperationalError, InterfaceError)):
+        return True
+    return isinstance(exc, DBAPIError) and bool(getattr(exc, "connection_invalidated", False))
+
+
+def _is_tenant_fk_error(exc: Exception) -> bool:
+    """A foreign-key failure on permission_audit_logs.tenant_id (the target tenant
+    row is gone), as opposed to the actor FK or a connection problem."""
+    msg = str(getattr(exc, "orig", None) or exc).lower()
+    return "foreign key" in msg and "tenant_id" in msg
+
+
 # HMAC key for audit log integrity verification
 # CMMC AU-9: Protect audit information from unauthorized modification
 AUDIT_HMAC_KEY = os.getenv("AUDIT_HMAC_KEY", "").encode()
@@ -184,6 +230,24 @@ def _system_user_id(db: Session) -> int:
     raise RuntimeError("mod-system actor seed failed: no valid User.id for audit writes. The PermissionAuditLog.actor_user_id FK requires a non-zero users.id. Verify the seed migration (20261013i) or re-run calibration tick.")
 
 
+def _resolve_actor_id(db: Session, actor_user_id: Optional[int]) -> int:
+    """The actor id a PermissionAuditLog row may carry. A real user id passes
+    through; 0/None (a system-emitted event: scheduler, mesh node join, SCIM
+    reconcile, settlement) maps to the seeded ``mod-system`` user so the
+    ``actor_user_id`` FK holds and the row is never lost."""
+    if actor_user_id:
+        return actor_user_id
+    return _system_user_id(db)
+
+
+def _actor_system_meta(actor_user_id: Optional[int], metadata: Optional[Dict[str, Any]]) -> Dict[str, Any]:
+    """Keep the original (system) intent visible in the stored metadata."""
+    out = dict(metadata) if metadata else {}
+    if not actor_user_id:
+        out.setdefault("actor_kind", "system")
+    return out
+
+
 def _with_request_app_id(metadata: Optional[Dict[str, Any]]) -> Dict[str, Any]:
     """GX.A3b — fold the requesting APP into audit metadata when present.
 
@@ -269,6 +333,11 @@ def log_permission_audit(
     # GX.A3b: attribute the action to the requesting app (if an app-key request)
     # before the metadata goes into the integrity hash AND the stored row.
     metadata = _with_request_app_id(metadata)
+
+    # 1.1.5: a system-emitted event (actor 0/None) is attributed to the seeded
+    # mod-system user so the actor FK holds; the original intent stays in metadata.
+    metadata = _actor_system_meta(actor_user_id, metadata)
+    actor_user_id = _resolve_actor_id(db, actor_user_id)
 
     # Get previous record hash for chain integrity (CMMC AU-9)
     previous_hash = _get_previous_hash(db, tenant_id)
@@ -546,6 +615,16 @@ def _maybe_push_high_severity(db: Session, audit_log: models.PermissionAuditLog)
                 "incident.high_severity_push_enabled", db=db):
             return
         incident_export.push_high_severity(db, audit_log)
+    except ImportError as e:  # noqa: BLE001 — push must never break audit logging
+        # services/incident_export is manifest-denied in CE: absence is the
+        # expected state, not a push failure. A shipped module that fails to
+        # import is a real bug and keeps the WARNING.
+        from utils.paid_import import missing_module_absent
+        if missing_module_absent(e, "services.incident_export"):
+            logger.debug("GY.C15b high-severity push skipped: "
+                         "services.incident_export not in this edition")
+        else:
+            logger.warning("GY.C15b high-severity push failed (audit row is safe): %s", e)
     except Exception as e:  # noqa: BLE001 — push must never break audit logging
         logger.warning("GY.C15b high-severity push failed (audit row is safe): %s", e)
 
@@ -925,15 +1004,23 @@ def log_admin_action(
             ip_address = trusted_client_ip(request)
             user_agent = request.headers.get("User-Agent")
 
+        # 1.1.5: actor 0 (system-emitted, e.g. the mesh node join) has no users row ->
+        # FK violation -> the row was lost. Attribute it to the seeded mod-system user
+        # and keep the original value in the metadata.
+        _requested_admin_id = admin_user_id
+        admin_user_id = _resolve_actor_id(db, admin_user_id)
+
         # Include comprehensive context in metadata
         event_metadata = {
-            "admin_user_id": admin_user_id,
+            "admin_user_id": _requested_admin_id,
             "target_tenant_id": target_tenant_id,
             "target_user_id": target_user_id,
             "resource_type": resource_type,
             "resource_id": resource_id,
             **(metadata or {})
         }
+        if not _requested_admin_id:
+            event_metadata.setdefault("actor_kind", "system")
 
         # Get previous hash for chain integrity
         # Platform-level actions are recorded against the Platform tenant (id 1).
@@ -977,8 +1064,59 @@ def log_admin_action(
             previous_hash=previous_hash,
         )
 
-        db.add(audit_log)
-        db.commit()
+        try:
+            db.add(audit_log)
+            db.commit()
+        except Exception as first_exc:  # noqa: BLE001
+            try:
+                db.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            transient = _is_transient_audit_error(first_exc)
+            tenant_fk = (not transient and audit_tenant_id != PLATFORM_AUDIT_TENANT_ID
+                         and _is_tenant_fk_error(first_exc))
+            if not (transient or tenant_fk):
+                raise
+            # One retry, then count the row as lost: a transient DB failure (dropped
+            # connection) retries as-is; a target tenant that no longer exists (a mesh node
+            # of a deleted tenant) lands on the Platform tenant with the requested id kept
+            # in the metadata, so the event is never dropped.
+            retry_tenant = audit_tenant_id if transient else PLATFORM_AUDIT_TENANT_ID
+            if tenant_fk:
+                event_metadata = {**event_metadata, "tenant_id_requested": audit_tenant_id}
+            _record_audit_write_retry("log_admin_action", "attempt")
+            retry_prev = _get_previous_hash(db, retry_tenant)
+            retry_hash = _compute_audit_hash({
+                "tenant_id": retry_tenant,
+                "action": action.value if action else None,
+                "actor_user_id": admin_user_id,
+                "target_user_id": target_user_id,
+                "resource_type": resource_type or "platform",
+                "resource_id": resource_id or 0,
+                "permission_level": None,
+                "permission_id": None,
+                "permission_request_id": None,
+                "metadata": event_metadata,
+                "ip_address": ip_address,
+                "user_agent": user_agent,
+                "previous_hash": retry_prev,
+            })
+            audit_log = models.PermissionAuditLog(
+                tenant_id=retry_tenant,
+                action=action,
+                actor_user_id=admin_user_id,
+                target_user_id=target_user_id,
+                resource_type=resource_type or "platform",
+                resource_id=resource_id or 0,
+                audit_metadata=event_metadata,
+                ip_address=ip_address,
+                user_agent=user_agent,
+                integrity_hash=retry_hash,
+                previous_hash=retry_prev,
+            )
+            db.add(audit_log)
+            db.commit()
+            _record_audit_write_retry("log_admin_action", "recovered")
         db.refresh(audit_log)
 
         # Also log to application logger for immediate visibility
@@ -1643,7 +1781,8 @@ def log_resource_lifecycle_event(
             ip_address = trusted_client_ip(request)
             user_agent = request.headers.get("User-Agent")
 
-        event_metadata = dict(metadata or {})
+        event_metadata = _actor_system_meta(actor_user_id, metadata)
+        actor_user_id = _resolve_actor_id(db, actor_user_id)  # 1.1.5: 0/None -> mod-system
 
         previous_hash = _get_previous_hash(db, tenant_id)
         record_data = {

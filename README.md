@@ -39,7 +39,7 @@ MOD Core CE is the free, open source edition of MOD Core. Build workflows and ru
 
 | Fact | Value | Source in this repo |
 |---|---|---|
-| Product version | 1.1.4 | `CORE/API/main.py` (`PRODUCT_VERSION`), `CORE/Dashboard/package.json` |
+| Product version | 1.1.5 | `CORE/API/main.py` (`PRODUCT_VERSION`), `CORE/Dashboard/package.json` |
 | Worker GPU vendors | AMD, Intel and NVIDIA GPUs (CUDA, ROCm, Intel) plus NPU; they work on Linux and under WSL2 | `CORE/Worker/internal/capabilities/detect.go` (line 78: WSL2 works with every GPU vendor) |
 | macOS workers | development path; the Metal GPU probe is listed as planned | `CORE/docs-site/docs/macos-worker.md` |
 | Limits in CE | no seat, worker, app, workflow, concurrent-run, storage, checkpoint or API rate limits from the product; defaults are 0 = unlimited; the only fixed ceilings are per-request guards (see below) | `CORE/API/utils/usage_enforcement.py`, `CORE/API/services/platform_settings.py` (`_ce_unlimited`), `CORE/API/services/workflow_checkpoint_quota.py` |
@@ -60,7 +60,7 @@ app, workflow, concurrent-run, storage, checkpoint or API rate limits. What does
 apply is listed under [What still has a ceiling](#what-still-has-a-ceiling).
 MOD sends no telemetry.
 
-**Status:** Current version: v1.1.4. Previous releases: v1.1.3, v1.1.2, v1.1.1, v1.1.0, v1.0.2 and v1.0.1 (bug-fix releases, see CHANGELOG.md) and v1.0.0, the first public release (see RELEASE-NOTES.md). It is maintained by Mod Tech Labs
+**Status:** Current version: v1.1.5. Previous releases: v1.1.4, v1.1.3, v1.1.2, v1.1.1, v1.1.0, v1.0.2 and v1.0.1 (bug-fix releases, see CHANGELOG.md) and v1.0.0, the first public release (see RELEASE-NOTES.md). It is maintained by Mod Tech Labs
 on a best-effort basis: community support through Discussions and Issues, no SLA.
 **Good fit:** a lab, studio or team with a few Linux machines. **Not for you if**
 you need managed hosting or several organizations in one install (see
@@ -265,10 +265,10 @@ Sources: `CORE/API/services/platform_settings.py`, `CORE/API/utils/usage_enforce
 - [Install guide](./docs/install-guide.md): prerequisites, the full quickstart, images and resets.
 - [Operating MOD Core CE](./docs/operations.md): secrets, adding people, access from other computers, GPUs, upgrades.
 - [Troubleshooting](./docs/troubleshooting.md): the fixes first installs need most.
-- [Backup and restore](./CORE/docs-site/docs/runbooks/ce-backup-and-restore.md), plus `scripts/ce-resize.sh` and `scripts/recover-after-reboot.sh` (usage headers inside) for resizing and recovery after a reboot.
+- [Backup and restore](./docs/BACKUP-AND-RESTORE.md): the manual procedure for CE 1.1.5 (CE 1.1.5 has no built-in backup tool), plus `scripts/ce-resize.sh` and `scripts/recover-after-reboot.sh` (usage headers inside) for resizing and recovery after a reboot.
 - After a reboot, the core comes back by itself in about 3 minutes. Docker does not start your stacks. Once the worker is up, it starts them one at a time, about 10 seconds apart: lowest stack number first, and stacks that use a GPU last. It writes each stack's secret files before starting it, and it leaves stopped stacks stopped. If a stack crashes, the worker restarts it the same way, waiting longer between tries (up to 5 minutes). Nothing extra is needed on WSL. To let Docker restart stacks instead, set `MOD_STACK_WORKER_START=0` in `.env`.
 - Run only one CE install per host. A second install on a host that already runs one fails, because both want the same container names and ports.
-- [Node builder](./docs/node-builder.md) and [authoring nodes](./docs/authoring-nodes.md).
+- [Node builder](./docs/node-builder.md) and [authoring nodes](./docs/authoring-nodes.md). The node builder is on from the first start, but the AI Node Wizard writes your node with **your own** language model, and a fresh install has none: open **Settings > AI Configuration** in the Dashboard and bind a model to the **Node Wizard** (a model on one of your stacks, or your own OpenAI-compatible endpoint and key) before you ask it to build. Writing a node yourself from a Dockerfile (the SDK route) needs no model. Steps: [node-builder.md](./docs/node-builder.md).
 - [Community Edition scope](./docs/community-vs-paid.md), [release notes](./RELEASE-NOTES.md) and [changelog](./CHANGELOG.md).
 
 ---

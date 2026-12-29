@@ -38,8 +38,8 @@ PLACES = [
     ("CORE/Dashboard/package.json", r'^\s*"version":\s*"([^"]+)"', 1, "dashboard package"),
     ("CORE/Dashboard/package-lock.json", "json:version,packages..version", 2, "dashboard lock (root + packages root)"),
     ("CORE/Dashboard/js/version.js", r"PRODUCT_VERSION\s*=\s*'([^']+)'", 1, "dashboard stamp"),
-    ("CORE/Dashboard/pages/dashboard-shell.html", r'id="shell-product-version"[^>]*>v([0-9.]+)<', 1, "shell fallback"),
-    ("CORE/Dashboard/downloads.html", r'id="version">v([0-9.]+)<', 1, "downloads badge"),
+    ("CORE/Dashboard/pages/dashboard-shell.html", r'id="shell-product-version"[^>]*>v([0-9][0-9A-Za-z.-]*)<', 1, "shell fallback"),
+    ("CORE/Dashboard/downloads.html", r'id="version">v([0-9][0-9A-Za-z.-]*)<', 1, "downloads badge"),
     ("CORE/API/main.py", r'"PRODUCT_VERSION",\s*"([^"]+)"', 2, "FastAPI app version + /v1/version"),
     ("CORE/API/utils/license_client.py", r'"PRODUCT_VERSION",\s*"([^"]+)"', 1, "license client default"),
     ("CORE/API/utils/registry_credentials_client.py", r"'PRODUCT_VERSION',\s*'([^']+)'", 1, "registry UA default"),
@@ -75,7 +75,7 @@ PLACES = [
     ("CORE/SDK/assertion-verify-ts/package.json", r'^\s*"version":\s*"([^"]+)"', 1, "assertion-verify TS package (private)"),
     ("CORE/TrayApp/package.json", r'^\s*"version":\s*"([^"]+)"', 1, "tray app package (was 0.0.0-dev)"),
     ("CORE/WindowsApp/MODTray.csproj", r"<Version>([^<]+)</Version>", 1, "windows tray assembly version"),
-    ("CORE/MODCaptureApp/ui/pubspec.yaml", r"^version:\s*([0-9.]+)\+\d+\s*$", 1, "capture app (build number after + not checked)"),
+    ("CORE/MODCaptureApp/ui/pubspec.yaml", r"^version:\s*([0-9][0-9A-Za-z.-]*)\+\d+\s*$", 1, "capture app (build number after + not checked)"),
     ("MOBILE/package.json", r'^\s*"version":\s*"([^"]+)"', 1, "mobile package"),
     ("MOBILE/package-lock.json", "json:version,packages..version", 2, "mobile lock (root + packages root)"),
     ("MOBILE/android/app/build.gradle", r"modVersionName\s*:\s*\"([^\"]+)\"", 1, "mobile android versionName default"),
@@ -98,10 +98,14 @@ PLACES = [
     # chain in the README Status line (v1.0.2 / v1.0.1 / v1.0.0 are listed
     # there on purpose). README.md and README.md.tmpl stay in sync through
     # open-core/render_presentation.py (--check must keep reporting 0 differ).
-    ("open-core/overlay/README.md", r'^\| Product version \| ([0-9.]+) \|', 1, "overlay README FACTS row"),
-    ("open-core/overlay/README.md.tmpl", r'^\| Product version \| ([0-9.]+|\{\{VERSION\}\}) \|', 1, "overlay README template FACTS row"),
-    ("open-core/overlay/AGENTS.md", r'^- Product version ([0-9.]+):', 1, "overlay AGENTS product line"),
-    ("open-core/overlay/llms.txt", r'^- Product version: ([0-9.]+) \(', 1, "overlay llms product line"),
+    ("open-core/overlay/README.md", r'^\| Product version \| ([0-9][0-9A-Za-z.-]*) \|', 1, "overlay README FACTS row"),
+    ("open-core/overlay/README.md.tmpl", r'^\| Product version \| ([0-9][0-9A-Za-z.-]*|\{\{VERSION\}\}) \|', 1, "overlay README template FACTS row"),
+    ("open-core/overlay/AGENTS.md", r'^- Product version ([0-9][0-9A-Za-z.-]*):', 1, "overlay AGENTS product line"),
+    ("open-core/overlay/llms.txt", r'^- Product version: ([0-9][0-9A-Za-z.-]*) \(', 1, "overlay llms product line"),
+    # VERSION-STAMP-115 (lane b2-version, 12-08): the discovery document
+    # (/.well-known/mod-configuration) reports the product version from this
+    # env default; it was missing from the registry, so a bump left it behind.
+    ("CORE/API/routers/mod_configuration.py", r'os\.getenv\("PRODUCT_VERSION",\s*"([^"]+)"\)', 1, "discovery document version (.well-known)"),
 ]
 
 # ---------------------------------------------------------------------------
@@ -120,6 +124,9 @@ PLACES = [
 #       places above (set it the turn the 1.1.0 notes land; until then a
 #       drift here is not a launch blocker).
 # ---------------------------------------------------------------------------
+# CE 1.1.5 cut (12-18): the 1.1.5 release notes are written (CHANGELOG section,
+# RELEASE-NOTES page, install guide, What's New seed) and every place carries
+# 1.1.5, so the group is ENFORCED from here on.
 RELEASE_NOTES_WRITTEN = True
 
 RELEASE_NOTES_PLACES = [

@@ -1705,6 +1705,133 @@ def _move_netns_shared_ports(spec: Dict[str, Any]) -> None:
         svc.pop("ports", None)
 
 
+# --- internal-net / host-port contradiction (CE safety net) ------------------
+# A service that publishes a host port but is attached ONLY to `internal: true`
+# networks can never have that port published: Docker silently ignores
+# host-port publishing for a container whose ONLY networks are internal — the
+# binding is accepted at create and never realised (no listener, no error;
+# verified on Docker 29.1.3). The same flag also blocks the container's
+# outbound. The paid egress enforcement layer resolves this (posture nets plus
+# an `ingress-<svc>` forwarder that carries the publish); with enforcement
+# absent (Community Edition) or disabled the raw spec deploys broken — the
+# manager dials a host port that was never realised and gets a 502 (stack 35
+# scarecrow manager, 2026-12-14). These helpers are the CE safety net for that
+# gap.
+
+
+def _compose_net_is_internal(cfg: Any) -> bool:
+    """Whether a top-level compose network definition is `internal: true`.
+    Tolerates the boolean (the stored/YAML form) and the string forms a
+    hand-authored file may carry; anything else is not internal."""
+    if not isinstance(cfg, dict):
+        return False
+    v = cfg.get("internal")
+    if isinstance(v, bool):
+        return v
+    if isinstance(v, str):
+        return v.strip().lower() == "true"
+    return bool(v)
+
+
+def _compose_service_network_names(svc: Dict[str, Any]) -> set:
+    """The set of network names a service attaches to, across both compose
+    forms (a list of names / a mapping name→config, plus the long
+    `[{"net": {...}}]` list entry). An absent `networks:` key — the implicit
+    `default` network — yields the empty set."""
+    nets = svc.get("networks")
+    if isinstance(nets, dict):
+        return {str(n) for n in nets.keys()}
+    if isinstance(nets, list):
+        out: set = set()
+        for entry in nets:
+            if isinstance(entry, str):
+                out.add(entry)
+            elif isinstance(entry, dict):
+                out.update(str(k) for k in entry.keys())
+        return out
+    return set()
+
+
+def _compose_attach_default_network(spec: Dict[str, Any], svc: Dict[str, Any]) -> None:
+    """Add the project's `default` network (a normal, outbound-capable bridge)
+    to a service, PRESERVING every network it already has. Additive on purpose:
+    a stranded publisher is reachable by definition, but removing an authored
+    attachment could silently drop a sibling's name resolution, so the repair
+    only ever adds. `default` is also declared in the top-level `networks:`
+    block (non-internal) when it was not already there, so the reference is
+    never an undeclared network and the net is provably not `internal: true`."""
+    nets = svc.get("networks")
+    if isinstance(nets, dict):
+        nets.setdefault("default", None)
+    elif isinstance(nets, list):
+        if "default" not in nets:
+            nets.append("default")
+    else:
+        svc["networks"] = ["default"]
+    top = spec.get("networks")
+    if not isinstance(top, dict):
+        top = {}
+        spec["networks"] = top
+    top.setdefault("default", {"driver": "bridge"})
+
+
+def _unstrand_internal_net_publishers(spec: Dict[str, Any]) -> None:
+    """Resolve the internal-net / host-port contradiction on the WORKER-bound
+    copy only (the stored spec keeps what the author wrote).
+
+    For every service that publishes a host port (`ports:` after GW.1's render
+    and the netns move) yet is attached ONLY to `internal: true` networks, add
+    the implicit `default` network so the publish realises and egress works.
+    It is a no-op whenever the network shape is already sound — including the
+    enforcement-on path, which has either moved the service onto an
+    outbound-capable posture net or popped its `ports:` onto an `ingress-<svc>`
+    forwarder before this runs — so it never touches a stack that was already
+    going to work.
+
+    Guard: a service that explicitly declares `x-mod.egress.mode: "none"`
+    (zero-egress isolation) AND publishes a host port AND is stranded on an
+    internal-only network is a contradiction this layer cannot resolve without
+    silently granting the outbound the author forbade (the licensed forwarder is
+    the only honest answer). It fails loudly with a 422 rather than deploying a
+    service that is quietly unreachable — or quietly un-isolated."""
+    services = spec.get("services")
+    if not isinstance(services, dict):
+        return
+    nets = spec.get("networks")
+    if not isinstance(nets, dict):
+        nets = {}
+    internal_nets = {name for name, cfg in nets.items() if _compose_net_is_internal(cfg)}
+    if not internal_nets:
+        return  # no internal network declared — nothing can be stranded
+
+    for name, svc in services.items():
+        if not isinstance(svc, dict):
+            continue
+        published = svc.get("ports")
+        if not isinstance(published, list) or not published:
+            continue  # not a host publisher — nothing to strand
+        attached = _compose_service_network_names(svc)
+        if not attached or not attached.issubset(internal_nets):
+            continue  # on the implicit default net, or also on a real one — sound
+        # Stranded: publishes a host port but attached only to internal nets.
+        xmod = svc.get("x-mod") if isinstance(svc.get("x-mod"), dict) else {}
+        egress = xmod.get("egress") if isinstance(xmod, dict) else None
+        mode = egress.get("mode") if isinstance(egress, dict) else None
+        if mode == "none":
+            raise HTTPException(
+                status_code=422,
+                detail=(f"service {name!r} publishes a host port but is attached only to "
+                        f"internal (zero-egress) network(s) {sorted(attached)} — Docker will "
+                        f"never publish that port. Remove `internal: true` from those "
+                        f"network(s) or drop the host port, or enable stack egress "
+                        f"enforcement, which realises an ingress forwarder for it."))
+        logger.warning("stack render: service %r publishes a host port but is attached only "
+                       "to internal network(s) %s — adding the default network so the port "
+                       "publishes and egress works (egress enforcement is off)",
+                       name, sorted(attached))
+        _compose_attach_default_network(spec, svc)
+
+
 # --- GX.S10a — stack variables + secrets (worker capability gate) ------------
 # The `file_secrets` heartbeat capability (set by the worker release that
 # ships GX.S10b) is authoritative when the worker ever reported it; older
@@ -2000,6 +2127,13 @@ def _compose_yaml_with_vars(stack: models.PersistentStack, authkey_for=None,
     # final shape whichever injection produced the netns and cannot be undone by
     # a later step.
     _move_netns_shared_ports(spec)
+    # CE safety net — a service that publishes a host port but is attached only
+    # to `internal: true` networks can never have that port published (Docker
+    # silently drops it) and loses its egress too. The paid enforcement layer
+    # resolves this with posture nets + an ingress forwarder; with it absent or
+    # disabled this adds the default network so the publish realises. No-op on
+    # any already-sound network shape (see the function docstring).
+    _unstrand_internal_net_publishers(spec)
     # BUG.B82 — every long-running service without an authored `restart:` gets
     # `unless-stopped` (the Docker default is `no`, which leaves a container that
     # died on a redeploy Exited forever). LAST so it also covers the mesh/tailnet

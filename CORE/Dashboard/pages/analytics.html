@@ -89,7 +89,22 @@
                     <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="inline-block mr-2">
                         <rect x="3" y="3" width="7" height="7" rx="1"/><rect x="14" y="3" width="7" height="7" rx="1"/><rect x="14" y="14" width="7" height="7" rx="1"/><rect x="3" y="14" width="7" height="7" rx="1"/>
                     </svg>
-                    Apps
+                    <span data-theme-key="apps">Apps</span>
+                </button>
+                <!-- 12-17.APP-SUITES P3 (owner Tim 12-18): Suites is a main tab
+                     on the System page (The City - System), IMMEDIATELY AFTER
+                     Apps and BEFORE Settings. Same tenant-root gate as Apps
+                     (isSuperAdmin, checkUserRole below); NO edition gate —
+                     suites ship to CE and paid alike (owner decision: no
+                     paid-only rows). Its panel holds pages/suites.html fetched
+                     verbatim by analytics.js; js/suites.js wires it. Old/#suites
+                     bookmarks land here via ui.js pageFileMap +
+                     initializeAnalyticsPage('suites'). -->
+                <button id="main-tab-suites" class="main-tab flex-1 px-6 py-4 text-sm font-medium border-b-2 border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300 hidden">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="inline-block mr-2">
+                        <path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 8Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>
+                    </svg>
+                    <span data-theme-key="suites">Suites</span>
                 </button>
                 <button id="main-tab-settings" class="main-tab flex-1 px-6 py-4 text-sm font-medium border-b-2 border-transparent text-gray-500 hover:text-gray-700 hover:border-gray-300 hidden">
                     <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="inline-block mr-2">
@@ -1241,6 +1256,11 @@
                  pages/apps.html verbatim into it on activation, then runs
                  js/apps.js's initializeAppsPage() unchanged. -->
             <div id="main-panel-apps" class="main-panel hidden"></div>
+
+            <!-- 12-17.APP-SUITES P3 — Suites panel: pages/suites.html is fetched
+                 verbatim into it by analytics.js (Apps pattern) and wired by
+                 js/suites.js. -->
+            <div id="main-panel-suites" class="main-panel hidden"></div>
             <div id="main-panel-external" class="main-panel hidden">
                 <div class="flex items-center justify-between mb-4">
                     <div>

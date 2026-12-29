@@ -1,7 +1,7 @@
-// OZ sub-tab theme labels (owner 11-17): the 19 page inner tabs on Settings, Help,
+// OZ sub-tab theme labels (owner 11-17): the 20 page inner tabs on Settings, Help,
 // Users, Permissions and Logs carry <span data-theme-key="<page>-tab-<tab>">
 // around the tab text. Checks (no browser, no network; reads pages as text):
-//   1) exactly 19 sub-tab hooks across the five pages, each key in PRODUCT_NAMES;
+//   1) exactly 20 sub-tab hooks across the five pages, each key in PRODUCT_NAMES;
 //   2) the literal text inside the span is the flag-OFF fallback (themeLabel
 //      OFF === literal) and the flag-ON label is '<codename> - <sub-tab>';
 //   3) the label format is '<codename> - <function>' with the parent codename
@@ -22,7 +22,9 @@ const { PRODUCT_NAMES, themeLabel } = new Function(
 
 const PAGES = {
   // 'View' added by 3ea4e0f54f (V112-ROLE-VIEWS-1130): the per-user USER/DEVOPS/SYSADMIN view tab.
-  settings: ['Gearworks', ['Integrations', 'Secrets', 'Permission Settings', 'API Keys', 'AI Configuration', 'Knowledge Base', 'Stack TLS', 'View']],
+  // 'Code Repos' added by code-repos-management (owner Tim 12-20): the PAID git-repo registry tab
+  // (PAID-ONLY block in settings.html; stripped on CE — this check runs on the paid tree).
+  settings: ['Gearworks', ['Integrations', 'Secrets', 'Code Repos', 'Permission Settings', 'API Keys', 'AI Configuration', 'Knowledge Base', 'Stack TLS', 'View']],
   help: ['Signpost', ['Cards', 'Mind Map', 'AI in this platform']],
   users: ['Citizens', ['Users', 'Invitations']],
   permissions: ['The Guard', ['Data', 'Secrets', 'API Keys', 'Templates']],
@@ -41,7 +43,7 @@ function hooks(page) {
   return { src, out };
 }
 
-test('19 sub-tab hooks, literal fallback + themed label per tab', () => {
+test('20 sub-tab hooks, literal fallback + themed label per tab', () => {
   let total = 0;
   for (const [page, [codename, tabs]] of Object.entries(PAGES)) {
     const { out } = hooks(page);
@@ -57,8 +59,9 @@ test('19 sub-tab hooks, literal fallback + themed label per tab', () => {
       total++;
     }
   }
-  // 18 + 1: the Settings View tab (3ea4e0f54f) is a sub-tab hook too.
-  assert.strictEqual(total, 19, 'sub-tab hooks: ' + total);
+  // 18 + 1 + 1: the Settings View tab (3ea4e0f54f) and the Code Repos tab
+  // (code-repos-management, owner Tim 12-20) are sub-tab hooks too.
+  assert.strictEqual(total, 20, 'sub-tab hooks: ' + total);
 });
 
 test('Logs and Permissions h1 echo the themed sidebar keys', () => {
